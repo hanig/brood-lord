@@ -21,7 +21,7 @@ from tests.scheduler_fixture import codex_environment, state_environment
 from tests.explicit_only_fixture import OPENAI_YAML, flagged_checkout
 
 SHIPPED_SKILLS = (
-    "brood-conclave", "brood-debrief", "brood-hillclimb", "brood-orchestrate", "brood-portable-handoff", "brood-project",
+    "brood-conclave", "brood-debrief", "brood-evolve", "brood-hillclimb", "brood-orchestrate", "brood-portable-handoff", "brood-project",
     "brood-review-gate", "brood-swarm", "brood-verified-workflow",
     "brood-wandb-logging",
 )

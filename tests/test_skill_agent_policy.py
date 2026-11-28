@@ -336,7 +336,7 @@ class TestWrite(TreeCase):
 
 
 class TestLiveRepository(unittest.TestCase):
-    IMPLICIT = ("brood-conclave", "brood-debrief", "brood-hillclimb", "brood-orchestrate",
+    IMPLICIT = ("brood-conclave", "brood-debrief", "brood-evolve", "brood-hillclimb", "brood-orchestrate",
                 "brood-portable-handoff", "brood-project", "brood-review-gate",
                 "brood-swarm", "brood-verified-workflow", "brood-wandb-logging")
 

@@ -24,6 +24,7 @@ AUTHORED = {
     "brood-wandb-logging",
     "brood-conclave",
     "brood-debrief",
+    "brood-evolve",
     "brood-hillclimb",
     "brood-orchestrate",
     "brood-project",
@@ -226,6 +227,7 @@ class TestSkillCapabilities(unittest.TestCase):
                 "Drafting is offline; only debrief_file.py reaches the network, "
                 "after one named approval of the exact packet."
             ),
+            "brood-evolve": "Host capability boundary",
             "brood-hillclimb": "Host capability boundary",
             "brood-orchestrate": "Host capability boundary",
             "brood-project": (

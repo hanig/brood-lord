@@ -5,7 +5,7 @@ engineering: plan work, dispatch coding agents and batch jobs, and refuse to
 call anything done without evidence that something other than the worker
 checked.
 
-It ships ten authored `brood-*` skills plus eight vendored compatibility
+It ships eleven authored `brood-*` skills plus eight vendored compatibility
 skills. Every authored script runs on the Python standard library alone (no
 third-party packages, no build step), and one installer puts the skills where
 Claude Code, Codex, OpenCode, Pi and other local agents load them.
@@ -59,7 +59,7 @@ for one approval, files them in Linear, and dispatches.
 
 ---
 
-## The ten skills we wrote
+## The eleven skills we wrote
 
 | Skill | Purpose | Entry scripts |
 |---|---|---|
@@ -70,11 +70,12 @@ for one approval, files them in Linear, and dispatches.
 | `brood-conclave` | One frontier model per family deliberates to a ratified conclusion. | `conclave.py`, `allow.py` |
 | `brood-verified-workflow` | Declare and verify what "done" means for one batch job. | `contract.py` |
 | `brood-hillclimb` | Hill-climb a metric by pre-registered hypotheses and a paired A/B noise screen. | `hillclimb.py` |
+| `brood-evolve` | Seeded evolutionary code search: AIDE draft/debug/improve tree over a MAP-Elites island archive. | `evolve.py` |
 | `brood-portable-handoff` | Capture and resume run state across machines and agents. | `handoff.py` |
 | `brood-wandb-logging` | Make W&B runs readable; contracts, not W&B, judge outcomes. | `wbkit.py`, `audit_project.py` |
 | `brood-debrief` | Collect project lessons, draft an owner-approved scrubbed packet, triage and file it. | `debrief.py`, `decisions_log.py`, `debrief_audit.py`, `debrief_attention.py` |
 
-All ten are model-invocable: an agent may load one from a plain-language
+All eleven are model-invocable: an agent may load one from a plain-language
 request, and each is also available by name as a slash command (for example
 `/brood-project`). No authored skill carries `disable-model-invocation`, and
 none ships `agents/openai.yaml`. `lib/skill_agent_policy.py` still enforces
@@ -396,6 +397,21 @@ python3 scripts/conclave.py round BOARD 0 [--seats S] [--dry-run]
 python3 scripts/conclave.py ratify BOARD
 ```
 
+### brood-evolve
+
+```sh
+python3 scripts/evolve.py init --state-dir S --config C --harness-root H
+python3 scripts/evolve.py plan-next --state-dir S [--batch N] [--intent-key K]
+python3 scripts/evolve.py record-mutation --state-dir S --input M
+python3 scripts/evolve.py record-eval --state-dir S --input R
+python3 scripts/evolve.py verify --state-dir S
+```
+
+The coordinator records and decides; it never edits code, evaluates or calls a
+model. Every outcome is recomputed by replaying `nodes.jsonl`, so `archive.json`
+is a rebuildable projection. Also `migrate`, `record-meta`, `request-promotion`,
+`record-confirmation`, `status` and `recover`.
+
 ### brood-portable-handoff, brood-debrief and brood-hillclimb
 
 ```sh
@@ -640,6 +656,7 @@ skills/brood-review-gate/   review.py, committee.py, reviewers.json, PROTOCOL.md
 skills/brood-conclave/      conclave.py, allow.py, families.json, templates/
 skills/brood-verified-workflow/  contract.py
 skills/brood-hillclimb/     hillclimb.py
+skills/brood-evolve/        evolve.py, evolve_policy.py, references/protocol.md
 skills/brood-portable-handoff/   handoff.py
 skills/brood-wandb-logging/      wbkit.py, audit_project.py
 skills/brood-debrief/       debrief.py, decisions_log.py, debrief_audit.py, debrief_attention.py, debrief_file.py

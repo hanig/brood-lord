@@ -30,7 +30,8 @@ class TestSelectionBeforeWrites(unittest.TestCase):
         authored = {name for name, _path, origin in installer.selected_sources(ROOT, ())
                     if origin == "authored"}
         self.assertEqual(authored, {
-            "brood-wandb-logging", "brood-conclave", "brood-debrief", "brood-hillclimb", "brood-orchestrate",
+            "brood-wandb-logging", "brood-conclave", "brood-debrief", "brood-evolve", "brood-hillclimb",
+            "brood-orchestrate",
             "brood-project", "brood-swarm", "brood-review-gate", "brood-verified-workflow",
             "brood-portable-handoff",
         })
