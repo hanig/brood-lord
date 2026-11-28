@@ -32,11 +32,25 @@ The same rendered Markdown can be appended to a `brood-conclave` `brief.md`.
 It sends only DOI, PMID and arXiv identifiers to an HTTPS allowlist (Crossref, <!-- declaration: plan.literature-grounding -->
 OpenAlex, PubMed E-utilities, the arXiv API); query and project text stay local.
 A timeout, HTTP error, rate limit or response that is not the expected JSON <!-- declaration: plan.literature-grounding -->
-object shape is an `error` observation and `resolve` still exits 0. When every
-registry errors the source stays `unchecked` with `resolver_status`
-`UNVERIFIED_OFFLINE`; when some answer and another errors or leaves its
-retraction check incomplete, `resolver_status` is `PARTIAL`. An HTTP 429 stops
-further requests to that host for the run.
+object shape is an `error` observation and `resolve` still exits 0. That
+includes a PubMed HTTP 200 body carrying an `error` envelope or lacking a
+`result` object with the PMID in `uids`, and a non-boolean OpenAlex
+`is_retracted` or `is_pulled`. When every registry errors the source stays
+`unchecked` with `resolver_status` `UNVERIFIED_OFFLINE`; when some answer and
+another errors or leaves its retraction check incomplete, `resolver_status` is
+`PARTIAL`. An HTTP 429 stops further requests to that host for the run.
+
+## Registry coverage
+
+Crossref indexes Crossref DOIs. A DataCite DOI (datasets, Zenodo, many
+preprint servers) is legitimately absent from Crossref and resolves through
+OpenAlex, whose `is_retracted` and `is_pulled` flags still carry the retraction
+check (OpenAlex aggregates Retraction Watch). When Crossref answers 404 and
+OpenAlex matches the record, `verification.notes` records `crossref_not_indexed`
+and the source can still be `matched` and `clear`. A source is `not_found` when
+every queried registry answers with no record. A 404 from one registry beside an
+error from another leaves the source `unchecked` and `PARTIAL`, so its claims
+stay `UNVERIFIED` rather than `BLOCKED_NOT_FOUND`.
 
 ## Packet shape
 
@@ -68,9 +82,11 @@ that text is an untrusted excerpt and never verifies a quote. <!-- declaration: 
   `Muller`); titles compare as alphanumeric token sequences after HTML entities and
   tags are dropped; the registry's first-author family name has to appear as whole <!-- declaration: plan.literature-grounding -->
   tokens in the cited first author; a versioned arXiv id is compared with that
-  version. The year matches when any registry reports it, or when it is one year
-  from a reported year and title and first author both matched with no registry
-  disagreeing (online-first versus issue year); a larger gap is a `mismatch`. A
+  version. The year matches when any registry reports it, or when it is within
+  two years of a reported year and identifier, title and first author all
+  matched with no registry disagreeing (online-first versus print-issue year,
+  noted in `verification.notes`); a gap of three or more years, or a two-year
+  gap without that corroboration, is a `mismatch`. A
   source with no title on either side stays `unchecked`, and one disagreeing
   registry makes the source `mismatch`.
 - `retraction_status` (`clear`, `retracted`, `corrected`, `unknown`) is what the
@@ -122,7 +138,7 @@ with the artifact digest and assessment time.
   at `checked_at`, like any receipt, and a hand edit can forge them.
 - arXiv keeps no retraction registry, so `clear` from arXiv means the latest
   version carries no withdrawal comment.
-- The one-year tolerance can accept a neighbouring year for a work whose title
-  and first author match; identifier, title and author checks still apply.
+- The two-year tolerance can accept a nearby wrong year for a work whose
+  identifier, title and first author match; those checks still apply.
 - Whether a verified quote supports its claim is never automated; the committee <!-- declaration: plan.literature-grounding -->
   or the owner judges it.

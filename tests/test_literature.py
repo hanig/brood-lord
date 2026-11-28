@@ -1210,5 +1210,204 @@ class TestReviewRound4Findings(LiteratureCase):
                     self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
                     "UNVERIFIED")
 
+
+class TestReviewRound5Findings(LiteratureCase):
+    """Each case reproduces a confirmed round-5 review finding."""
+
+    def verification(self, resolved):
+        return json.loads(resolved.read_text())["sources"][0]["verification"]
+
+    def observation(self, resolved, resolver):
+        return next(o for o in self.verification(resolved)["observations"]
+                    if o["resolver"] == resolver)
+
+    def strict_report(self, resolved, *flags):
+        code, report = self.validate(resolved, "--strict", *flags)
+        return code, {c["claim_id"]: c for c in report["claims"]}
+
+    # Finding 1: one registry's 404 beside another's error is not not_found.
+
+    def test_crossref_404_with_openalex_error_is_unchecked_not_not_found(self):
+        for failure in ((503, b""), (429, b""), urllib.error.URLError("timeout")):
+            with self.subTest(openalex=failure):
+                artifact = self.ingest([self.source()], [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    CROSSREF: (404, b""), OPENALEX: failure})
+                verification = self.verification(resolved)
+                self.assertEqual(verification["identity_status"], "unchecked")
+                self.assertEqual(verification["resolver_status"], "PARTIAL")
+                self.assertEqual(self.observation(resolved, "crossref")
+                                 ["identity_status"], "not_found")
+                self.assertEqual(self.observation(resolved, "openalex")["outcome"],
+                                 "error")
+                code, claims = self.strict_report(resolved, *self.pin())
+                self.assertEqual(claims["C1"]["eligibility"], "UNVERIFIED")
+                self.assertEqual(code, 0)
+
+    def test_every_registry_404_is_still_not_found(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {CROSSREF: (404, b""),
+                                              OPENALEX: (404, b"")})
+        verification = self.verification(resolved)
+        self.assertEqual((verification["identity_status"],
+                          verification["resolver_status"]),
+                         ("not_found", "RESOLVED"))
+        code, claims = self.strict_report(resolved)
+        self.assertEqual(claims["C1"]["eligibility"], "BLOCKED_NOT_FOUND")
+        self.assertEqual(code, 1)
+
+    # Finding 2: a PubMed HTTP 200 error envelope is no answer.
+
+    def test_pubmed_error_envelopes_are_errors_not_not_found(self):
+        bodies = (b'{"error": "API rate limit exceeded"}', b"{}",
+                  b'{"header": {}, "result": {}}',
+                  b'{"result": {"error": "backend down"}}',
+                  b'{"result": {"uids": []}}',
+                  ('{"result": {"uids": "%s"}}' % PMID).encode(),
+                  ('{"result": {"uids": ["%s"]}}' % PMID).encode(),
+                  ('{"result": {"uids": ["%s"], "%s": {"uid": "1"}}}'
+                   % (PMID, PMID)).encode(),
+                  # Each guard alone: a top-level error beside a not-found
+                  # record, and non-string uids beside one.
+                  json.dumps({"error": "API rate limit exceeded",
+                              "result": {"uids": [PMID], PMID: {
+                                  "uid": PMID, "error": "cannot get summary"}}}
+                             ).encode(),
+                  json.dumps({"result": {"error": "backend down", "uids": [PMID],
+                                         PMID: {"uid": PMID,
+                                                "error": "cannot get summary"}}}
+                             ).encode(),
+                  json.dumps({"result": {"uids": [PMID, 7], PMID: {
+                      "uid": PMID, "error": "cannot get summary"}}}).encode())
+        for body in bodies:
+            with self.subTest(body=body):
+                artifact = self.ingest([self.source(doi=None, pmid=PMID)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {ESUMMARY: (200, body),
+                                                      EFETCH: (200, efetch_body())})
+                self.assertEqual(self.observation(resolved, "pubmed")["outcome"],
+                                 "error")
+                verification = self.verification(resolved)
+                self.assertEqual((verification["identity_status"],
+                                  verification["resolver_status"]),
+                                 ("unchecked", "UNVERIFIED_OFFLINE"))
+                code, claims = self.strict_report(resolved)
+                self.assertEqual(claims["C1"]["eligibility"], "UNVERIFIED")
+                self.assertEqual(code, 0)
+
+    def test_pubmed_per_record_error_is_still_not_found(self):
+        body = json.dumps({"result": {"uids": [PMID], PMID: {
+            "uid": PMID, "error": "cannot get document summary"}}}).encode()
+        artifact = self.ingest([self.source(doi=None, pmid=PMID)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {ESUMMARY: (200, body)})
+        self.assertEqual(self.verification(resolved)["identity_status"], "not_found")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_NOT_FOUND")
+
+    # Finding 3: a non-boolean OpenAlex retraction flag is malformed.
+
+    def test_non_boolean_openalex_retraction_flags_are_errors(self):
+        cases = {"is_retracted string": openalex_body(is_retracted="true"),
+                 "is_retracted int": openalex_body(is_retracted=1),
+                 "is_pulled int": openalex_body(is_pulled=1),
+                 "is_pulled string": openalex_body(is_pulled="false")}
+        for name, body in cases.items():
+            for crossref in ((200, crossref_body()), (404, b"")):
+                with self.subTest(case=name, crossref=crossref[0]):
+                    artifact = self.ingest([self.source()], [self.claim()])
+                    resolved, _ = self.resolve(artifact, {
+                        CROSSREF: crossref, OPENALEX: (200, body)})
+                    observation = self.observation(resolved, "openalex")
+                    self.assertEqual(observation["outcome"], "error")
+                    self.assertIn("expected bool", observation["reason"])
+                    verification = self.verification(resolved)
+                    self.assertNotEqual(verification["retraction_status"], "clear")
+                    claim = self.eligibility(resolved, *self.pin())["C1"]
+                    self.assertNotEqual(claim["eligibility"], "SUPPORTED")
+
+    def test_boolean_and_null_openalex_flags_still_answer(self):
+        work = json.loads(openalex_body())
+        work["is_pulled"] = None
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            OPENALEX: (200, json.dumps(work).encode())}))
+        self.assertEqual(self.verification(resolved)["retraction_status"], "clear")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                         "SUPPORTED")
+
+    # Finding 4: online-first versus print-issue years; DataCite coverage.
+
+    def test_two_year_online_first_print_lag_matches_when_corroborated(self):
+        for cited, registry in ((2020, 2022), (2022, 2020)):
+            with self.subTest(cited=cited, registry=registry):
+                artifact = self.ingest([self.source(year=cited)], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, crossref_body(year=registry)),
+                    OPENALEX: (200, openalex_body(year=registry))}))
+                verification = self.verification(resolved)
+                self.assertEqual(verification["identity_status"], "matched")
+                self.assertTrue(any("within 2 years" in n
+                                    for n in verification["notes"]))
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "SUPPORTED")
+
+    def test_two_year_lag_without_corroboration_is_a_mismatch(self):
+        cases = {"no cited author": self.source(year=2020, authors=None),
+                 "wrong author": self.source(year=2020, authors=["Ada Other"]),
+                 "wrong title": self.source(year=2020, title="Another paper")}
+        for name, source in cases.items():
+            with self.subTest(case=name):
+                artifact = self.ingest([source], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, crossref_body(year=2022)),
+                    OPENALEX: (200, openalex_body(year=2022))}))
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "mismatch")
+
+    def test_three_or_more_year_gap_still_blocks(self):
+        for cited, registry in ((2018, 2022), (2015, 2021), (1999, 2020)):
+            with self.subTest(cited=cited, registry=registry):
+                artifact = self.ingest([self.source(year=cited)], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, crossref_body(year=registry)),
+                    OPENALEX: (200, openalex_body(year=registry))}))
+                verification = self.verification(resolved)
+                self.assertEqual(verification["identity_status"], "mismatch")
+                self.assertTrue(any("year differs: cited %d" % cited in r
+                                    for r in verification["reasons"]))
+                code, claims = self.strict_report(resolved, *self.pin())
+                self.assertEqual(claims["C1"]["eligibility"], "BLOCKED_MISMATCH")
+                self.assertEqual(code, 1)
+
+    def test_crossref_404_with_openalex_match_notes_crossref_not_indexed(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {CROSSREF: (404, b""),
+                                              OPENALEX: (200, openalex_body())})
+        verification = self.verification(resolved)
+        self.assertEqual((verification["identity_status"],
+                          verification["retraction_status"],
+                          verification["resolver_status"]),
+                         ("matched", "clear", "RESOLVED"))
+        self.assertTrue(any(n.startswith("crossref_not_indexed")
+                            for n in verification["notes"]))
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                         "SUPPORTED")
+        # A clean Crossref answer carries no coverage note.
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        self.assertFalse(any(n.startswith("crossref_not_indexed")
+                             for n in self.verification(resolved)["notes"]))
+
+    def test_malformed_verification_notes_is_a_schema_error(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        document = json.loads(resolved.read_text())
+        document["sources"][0]["verification"]["notes"] = "crossref_not_indexed"
+        resolved.write_text(json.dumps(document))
+        with self.no_network():
+            code, _out, err = self.run_cli("validate", "--input", str(resolved))
+        self.assertEqual(code, 2)
+        self.assertIn("notes", err)
+
 if __name__ == "__main__":
     unittest.main()

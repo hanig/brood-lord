@@ -404,7 +404,8 @@ def unavailable_artifact(query, now, reason):
 def unchecked_verification(resolver_status, reason=None):
     return {"identity_status": "unchecked", "retraction_status": "unknown",
             "checked_at": None, "resolver_status": resolver_status,
-            "reasons": [reason] if reason else [], "observations": []}
+            "reasons": [reason] if reason else [], "notes": [],
+            "observations": []}
 
 
 def check_artifact(document):
@@ -450,6 +451,10 @@ def _check_verification(value, where):
         raise SchemaError("%s.verification.resolver_status invalid" % where)
     if value.get("checked_at") is not None:
         parse_time(value["checked_at"], where + ".verification.checked_at")
+    notes = value.get("notes")
+    if notes is not None and (not isinstance(notes, list)
+                              or not all(isinstance(n, str) for n in notes)):
+        raise SchemaError("%s.verification.notes must be a list of strings" % where)
 
 
 # --------------------------------------------------------------------------
@@ -770,6 +775,12 @@ def openalex(fetcher, source):
     ids_ok = not returned or returned.endswith("doi.org/" + doi)
     identity, reasons, extra = compare_identity(source, titles, years,
                                                 [f for f in families if f], ids_ok)
+    for flag in ("is_retracted", "is_pulled"):
+        value = work.get(flag)
+        # Only a JSON boolean is a retraction answer; "true" or 1 is not.
+        if value is not None and not isinstance(value, bool):
+            raise FetchError("openalex %s: unexpected JSON shape (%s, expected bool)"
+                             % (flag, type(value).__name__))
     retraction = "clear"
     if work.get("is_retracted") is True:
         retraction = "retracted"
@@ -799,13 +810,36 @@ def pubmed(fetcher, source):
     if status == 404:
         return {"resolver": "pubmed", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["PubMed: PMID not found"]}
-    result = _expect(_json_body(body, "pubmed").get("result"), dict, "pubmed result")
+    payload = _json_body(body, "pubmed")
+    # E-utilities answers HTTP 200 with {"error": ...} for rate limits and
+    # other failures: that is no answer about the PMID.
+    if "error" in payload:
+        raise FetchError("pubmed: esummary error envelope (%s)"
+                         % str(payload["error"])[:200])
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        raise FetchError("pubmed result: unexpected JSON shape (%s, expected dict)"
+                         % type(result).__name__)
+    if "error" in result:
+        raise FetchError("pubmed: esummary error envelope (%s)"
+                         % str(result["error"])[:200])
+    uids = result.get("uids")
+    if not isinstance(uids, list) or not all(isinstance(u, str) for u in uids):
+        raise FetchError("pubmed uids: unexpected JSON shape (%s, expected list "
+                         "of strings)" % type(uids).__name__)
     record = result.get(pmid)
-    if record is None or (isinstance(record, dict) and (
-            record.get("error") or record.get("uid") != pmid)):
+    if pmid not in uids or not isinstance(record, dict):
+        raise FetchError("pubmed record: unexpected JSON shape (PMID %s %s, "
+                         "record %s)" % (pmid, "listed" if pmid in uids
+                                         else "not listed in uids",
+                                         type(record).__name__))
+    if record.get("error"):
+        # The documented per-record answer for a PMID with no document.
         return {"resolver": "pubmed", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["PubMed: PMID not found"]}
-    record = _expect(record, dict, "pubmed record")
+    if record.get("uid") != pmid:
+        raise FetchError("pubmed record: unexpected JSON shape (uid %r for PMID %s)"
+                         % (record.get("uid"), pmid))
     titles = [_optional_text(record.get("title"), "pubmed title")]
     years = set(int(y) for y in re.findall(r"\b(1[89]\d\d|2\d\d\d)\b",
                                            str(record.get("pubdate") or ""))[:1])
@@ -937,14 +971,18 @@ def arxiv(fetcher, source):
     return out
 
 
+# Online-first and print-issue years can differ by up to two years.
+YEAR_TOLERANCE = 2
+
+
 def judge_year(cited, found):
     """Judge the cited year against every answering registry together.
 
     Returns (status or None, reason or None). The year matches when any
-    registry reports it, or when it is within one year of a reported year
-    and title and first author were compared and matched with no registry
-    disagreeing on identifier, title or author (online-first versus issue
-    year). Anything further is a mismatch.
+    registry reports it, or when it is within YEAR_TOLERANCE years of a
+    reported year and title and first author were compared and matched with
+    no registry disagreeing on identifier, title or author (online-first
+    versus print-issue year). Anything further is a mismatch.
     """
     years = sorted({y for o in found for y in (o.get("years") or [])})
     if cited is None or not years:
@@ -956,9 +994,10 @@ def judge_year(cited, found):
         and any(o.get("author_match") is True for o in found)
         and not any(o.get("title_match") is False or o.get("author_match") is False
                     or o.get("ids_match") is False for o in found))
-    if corroborated and min(abs(cited - y) for y in years) <= 1:
-        return "matched", ("year %s is within one year of registry years %s; "
-                           "title and first author match" % (cited, years))
+    if corroborated and min(abs(cited - y) for y in years) <= YEAR_TOLERANCE:
+        return "matched", ("year %s is within %d years of registry years %s "
+                           "(online-first versus print issue); identifier, title "
+                           "and first author match" % (cited, YEAR_TOLERANCE, years))
     return "mismatch", "year differs: cited %s, registries %s" % (cited, years)
 
 
@@ -973,20 +1012,31 @@ def combine(observations, cited_year=None):
     answered = [o for o in observations if o.get("outcome") == "answered"]
     found = [o for o in answered if o["identity_status"] != "not_found"]
     identities = {o["identity_status"] for o in answered}
+    errored = any(o.get("outcome") != "answered" for o in observations)
     year, note = judge_year(cited_year, found)
     notes = [note] if note else []
     if "mismatch" in identities or year == "mismatch":
         identity = "mismatch"
     elif "matched" in identities:
         identity = "matched"
-    elif identities == {"not_found"}:
-        identity = "not_found"  # only when no registry found the record
+    elif identities == {"not_found"} and not errored:
+        identity = "not_found"  # every queried registry answered: no record
     else:
         identity = "unchecked"
+        if identities == {"not_found"}:
+            notes.append("not found by the registries that answered, but another "
+                         "registry errored: identity left unchecked")
+    by_name = {o.get("resolver"): o for o in answered}
+    if (by_name.get("crossref", {}).get("identity_status") == "not_found"
+            and by_name.get("openalex", {}).get("identity_status") == "matched"):
+        # DataCite and other non-Crossref DOIs are absent from Crossref;
+        # OpenAlex is_retracted/is_pulled still carries the retraction check.
+        notes.append("crossref_not_indexed: Crossref has no record of this DOI "
+                     "(e.g. a DataCite DOI); OpenAlex matched it and its "
+                     "is_retracted/is_pulled flags carry the retraction check")
     states = {o["retraction_status"] for o in found}
     concern = any(o.get("concern") for o in found)
-    failed = (any(o.get("outcome") != "answered" for o in observations)
-              or any(o.get("incomplete") for o in found))
+    failed = errored or any(o.get("incomplete") for o in found)
     if "retracted" in states:
         retraction = "retracted"
     elif concern:
@@ -1057,7 +1107,8 @@ def resolve_source(fetcher, source, now):
         "identity_status": identity, "retraction_status": retraction,
         "checked_at": iso(now) if answered else None,
         "resolver_status": resolver_status,
-        "reasons": reasons + notes, "observations": observations}
+        "reasons": reasons + notes, "notes": notes,
+        "observations": observations}
     source.pop("fetched_text", None)
     if texts:
         origin, text, version = texts[0]
