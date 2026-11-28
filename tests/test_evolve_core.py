@@ -495,6 +495,29 @@ class DebugPolicy(unittest.TestCase):
                          "QUEUED_EVAL")
         self.assertTrue(c.call("verify")["ok"])
 
+    def test_binary_deletion_and_addition_headers_parse_and_are_fenced(self):
+        gone = "Binary files a/src/x.png and /dev/null differ\n"
+        self.assertEqual(P.diff_paths(gone), ["src/x.png"])
+        self.assertEqual(P.diff_paths("Binary files /dev/null and b/src/x.png differ\n"),
+                         ["src/x.png"])
+        self.assertEqual(P.diff_paths('Binary files "a/src/x y.png" and /dev/null differ\n'),
+                         ["src/x y.png"])
+        self.assertEqual(P.diff_paths('Binary files /dev/null and "b/src/x y.png" differ\n'),
+                         ["src/x y.png"])
+        self.assertEqual(P.diff_paths("Binary files a/src/x and y.png and /dev/null differ\n"),
+                         ["src/x and y.png"])
+        ok = Camp(self, editable=["src/*"])
+        out = ok.mutate(ok.plan()["slots"][0]["slot"], diff=gone, paths=["src/x.png"])
+        self.assertEqual(out["status"], "QUEUED_EVAL", out)
+        c = Camp(self)
+        for path in ("src/x.png", "eval.py"):
+            for paths in ([], ["src/a.py"]):
+                with self.subTest(path=path, changed_paths=paths):
+                    diff = "Binary files a/%s and /dev/null differ\n" % path
+                    out = c.mutate(c.plan()["slots"][0]["slot"], diff=diff, paths=paths)
+                    self.assertEqual(out["status"], "FENCE_VIOLATION", out)
+                    self.assertIn(path, out["reason"])
+
     def test_infra_failed_node_is_invisible_to_every_novelty_check(self):
         src = {"src/a.py": "LR = 0.1\ndef f(x):\n    return x * LR\n"}
         diff = udiff(["    return x"], ["    return x * scale + bias"])
@@ -648,6 +671,44 @@ class Novelty(unittest.TestCase):
                        diff=udiff(["pass"], [chain.rstrip()]))
         self.assertEqual(out["status"], "QUEUED_EVAL", out)
         self.assertTrue(c.call("verify")["ok"])
+
+    def test_infra_failed_audit_refunds_its_unit_and_reopens_its_cluster(self):
+        c = Camp(self, seed=self.winning_seed("near:n0002"), debug={"max_children": 0})
+        c.step(score=5.0)
+        base = udiff(["    return x"], ["    return x * scale + bias"])
+        twin = udiff(["    return y"], ["    return y * gain + offset"])
+        first = c.mutate(c.plan()["slots"][0]["slot"], diff=base)
+        c.evaluate(first["node_id"], latency=99)
+        for _ in range(8):
+            c.step(latency=99)
+        audit = c.mutate(c.plan()["slots"][0]["slot"], diff=twin)
+        self.assertEqual((audit["status"], audit["audit"]), ("QUEUED_EVAL", True))
+        self.assertEqual(c.archive()["audit_units"], 1)
+        self.assertIn("near:n0002", c.archive()["clusters"])
+        c.evaluate(audit["node_id"], "EVAL_INFRA_FAILED")
+        arch = c.archive()
+        self.assertEqual(arch["audit_units"], 0)
+        self.assertNotIn("near:n0002", arch["clusters"])
+        again = c.mutate(c.plan()["slots"][0]["slot"], diff=twin)
+        self.assertEqual((again["status"], again["audit"]), ("QUEUED_EVAL", True), again)
+        self.assertEqual(c.archive()["audit_units"], 1)
+        self.assertEqual(c.archive()["clusters"]["near:n0002"]["admitted"], again["node_id"])
+        self.assertTrue(c.call("verify")["ok"])
+
+    def test_hunk_body_lines_that_look_like_file_headers_are_changed_lines(self):
+        one, many = udiff(["--1"], ["pass"]), udiff(["--999"], ["pass"])
+        self.assertIn("---1", one)
+        self.assertEqual(P.canonical_hunks(one), [["-", "-", "-", "1"], ["+", "pass"]])
+        self.assertNotEqual(P.hunk_features(one), P.hunk_features(many))
+        self.assertLess(P.similarity(P.hunk_features(one), P.hunk_features(many)), 0.5)
+        plus = udiff(["pass"], ["++x"])
+        self.assertEqual(P.canonical_hunks(plus), [["-", "pass"], ["+", "+", "+", "v0"]])
+        self.assertEqual(P.canonical_hunks("-x\n+y\n"), [["-", "v0"], ["+", "v1"]])
+        c = Camp(self)
+        c.step(score=1.0)
+        a = c.mutate(c.plan()["slots"][0]["slot"], diff=one)
+        b = c.mutate(c.plan()["slots"][0]["slot"], diff=many)
+        self.assertEqual((a["status"], b["status"]), ("QUEUED_EVAL", "QUEUED_EVAL"), b)
 
     def test_debug_child_of_buggy_parent_is_exempt_from_similarity(self):
         c = Camp(self, debug={"probability": 1.0, "max_fraction": 0.3})

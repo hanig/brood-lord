@@ -319,6 +319,30 @@ TOKEN = re.compile(r"[A-Za-z_]\w*|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?|\S")
 KEEP = set(keyword.kwlist) | set(dir(builtins))
 
 
+def _changed_lines(diff):
+    """'+'/'-' lines of a unified diff. Inside a hunk the header's line counts decide,
+    so a removed `--1` (`---1`) or added `++x` (`+++x`) is content, not a file header."""
+    out, left = [], [0, 0]
+    for line in diff.split("\n"):
+        tag = line[:1]
+        if tag not in (" ", "-", "+", "", "\\"):
+            left = [0, 0]  # malformed body: diff_paths refuses it, features stay lenient
+        if left[0] > 0 or left[1] > 0:
+            if tag == "\\":
+                continue
+            left[0] -= tag in (" ", "-", "")
+            left[1] -= tag in (" ", "+", "")
+            if tag in ("+", "-"):
+                out.append(line)
+            continue
+        m = HUNK.match(line)
+        if m:
+            left = [int(m.group(1) or 1), int(m.group(2) or 1)]
+        elif tag in ("+", "-") and not line.startswith(("+++", "---")):
+            out.append(line)  # headerless fragment: the old prefix rule
+    return out
+
+
 def canonical_hunks(diff):
     """Changed lines of a unified diff with local names alpha-renamed by first use.
 
@@ -326,9 +350,7 @@ def canonical_hunks(diff):
     `x.mean()` and `x.median()` stay distinct edits.
     """
     names, lines = {}, []
-    for line in diff.splitlines():
-        if line[:1] not in ("+", "-") or line.startswith(("+++", "---")):
-            continue
+    for line in _changed_lines(diff):
         toks, prev = [line[0]], ""
         for t in TOKEN.findall(line[1:]):
             if (t[0].isalpha() or t[0] == "_") and t not in KEEP and prev != ".":
@@ -347,8 +369,7 @@ def hunk_features(diff):
     """Token 5-shingles and AST 3-grams of the canonicalized changed hunks."""
     flat = [t for toks in canonical_hunks(diff) for t in toks + ["\n"]]
     shingles = {_h(flat[i:i + 5]) for i in range(max(1, len(flat) - 4))} if flat else set()
-    added = "\n".join(l[1:] for l in diff.splitlines()
-                      if l.startswith("+") and not l.startswith("+++"))
+    added = "\n".join(l[1:] for l in _changed_lines(diff) if l[0] == "+")
     grams = set()
     try:
         types = [type(n).__name__ for n in ast.walk(ast.parse(textwrap.dedent(added)))]
@@ -502,7 +523,15 @@ def _strip(path, prefix):
 
 
 def _pair(rest, sep):
-    """Split 'a/X<sep>b/Y'; equal X and Y, or exactly one '<sep>b/', else ambiguous."""
+    """Split 'a/X<sep>b/Y'; equal X and Y, or exactly one '<sep>b/', else ambiguous.
+
+    A side that is `/dev/null` (an added or deleted file) is split off first.
+    """
+    null = "/dev/null"
+    if rest.startswith(null + sep):
+        return null, _only_path(rest[len(null + sep):])
+    if rest.endswith(sep + null):
+        return _only_path(rest[:-len(sep + null)]), null
     if rest.startswith('"'):
         old, tail = _git_path(rest)
         if not tail.startswith(sep):

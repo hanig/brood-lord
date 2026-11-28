@@ -387,6 +387,7 @@ def h_eval(st, cfg, inp):
         if result == "EVAL_INFRA_FAILED":
             st["evals_reserved"] -= 1  # the reservation bought no evaluation
             void_skeleton(st, node["skeleton_sha256"])
+            void_audit(st, node)
         out.update(status=node["status"], excluded=True)
         return out
     if not node["audit"]:
@@ -409,6 +410,16 @@ def h_eval(st, cfg, inp):
     out.update(status=node["status"], reward=reward, cell=node["cell"], improved=improved,
                fitness=node["fitness"])
     return out
+
+
+def void_audit(st, node):
+    """Refund an infra-voided audit and reopen its cluster, as if never drawn."""
+    if not node["audit"]:
+        return
+    st["audit_units"] = max(0, st["audit_units"] - 1)
+    cluster = (node["novelty"] or {}).get("cluster")
+    if cluster and (st["clusters"].get(cluster) or {}).get("admitted") == node["node_id"]:
+        del st["clusters"][cluster]
 
 
 def void_skeleton(st, sk):
