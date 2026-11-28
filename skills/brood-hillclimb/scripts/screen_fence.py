@@ -12,8 +12,10 @@ import argparse
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 NEVER_EDITABLE = (".gitignore", ".gitattributes", ".gitmodules")
 GIT_FLAGS = ("-c", "core.fileMode=true", "-c", "core.symlinks=true", "-c", "core.quotePath=false")
@@ -85,10 +87,10 @@ def harness_relpaths(harness, root):
     return rels
 
 
-def git(root, *args):
+def git(root, *args, extra_env=None, stdin=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
-    proc = subprocess.run(["git", "-C", root] + list(GIT_FLAGS) + list(args),
+    env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", **(extra_env or {}))
+    proc = subprocess.run(["git", "-C", root] + list(GIT_FLAGS) + list(args), input=stdin,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if proc.returncode:
         raise FenceError("git %s failed: %s" % (args[0], proc.stderr.decode("utf-8", "replace").strip()))
@@ -146,6 +148,36 @@ def inspect(repo_dir, entries, harness=(), base_commit=None):
     root = os.path.realpath(os.fsdecode(git(repo_dir, "rev-parse", "--show-toplevel").strip()))
     base = git(root, "rev-parse", "--verify", "--quiet", "%s^{commit}" % (base_commit or "HEAD")).decode().strip()
     head = git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").decode().strip()
+    scratch = tempfile.mkdtemp(prefix="screen-fence-")
+    try:
+        return _inspect(root, entries, harness, base, head, scratch)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _worktree_index(root, base, scratch):
+    """Git env for a scratch index holding the working tree over the base paths and the real index's paths.
+
+    The index is seeded from `base` and refreshed from disk, so an index-only change (`git rm --cached`, a
+    staged edit later undone on disk) is invisible while every working-tree change shows. New blobs go to a
+    scratch object dir that borrows the repo's objects as an alternate; the repo's .git is not written.
+    """
+    objects = os.fsdecode(git(root, "rev-parse", "--git-path", "objects").strip())
+    objects = objects if os.path.isabs(objects) else os.path.join(root, objects)
+    env = {"GIT_INDEX_FILE": os.path.join(scratch, "index"), "GIT_OBJECT_DIRECTORY": os.path.join(scratch, "objects"),
+           "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.realpath(objects)}
+    os.mkdir(env["GIT_OBJECT_DIRECTORY"])
+    git(root, "read-tree", base, extra_env=env)
+    paths = set(_paths(git(root, "ls-files", "-z", "--cached", extra_env=env)))
+    paths |= set(_paths(git(root, "ls-files", "-z", "--cached")))  # the real index: what `git add` already named
+    if paths:
+        git(root, "update-index", "--add", "--remove", "-z", "--stdin", extra_env=env,
+            stdin=b"".join(os.fsencode(p) + b"\0" for p in sorted(paths)))
+    return env
+
+
+def _inspect(root, entries, harness, base, head, scratch):
+    env = _worktree_index(root, base, scratch)
     real_harness = {os.path.realpath(h) for h in harness}
     found, labels = {}, {}
 
@@ -153,10 +185,12 @@ def inspect(repo_dir, entries, harness=(), base_commit=None):
         found.setdefault((path, kind), {"path": path, "kind": kind, "detail": detail})
 
     for old, new, status, (src, dst) in (r for r in _raw(git(
-            root, "diff", "--raw", "-z", "-M", "-C", "--find-copies-harder", "--no-ext-diff", base)) if len(r[3]) == 2):
+            root, "diff", "--cached", "--raw", "-z", "-M", "-C", "--find-copies-harder", "--no-ext-diff", base,
+            extra_env=env)) if len(r[3]) == 2):
         labels[dst] = ("renamed" if status[0] == "R" else "copied", "from " + src)
     changed = set()
-    for old, new, status, (path,) in _raw(git(root, "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base)):
+    for old, new, status, (path,) in _raw(git(root, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                                              base, extra_env=env)):
         changed.add(path)
         if not allowed(path, entries):
             kind, detail = labels.get(path, (_kind(old, new, status), "%s -> %s" % (old, new)))
@@ -166,8 +200,9 @@ def inspect(repo_dir, entries, harness=(), base_commit=None):
         code, path = entry[:2], entry[3:]
         if "U" in code or code in ("AA", "DD"):  # the evaluated worktree is judged by the diff above
             flag(path, "unmerged", code)
-    others = set(_paths(git(root, "ls-files", "-z", "--others")))
-    ignored = set(_paths(git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-per-directory=.gitignore")))
+    others = set(_paths(git(root, "ls-files", "-z", "--others", extra_env=env)))
+    ignored = set(_paths(git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-per-directory=.gitignore",
+                             extra_env=env)))
     for path in sorted(others):
         if path.rstrip("/").split("/")[-1] in NEVER_EDITABLE:
             flag(path, "ignore_rules", "untracked ignore or attribute file")
@@ -175,7 +210,7 @@ def inspect(repo_dir, entries, harness=(), base_commit=None):
             changed.add(path)
             if not allowed(path, entries):
                 flag(path, "untracked")
-    tracked = _paths(git(root, "ls-files", "-z", "--cached"))
+    tracked = _paths(git(root, "ls-files", "-z", "--cached", extra_env=env))
     for path in sorted(changed | {p for p in tracked if allowed(p, entries)}):  # unchanged symlinks count too
         full = os.path.join(root, path)
         if not allowed(path, entries) or not os.path.lexists(full):

@@ -219,7 +219,7 @@ class TestStateAndLedger(Base):
 
 @unittest.skipUnless(GIT, "git is required for the fence fixtures")
 class TestFence(Base):
-    def repo(self):
+    def repo(self, base_arg=None):
         repo = self.tmp / ("repo%d" % len(self.out))
         (repo / "harness").mkdir(parents=True)
         git(repo, "init", "-q")
@@ -231,7 +231,7 @@ class TestFence(Base):
         self.repo_dir, self.base = repo, git(repo, "rev-parse", "HEAD")
         self.state = str(self.tmp / ("s%d" % len(self.out)))
         harness = [str(repo / "harness" / "eval.py"), str(repo / "harness" / "split.txt")]
-        self.assertEqual(self.init("--repo-dir", str(repo), "--base-commit", self.base, harness=harness), 0)
+        self.assertEqual(self.init("--repo-dir", str(repo), "--base-commit", base_arg or self.base, harness=harness), 0)
         return repo
 
     def fence_kinds(self):
@@ -296,6 +296,45 @@ class TestFence(Base):
                 self.assertEqual(code, 2)
                 self.assertIn(expected, kinds)
 
+    def test_index_only_removal_is_not_a_violation_but_a_disk_change_is(self):
+        repo = self.repo()
+        git(repo, "rm", "-q", "--cached", "other.py")  # index drops it; the file on disk still matches the base
+        self.assertTrue((repo / "other.py").exists())
+        self.assertEqual(self.fence_kinds()[:2], (0, []))
+        loose = sorted(p for p in (repo / ".git" / "objects").rglob("*") if p.is_file())
+        (repo / "other.py").write_text("y")
+        self.assertEqual(self.fence_kinds()[:2], (2, [("other.py", "modified")]))
+        self.assertEqual(sorted(p for p in (repo / ".git" / "objects").rglob("*") if p.is_file()), loose)
+        (repo / "other.py").unlink()
+        self.assertEqual(self.fence_kinds()[:2], (2, [("other.py", "deleted")]))
+        repo = self.repo()
+        (repo / "other.py").unlink()  # still in the real index, gone from disk
+        self.assertEqual(self.fence_kinds()[:2], (2, [("other.py", "deleted")]))
+
+    def test_base_commit_is_pinned_to_a_sha_at_init(self):
+        repo = self.repo(base_arg="HEAD")
+        lock = json.loads((Path(self.state) / "campaign.lock.json").read_text())
+        self.assertEqual(lock["base_commit"], self.base)
+        self.assertRegex(lock["base_commit"], "^[0-9a-f]{40}$")
+        (repo / "other.py").write_text("y")
+        git(repo, "commit", "-qam", "advance the branch past the pinned base")
+        self.assertEqual(self.fence_kinds()[:2], (2, [("other.py", "modified")]))
+        moved = self.cli("check-fence", "--repo-dir", str(repo), "--base-commit", "HEAD")
+        self.assertEqual((moved, "pinned" in self.out[-1]), (2, True))
+        self.assertEqual(self.cli("check-fence", "--repo-dir", str(repo), "--base-commit", self.base.upper()), 2)
+        self.assertEqual(self.last()["base_commit"], self.base)
+        for self.state, ref in ((str(self.tmp / "nr1"), "HEAD"), (str(self.tmp / "nr2"), "main"),
+                                (str(self.tmp / "nr3"), self.base[:12])):
+            self.assertEqual((self.init("--base-commit", ref), "40-hex" in self.out[-1]), (2, True))
+            self.assertFalse((Path(self.state) / "campaign.lock.json").exists())
+        self.state = str(self.tmp / "nr4")
+        self.assertEqual(self.init("--base-commit", self.base.upper()), 0)
+        lock = json.loads((Path(self.state) / "campaign.lock.json").read_text())
+        self.assertEqual(lock["base_commit"], self.base)
+        self.state = str(self.tmp / "nr5")
+        self.assertEqual((self.init("--repo-dir", str(repo), "--base-commit", "no-such-ref"), "does not name" in self.out[-1]),
+                         (2, True))
+
     def test_allowlist_validation_refuses_harness_overlap(self):
         repo = self.repo()
         (repo / "link.py").symlink_to("harness/eval.py")
@@ -344,9 +383,16 @@ class TestConfirmation(Base):
                                                             hypothesis="faster " + i, expected_limiter="memory", **extra)
                                                        for i in ids])
 
-    def seal(self, batch, *ids, holdout="0" * 64, **extra):
+    def seal(self, batch, *ids, holdout="0" * 64, holdout_id="holdout-1", **extra):
         return self.cli("seal", "--batch-id", batch, "--finalists-json", self.finalists(*ids, **extra),
-                        "--holdout-id", "holdout-1", "--holdout-sha256", holdout)
+                        "--holdout-id", holdout_id, "--holdout-sha256", holdout)
+
+    def hcli(self, *argv):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return guarded_main(lambda: hc.main(list(argv)))
+
+    def begun(self):
+        return [e for e in map(json.loads, self.ledger().splitlines()) if e["kind"] == "confirm_begin"]
 
     def confirm(self, batch, ident, runs, *extra, hstate=None):
         return self.cli("confirm-promote", "--batch-id", batch, "--finalist-id", ident,
@@ -384,7 +430,7 @@ class TestConfirmation(Base):
         self.assertEqual((self.confirm("b1", "f2", alt(A, B), "--intent-key", "other"), "already spent" in self.out[-1]), (2, True))
         self.assertEqual((self.confirm("b1", "f1", alt(A, B)), "different payload" in self.out[-1]), (2, True))
         self.assertEqual((Path(self.hstate) / "decision.tsv").read_bytes(), rows)
-        self.assertEqual(self.seal("b2", "g1", "g2", "g3"), 0)
+        self.assertEqual(self.seal("b2", "g1", "g2", "g3", holdout="2" * 64, holdout_id="holdout-2"), 0)
         self.assertEqual((self.seal("b3", "k6"), "exceeds the 0 remaining" in self.out[-1]), (2, True))
         self.assertEqual((self.seal("b4", "x", holdout="1" * 64), "exceeds" in self.out[-1]), (2, True))
         self.assertEqual((self.init("--guardrail", "p99:<=:50", "--confirm-slots", "9"), "fixed once" in self.out[-1]), (2, True))
@@ -472,6 +518,78 @@ class TestConfirmation(Base):
         self.assertEqual((self.last()["event"]["record"]["outcome"], self.decisions()[-1][1]), ("confirmed_keep", "keep"))
         self.assertEqual(self.cli("summary", "--json"), 0)
         self.assertEqual(self.last()["confirm_slots"]["spent"], 2)  # the refused bare confirm spent nothing
+
+    def test_paired_threshold_is_the_bonferroni_alpha_in_hillclimb_itself(self):
+        self.assertEqual(rapid.paired_unit_p([1.0] * 6), (Fraction(1, 32), "sign_flip_permutation"))
+        self.init("--guardrail", "p99:<=:50")
+        self.assertEqual(self.seal("b", "f", claim_scope="population"), 0)
+        six = self.write("six.json", [1.0] * 6)  # p = 1/32: passes 1/20, fails 1/100 at K = 5
+        self.assertEqual(self.confirm("b", "f", alt(A, B), "--paired-deltas-json", six), 0)
+        rails = json.loads((Path(self.hstate) / "harness.lock.json").read_text())["guardrails"]
+        self.assertEqual({g["name"]: g["threshold"] for g in rails},
+                         {"p99": 50.0, "bonferroni_rank_sum_p": 0.01, "runs_per_arm_min": 5.0, "paired_unit_p": 0.01})
+        verdict, reasons = self.decisions()[-1][1:]
+        self.assertEqual((verdict, reasons), ("revert", ["guardrail regression: paired_unit_p"]))
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_revert")
+
+    def test_a_revealed_holdout_cannot_take_a_new_batch(self):
+        self.init()
+        self.assertEqual(self.seal("b1", "f1"), 0)
+        self.assertEqual(self.confirm("b1", "f1", alt(A, B)), 0)
+        for holdout_id, digest in (("holdout-1", "0" * 64), ("holdout-1", "3" * 64), ("renamed", "0" * 64)):
+            with self.subTest(holdout_id=holdout_id, digest=digest):
+                code = self.seal("b2", "f2", holdout=digest, holdout_id=holdout_id)
+                self.assertEqual((code, "holdout already revealed" in self.out[-1]), (2, True))
+        self.assertEqual(self.seal("b2", "f2", holdout="4" * 64, holdout_id="holdout-2"), 0)
+        self.state = str(self.tmp / "begun-only")  # a begun slot with no recorded result reveals the holdout too
+        self.init()
+        self.assertEqual(self.seal("b1", "f1"), 0)
+        with unittest.mock.patch.object(rapid, "hillclimb", side_effect=rapid.Refusal("crash after confirm_begin")):
+            self.assertEqual(self.confirm("b1", "f1", alt(A, B), hstate=str(self.tmp / "h-begun")), 2)
+        self.assertEqual(len(self.begun()), 1)
+        for holdout_id, digest in (("holdout-1", "0" * 64), ("other", "0" * 64)):
+            code = self.seal("b2", "f2", holdout=digest, holdout_id=holdout_id)
+            self.assertEqual((code, "holdout already revealed" in self.out[-1]), (2, True))
+        self.assertEqual(self.seal("b2", "f2", holdout="5" * 64, holdout_id="fresh"), 0)
+
+    def test_a_bad_hillclimb_dir_refuses_before_the_slot_is_spent(self):
+        self.init("--guardrail", "p99:<=:50")
+        self.assertEqual(self.seal("b", "f"), 0)
+        seal = self.last()["event"]["record"]
+        lock = json.loads((Path(self.state) / "campaign.lock.json").read_text())
+        (self.tmp / "repo" / ".git").mkdir(parents=True)
+        inside = str(self.tmp / "repo" / "h")
+        self.assertEqual((self.confirm("b", "f", alt(A, B), hstate=inside), "inside the Git worktree" in self.out[-1]), (2, True))
+        self.assertFalse(os.path.exists(inside))
+        incompatible = str(self.tmp / "h-other-rails")
+        self.assertEqual(self.hcli("init", "--state-dir", incompatible, "--harness", str(self.harness), "--metric", "qps",
+                                   "--direction", "higher", "--min-effect", "1", "--guardrail", "p99:<=:50"), 0)
+        self.assertEqual((self.confirm("b", "f", alt(A, B), hstate=incompatible), "guardrails" in self.out[-1]), (2, True))
+        busy = str(self.tmp / "h-busy")
+        rails = ["--guardrail=%s:%s:%r" % (g["name"], g["op"], g["threshold"])
+                 for g in rapid.hillclimb_guardrails(lock, seal, False)]
+        self.assertEqual(self.hcli("init", "--state-dir", busy, "--harness", str(self.harness), "--metric", "qps",
+                                   "--direction", "higher", "--min-effect", "1.0", *rails), 0)
+        self.assertEqual(self.hcli("hypothesize", "--state-dir", busy, "--id", "someone-else", "--hypothesis", "h",
+                                   "--expected-limiter", "l"), 0)
+        self.assertEqual((self.confirm("b", "f", alt(A, B), hstate=busy), "another open hypothesis" in self.out[-1]), (2, True))
+        stray = self.tmp / "h-stray"
+        stray.mkdir()
+        (stray / "decision.tsv").write_text("")
+        self.assertEqual((self.confirm("b", "f", alt(A, B), hstate=str(stray)), "without harness.lock.json" in self.out[-1]),
+                         (2, True))
+        (self.tmp / "h-file").write_text("not a directory")
+        self.assertEqual(self.confirm("b", "f", alt(A, B), hstate=str(self.tmp / "h-file")), 2)
+        bad_runs = [dict(r, arm="C") if i == 0 else r for i, r in enumerate(alt(A, B))]
+        self.assertEqual((self.confirm("b", "f", bad_runs), "malformed" in self.out[-1]), (2, True))
+        self.assertFalse(os.path.exists(self.hstate))
+        self.assertEqual(self.begun(), [])
+        self.assertEqual(self.cli("summary", "--json"), 0)
+        self.assertEqual(self.last()["confirm_slots"]["spent"], 0)
+        self.assertEqual(self.seal("b0", "g", holdout_id="holdout-1"), 0)  # the holdout is not wedged
+        self.assertEqual(self.confirm("b", "f", alt(A, B)), 0)  # same finalist, valid external dir
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+        self.assertEqual(len(self.begun()), 1)
 
 
 if __name__ == "__main__":

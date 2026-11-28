@@ -8,7 +8,7 @@ confirmation results never feed back into screen state.
 
 | File | Written | Holds |
 | --- | --- | --- |
-| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit |
+| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit as a 40-hex SHA |
 | `screen.jsonl` | append-only | one event per line: `screen`, `crash`, `halt`, `seal`, `confirm_begin`, `confirm`, `slots_raised` |
 | `screen.state.json` | after each append | `[size, sha256]` of `screen.jsonl` |
 | `decision.tsv` (hillclimb state dir) | by `hillclimb.py` only | v1 rows, written during `confirm-promote` |
@@ -38,11 +38,15 @@ the stored event and changes nothing; the same key with other inputs exits 2.
 `--editable` entries are repo-relative POSIX fnmatch patterns (`*` crosses `/`); a
 trailing `/` makes a directory prefix. `init` refuses absolute paths, `..`, `.`,
 `.git`, ignore and attribute files, and any entry that covers a harness file by name,
-symlink or realpath. `check-fence` and `record-screen --repo-dir` inspect the worktree
-against the pinned `--base-commit` (else `HEAD`) and report each path outside the
+symlink or realpath. `init` resolves `--base-commit` through `--repo-dir` and stores the
+40-hex SHA, so a moving ref cannot shift the base; a non-SHA without `--repo-dir` is
+refused. `check-fence` and `record-screen --repo-dir` inspect the worktree
+against that pinned base (else `HEAD`) and report each path outside the
 allowlist: modified, added, deleted, renamed, copied, mode changes, type changes,
 unmerged entries and untracked files. The worktree is what gets evaluated, so an
-index-only difference is not a violation. Allowlisted paths, changed or not, that
+index-only difference (`git rm --cached` of an unchanged file) is not a violation: the
+comparison runs through a scratch index seeded from the base and refreshed from disk,
+with new blobs in a scratch object dir, so the repo's `.git` is not written. Allowlisted paths, changed or not, that
 resolve to a harness file or point outside the allowlist are violations too. Only tracked
 `.gitignore` rules hide a file; `.git/info/exclude` and global excludes do not, and a
 new or edited `.gitignore` is itself a violation. A violating screen is recorded as
@@ -80,10 +84,15 @@ optionally `sampling_unit` and `claim_scope`. The seal event records `K`,
 `alpha = 1/(20K)` as an exact fraction, `n_min(K)`, the runs required, the holdout id
 and SHA-256, an optional scorer SHA-256 and the harness hashes. Sealing refuses after
 harness drift, beyond the remaining slots, when the same holdout id arrives with a
-different digest, and while a confirmation on that holdout is begun but unrecorded.
+different digest, and once a confirmation has begun on any batch sealed with that
+holdout id or digest: the result may be revealed, so a new batch needs a fresh disjoint
+holdout.
 
 Batch and finalist ids match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `confirm-promote`
-runs one sealed finalist. It writes its inputs, appends `confirm_begin` (the slot is
+runs one sealed finalist. It first refuses anything `hillclimb.py` would refuse later:
+malformed inputs, a hillclimb state dir inside a Git worktree or not creatable and
+lockable, a `harness.lock.json` that differs, another open hypothesis or a reused id.
+It then writes its inputs, appends `confirm_begin` (the slot is
 spent from here, whatever the outcome), then calls the untouched `hillclimb.py`:
 `init` on first use, `hypothesize`, `record`. The hillclimb id is
 `<campaign_id>/<batch>/<finalist>`, where `campaign_id` is random at `init`, so

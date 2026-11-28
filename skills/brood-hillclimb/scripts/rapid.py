@@ -36,6 +36,7 @@ PERMUTATION_MAX = 16  # exact sign-flip enumeration up to 2**16; exact sign test
 RESERVED = ("bonferroni_rank_sum_p", "runs_per_arm_min", "paired_unit_p")
 MEASURED = ("advance", "flat", "regress", "timeout")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # batch and finalist ids name files and hillclimb ids
 J = os.path.join
 
@@ -263,6 +264,21 @@ def emit(obj):
     print(json.dumps(obj, indent=1, sort_keys=True))
 
 
+def resolve_commit(ref, repo_dir):
+    """A full lowercase 40-hex commit SHA; a moving ref needs --repo-dir to resolve it."""
+    if not repo_dir:
+        if not HEX40.match(ref):
+            raise Refusal("--base-commit %r is not a 40-hex SHA; pass --repo-dir to resolve it" % ref)
+        return ref.lower()
+    try:
+        out = fence.git(repo_dir, "rev-parse", "--verify", "--quiet", "%s^{commit}" % ref).decode().strip()
+    except fence.FenceError as exc:
+        raise Refusal("--base-commit %r does not name a commit in %s: %s" % (ref, repo_dir, exc))
+    if not HEX40.match(out):
+        raise Refusal("--base-commit %r resolved to %r, not a 40-hex SHA" % (ref, out))
+    return out.lower()
+
+
 def config_from(args):
     k = args.confirm_slots
     needed = n_min(k)
@@ -287,7 +303,8 @@ def config_from(args):
             "confirm_slots": k, "runs_per_arm": needed if args.runs_per_arm is None else args.runs_per_arm,
             "runs_per_arm_explicit": args.runs_per_arm is not None, "sampling_unit": args.sampling_unit,
             "claim_scope": args.claim_scope, "scorer_mode": args.scorer_mode, "scorer_boundary": args.scorer_boundary,
-            "guardrails": args.guardrail, "base_commit": args.base_commit,
+            "guardrails": args.guardrail,
+            "base_commit": resolve_commit(args.base_commit, args.repo_dir) if args.base_commit else None,
             "noise_band": {"mad_scale": MAD_SCALE, "width": NOISE_WIDTH}}
 
 
@@ -333,10 +350,11 @@ def cmd_init(args, state):
     return 0
 
 
-def base_for(lock, asked):
-    if lock.get("base_commit") and asked and asked != lock["base_commit"]:
-        raise Refusal("base commit is pinned at %s" % lock["base_commit"])
-    return lock.get("base_commit") or asked
+def base_for(lock, asked, repo_dir):
+    pinned = lock.get("base_commit")
+    if pinned and asked and resolve_commit(asked, repo_dir) != pinned:
+        raise Refusal("base commit is pinned at %s" % pinned)
+    return pinned or asked
 
 
 def run_fence(lock, repo_dir, base):
@@ -349,7 +367,7 @@ def run_fence(lock, repo_dir, base):
 def cmd_check_fence(args, state):
     """run the editable-file fence and the harness freeze check"""
     campaign = Campaign(state)
-    report = run_fence(campaign.lock, args.repo_dir, base_for(campaign.lock, args.base_commit))
+    report = run_fence(campaign.lock, args.repo_dir, base_for(campaign.lock, args.base_commit, args.repo_dir))
     report["harness_drift"] = campaign.drift()
     report["clean"] = report["clean"] and not report["harness_drift"]
     emit(report)
@@ -424,7 +442,7 @@ def cmd_record_screen(args, state):
               "notes": args.notes, "baseline_values": baseline}
     violations = []
     if args.repo_dir:
-        report = run_fence(campaign.lock, args.repo_dir, base_for(campaign.lock, args.base_commit))
+        report = run_fence(campaign.lock, args.repo_dir, base_for(campaign.lock, args.base_commit, args.repo_dir))
         violations = report["violations"]
         record["fence"] = {"base_commit": report["base_commit"], "head": report["head"], "violations": violations}
     if violations:
@@ -507,14 +525,13 @@ def cmd_seal(args, state):
     remaining = facts["K"] - facts["sealed"]
     if len(finalists) > remaining:
         raise Refusal("batch of %d exceeds the %d remaining of K=%d confirmation slots" % (len(finalists), remaining, facts["K"]))
+    revealed = {b for (b, _f) in list(facts["begun"]) + list(facts["done"])}  # a begun slot may already have seen it
     for s in facts["seals"]:
-        if s["holdout_id"] != args.holdout_id:
-            continue
-        if s["holdout_sha256"] != args.holdout_sha256:
+        if s["batch_id"] in revealed and (args.holdout_id == s["holdout_id"] or args.holdout_sha256 == s["holdout_sha256"]):
+            raise Refusal("holdout already revealed; use a fresh disjoint holdout (batch %s confirmed on holdout %s, "
+                          "sha256 %s)" % (s["batch_id"], s["holdout_id"], s["holdout_sha256"]))
+        if s["holdout_id"] == args.holdout_id and s["holdout_sha256"] != args.holdout_sha256:
             raise Refusal("holdout %s changed since batch %s sealed it" % (args.holdout_id, s["batch_id"]))
-        open_ = [f for (b, f) in facts["begun"] if b == s["batch_id"] and (b, f) not in facts["done"]]
-        if open_:
-            raise Refusal("batch %s on holdout %s has an unsealed mutation in flight: %s" % (s["batch_id"], args.holdout_id, open_))
     k = facts["K"]
     screened = {e["record"]["commit"]: e["record"]["attempt_id"] for e in facts["attempts"]}
     record = {"batch_id": args.batch_id, "finalists": [dict(f, screened_attempt=screened.get(f["commit"])) for f in finalists],
@@ -536,11 +553,12 @@ def hillclimb(*argv):
 
 
 def hillclimb_guardrails(lock, seal, paired):
+    bound = float(Fraction(seal["alpha"]["numerator"], seal["alpha"]["denominator"]))  # Bonferroni 1/(20K)
     rails = list(lock["guardrails"]) + [
-        {"name": "bonferroni_rank_sum_p", "op": "<", "threshold": float(Fraction(seal["alpha"]["numerator"], seal["alpha"]["denominator"]))},
+        {"name": "bonferroni_rank_sum_p", "op": "<", "threshold": bound},
         {"name": "runs_per_arm_min", "op": ">=", "threshold": float(seal["runs_required"])}]
     if paired:
-        rails.append({"name": "paired_unit_p", "op": "<=", "threshold": rails[-2]["threshold"]})
+        rails.append({"name": "paired_unit_p", "op": "<=", "threshold": bound})
     return rails
 
 
@@ -561,6 +579,65 @@ def same_decision_inputs(decision, runs, check, computed):
             and canonical(decision.get("guardrails")) == canonical(computed))
 
 
+def record_inputs(runs, check, seen, deltas):
+    """The parse hillclimb.py record applies to its inputs, run before a slot is spent; returns (a, b, deltas)."""
+    try:
+        if not isinstance(runs, list) or not isinstance(seen, dict) or not isinstance(check, dict):
+            raise TypeError("runs must be a JSON list; checklist and guardrails must be JSON objects")
+        for r in runs:
+            {"A": "A", "B": "B"}[r["arm"]]
+            hc.num(r["value"])
+            hc.num(r.get("errors", 0), 0, (int,))
+        a = [finite(r["value"], "run value") for r in runs if r["arm"] == "A"]
+        b = [finite(r["value"], "run value") for r in runs if r["arm"] == "B"]
+        for v in seen.values():
+            hc.num(v)
+        if check.get("errors") is not None:
+            hc.num(check["errors"], 0, (int,))
+        if deltas is not None and (not isinstance(deltas, list) or not deltas):
+            raise TypeError("paired deltas must be a non-empty JSON list")
+        deltas = None if deltas is None else [finite(d, "paired delta") for d in deltas]
+    except (TypeError, KeyError, AttributeError, ValueError) as exc:
+        raise Refusal("malformed JSON input: %r" % exc)
+    missing = [q for q in hc.BENCHMARK_QUESTIONS if not str(check.get(q) or "").strip()]
+    if missing:
+        raise Refusal("checklist lacks answers to: " + "; ".join(missing))
+    if set(seen) & set(RESERVED):
+        raise Refusal("guardrails JSON may not carry the computed fields %s" % ", ".join(RESERVED))
+    return a, b, deltas
+
+
+def hillclimb_state_ready(hstate, lock, rails, hid, runs, check, computed):
+    """Refuse now whatever would make hillclimb.py refuse after confirm_begin; returns (initialized, decided rows)."""
+    where = hc.worktree_of(hstate)
+    if where:
+        raise Refusal("hillclimb state dir is inside the Git worktree " + where)
+    initialized, decided = os.path.lexists(J(hstate, "harness.lock.json")), []
+    if initialized:
+        check_hillclimb_lock(hstate, lock, rails)
+        bad, _chain, rows = hc.read_log(hstate)
+        if bad:
+            raise Refusal("hillclimb decision log failed verification: " + "; ".join(bad))
+        decided = [r for kind, r in rows if kind == "decision" and r["id"] == hid]
+        if decided and not same_decision_inputs(decided[-1], runs, check, computed):
+            raise Refusal("hillclimb decision %s was recorded from other inputs; refusing to adopt it" % hid)
+        current = hc.open_hypothesis(rows)
+        if not decided and current and current["id"] != hid:
+            raise Refusal("hillclimb state has another open hypothesis %s" % current["id"])
+        if not decided and not current and any(r["id"] == hid for _kind, r in rows):
+            raise Refusal("hillclimb state already used id %s without a decision" % hid)
+    else:
+        stray = [name for name in ("decision.tsv", "state.json") if os.path.lexists(J(hstate, name))]
+        if stray:
+            raise Refusal("hillclimb state dir holds %s without harness.lock.json" % ", ".join(stray))
+    os.makedirs(hstate, 0o700, exist_ok=True)
+    if not os.access(hstate, os.W_OK | os.X_OK):
+        raise Refusal("hillclimb state dir %s is not writable" % hstate)
+    with open(J(hstate, ".lock"), "a") as held:  # released on close, before hillclimb.py takes it
+        fcntl.flock(held, fcntl.LOCK_EX)
+    return initialized, decided
+
+
 def cmd_confirm_promote(args, state):
     """confirm one sealed finalist through hillclimb.py; spends one slot whatever the outcome"""
     campaign = Campaign(state)
@@ -572,27 +649,7 @@ def cmd_confirm_promote(args, state):
     check = load_input(args.checklist_json, "checklist")
     seen = load_input(args.guardrails_json, "guardrails") if args.guardrails_json else {}
     deltas = load_input(args.paired_deltas_json, "paired deltas") if args.paired_deltas_json else None
-    try:
-        a = [finite(r["value"], "run value") for r in runs if r["arm"] == "A"]
-        b = [finite(r["value"], "run value") for r in runs if r["arm"] == "B"]
-        if len(a) + len(b) != len(runs) or not isinstance(seen, dict) or not isinstance(check, dict):
-            raise TypeError("arms must be A or B; checklist and guardrails must be JSON objects")
-        if deltas is not None and (not isinstance(deltas, list) or not deltas):
-            raise TypeError("paired deltas must be a non-empty JSON list")
-        deltas = None if deltas is None else [finite(d, "paired delta") for d in deltas]
-        for r in runs:  # the same input checks hillclimb.py record applies, before a slot is spent
-            hc.num(r.get("errors", 0), 0, (int,))
-        for v in seen.values():
-            hc.num(v)
-        if check.get("errors") is not None:
-            hc.num(check["errors"], 0, (int,))
-    except (TypeError, KeyError, AttributeError, ValueError) as exc:
-        raise Refusal("malformed JSON input: %r" % exc)
-    missing = [q for q in hc.BENCHMARK_QUESTIONS if not str(check.get(q) or "").strip()]
-    if missing:
-        raise Refusal("checklist lacks answers to: " + "; ".join(missing))
-    if set(seen) & set(RESERVED):
-        raise Refusal("guardrails JSON may not carry the computed fields %s" % ", ".join(RESERVED))
+    a, b, deltas = record_inputs(runs, check, seen, deltas)
     payload = {"batch_id": args.batch_id, "finalist_id": args.finalist_id, "hillclimb_state_dir": hstate,
                "runs": runs, "checklist": check, "guardrails": seen, "paired_deltas": deltas}
     key = args.intent_key or "confirm:%s/%s" % (args.batch_id, args.finalist_id)
@@ -619,20 +676,15 @@ def cmd_confirm_promote(args, state):
     if paired and deltas is None:
         raise Refusal("claim scope %s needs --paired-deltas-json (paired-unit check)" % finalist["claim_scope"])
     rails = hillclimb_guardrails(lock, seal, paired)
-    initialized = os.path.lexists(J(hstate, "harness.lock.json"))
-    if initialized:
-        check_hillclimb_lock(hstate, lock, rails)
-        current = hc.open_hypothesis(hc.read_log(hstate)[2])
-        if current and current["id"] != hid:
-            raise Refusal("hillclimb state has another open hypothesis %s" % current["id"])
     p = hc.rank_sum_p(a, b)
     n = min(len(a), len(b))
     pp, method = paired_unit_p(deltas) if paired else (None, None)
-    work = J(state, "confirm")  # inputs are written before the slot is spent
-    os.makedirs(work, 0o700, exist_ok=True)
     computed = dict(seen, bonferroni_rank_sum_p=float(p), runs_per_arm_min=float(n))
     if paired:
         computed["paired_unit_p"] = float(pp)
+    initialized, decided = hillclimb_state_ready(hstate, lock, rails, hid, runs, check, computed)
+    work = J(state, "confirm")  # inputs are written before the slot is spent
+    os.makedirs(work, 0o700, exist_ok=True)
     files = {}
     for name, data in (("runs", runs), ("checklist", check), ("guardrails", computed)):
         files[name] = J(work, "%s.%s.%s.json" % (args.batch_id, args.finalist_id, name))
@@ -641,18 +693,15 @@ def cmd_confirm_promote(args, state):
         events = campaign.append("confirm_begin", stamp({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
                                                           "hillclimb_id": hid, "hillclimb_state_dir": hstate,
                                                           "slot": len(facts["begun"]) + 1, "K": k}, key, payload))
-    if not initialized:
-        hillclimb("init", "--state-dir", hstate, "--harness", *sorted(lock["files"]), "--metric", lock["metric"],
+    if not initialized:  # NAME=value forms keep a leading '-' in free text from reading as a flag
+        hillclimb("init", "--state-dir", hstate, "--harness", *sorted(lock["files"]), "--metric=" + lock["metric"],
                   "--direction", lock["direction"], "--min-effect", repr(lock["min_effect"]),
-                  *[x for g in rails for x in ("--guardrail", "%s:%s:%r" % (g["name"], g["op"], g["threshold"]))])
-    rows = hc.read_log(hstate)[2]
-    decided = [r for kind, r in rows if kind == "decision" and r["id"] == hid]
-    if decided and not same_decision_inputs(decided[-1], runs, check, computed):
-        raise Refusal("hillclimb decision %s was recorded from other inputs; refusing to adopt it" % hid)
+                  *["--guardrail=%s:%s:%r" % (g["name"], g["op"], g["threshold"]) for g in rails])
     if not decided:
+        rows = hc.read_log(hstate)[2]
         if not any(kind == "hypothesis" and r["id"] == hid for kind, r in rows):
-            hillclimb("hypothesize", "--state-dir", hstate, "--id", hid, "--hypothesis", finalist["hypothesis"],
-                      "--expected-limiter", finalist["expected_limiter"])
+            hillclimb("hypothesize", "--state-dir", hstate, "--id", hid, "--hypothesis=" + finalist["hypothesis"],
+                      "--expected-limiter=" + finalist["expected_limiter"])
         hillclimb("record", "--state-dir", hstate, "--id", hid, "--runs-json", files["runs"],
                   "--checklist-json", files["checklist"], "--guardrails-json", files["guardrails"])
         bad, chain, rows = hc.read_log(hstate)
