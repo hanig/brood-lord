@@ -37,3 +37,20 @@ and `> max(A) - min(A)`, exact two-sided Mann-Whitney U `p < 0.05`, no
 guardrail regression and zero errors. Missing inputs or over 60 runs give
 `inconclusive`; other failures `revert`. `decision.tsv` is append-only; its
 SHA-256 chain catches accidental edits, not tampering.
+
+## Rapid loop and sealed confirmation
+
+`scripts/rapid.py` adds a fast tier beside `decision.tsv` v1, which it never edits
+directly. `init` freezes `campaign.lock.json`: harness hashes, a repo-relative
+`--editable` allowlist disjoint from the harness, a fixed per-run budget, an attempt
+cap and `K` confirmation slots. Per attempt, `record-screen` (or `record-crash`)
+appends to the chained `screen.jsonl`; `--repo-dir` runs the editable-file fence
+first. Screens class each value as advance, flat, regress or timeout against a MAD
+noise band; they carry no p-value and write no `decision.tsv` row. Crash streaks,
+the attempt cap and a second fence violation halt the campaign.
+
+To promote, `seal` the finalists before any reveal, then `confirm-promote` each one:
+it spends a slot and runs `hillclimb.py` with the guardrail rank-sum `p < 1/(20K)`
+and at least `n_min(K)` runs per arm, so a failing slot cannot record `keep`.
+`summary --json`, `verify` and `recover` (torn last line only) inspect the ledger.
+Protocol, flags and limits: `references/rapid-loop.md`.
