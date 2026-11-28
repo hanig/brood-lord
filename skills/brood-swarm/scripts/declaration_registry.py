@@ -121,7 +121,8 @@ CLOSED_DECLARATIONS = {
         placement.behavior-deciding placement.reference-elaboration
         placement.reference-dialect capability.host-policy capability.tracker
         capability.install-boundary paths.skill-directory workflow.order
-        plan.design-step plan.decision-ledger plan.unit-contract plan.gate-advisory
+        plan.design-step plan.literature-grounding plan.decision-ledger
+        plan.unit-contract plan.gate-advisory
         survey.read-before-ask survey.incomplete-walk survey.partition-state
         adoption.context repository.destination repository.source-data
         repository.creation-approval interview.judgment-only
