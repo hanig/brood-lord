@@ -134,3 +134,61 @@ enough for `## Directives`, `min_citations` ids with separators and 16 more
 characters. `record-meta` needs at most
 `max_chars`, a line `## Directives`, and at least `min_citations` (3) distinct
 existing node ids (`n0001` form). The latest directives ride on each plan.
+
+## Dispatch
+
+`evolve_dispatch.py` keeps its bindings in `dispatch.json` beside the ledger
+(slot -> unit -> parent and produced commit -> node; eval unit and attempt ->
+node; promotion batch, lineage and authors) under `dispatch.lock`. It reads
+evolve state by replaying the ledger and writes only through `evolve.py` and
+`rapid.py` with intent keys (`dispatch:code:<slot>`, `dispatch:eval:<node>`,
+`dispatch:promote:<batch>:<node>`, `dispatch:confirm:<node>`,
+`evolve-seal:<batch>`), so a rerun after a crash replays the recorded outcome.
+
+**Stage A.** Unit `evolve-<slot>` is `kind: code` with `scope` equal to
+`editable`, `backend` and `provider` from the arm route, and a prompt carrying
+the parent commit (the base commit for a draft), the base -> parent diff,
+each inspiration's and redirect hint's commit, metrics and incremental diff,
+and the latest `## Directives` (diffs are cut at `--max-diff-chars`).
+`ingest-code` reads `swarm-state.json` in `--swarm-state-dir`: the unit must be
+`READY_FOR_PR` (or `DONE`) with a 40-hex `attempt_produced_heads` entry for its
+attempt. Everything filed comes from Git: `tree_sha256` is
+`git rev-parse <head>^{tree}`, `diff` is `git diff --no-renames <parent> <head>`
+with `a/` and `b/` prefixes, `changed_paths` its name list, `sources` the
+child text of changed regular `.py` files. A head that changes nothing is
+refused; one touching the harness or a path outside `editable` is filed and
+becomes `FENCE_VIOLATION`.
+
+**Stage B.** Unit `evolve-eval-<node>` is `kind: slurm` with output
+`eval_receipt.json` and command `<scorer> --node N --commit SHA
+--harness-sha256 H --receipt "$SWARM_UNIT_DIR/eval_receipt.json"`, where `H`
+is the SHA-256 of the canonical JSON `{path: sha256}` harness map. The receipt
+is `{"attempt_id", "node_id", "git_commit", "harness_sha256", "status",
+"metrics", "behavior"}`; `attempt_id` is the basename of `$SWARM_UNIT_DIR`.
+
+`ingest-eval` maps the eval unit's swarm state:
+
+| Unit and receipt | Filed as |
+|---|---|
+| `PREEMPTED`, `FAILED`, `FAILED_EVIDENCE`, `PREFLIGHT_REFUSED` | `EVAL_INFRA_FAILED` |
+| `DONE`, receipt `attempt_id` is not the judged attempt, or attempt already used by another node | refused, nothing filed |
+| `DONE`, wrong `git_commit` or `harness_sha256` | `INVALID_EVAL` with `tamper` (no arm or parent charge) |
+| `DONE`, status `PREEMPTED` or `EVAL_INFRA_FAILED` | `EVAL_INFRA_FAILED` |
+| `DONE`, status `SCORED`, `BUGGY` or `TIMEOUT` | that status with metrics and behavior |
+
+Any other unit state is refused until it settles.
+
+**Promotion.** `emit-promotion` requires each node to be an eligible `ELITE`,
+the evolve harness (by real path and SHA-256) to equal the rapid campaign's
+`files`, and a pinned rapid base to equal the evolve base. Each finalist's
+lineage is the node, its parent chain to the root and every inspiration's
+chain; its authors are the sorted, distinct identities of those nodes' arms.
+`rapid.py seal` runs first, then `request-promotion`, then the packet is
+written. `ingest-confirmation` reads the rapid `confirm` event (chain-checked),
+requires its commit to be the node's, finds the matching decision row in a
+verified `decision.tsv`, and recomputes the Bonferroni check from the exact
+fractions (`p < alpha`, runs per arm, paired p). Keep needs hillclimb `keep`
+and the check; anything else records `revert`, returns `releasable: false`
+and writes no review spec. On keep the spec's `argv` runs
+`review.py --kind implementation --target T --round 1` with one `--author` per
+lineage author, from a checkout of the node's commit.
