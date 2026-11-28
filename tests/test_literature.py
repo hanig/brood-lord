@@ -72,7 +72,7 @@ def esummary_body(pmid=PMID, title=TITLE, pubtype=("Journal Article",), doi=DOI)
         "articleids": [{"idtype": "doi", "value": doi}]}}}).encode()
 
 
-def efetch_body(abstract=ABSTRACT, comments=""):
+def efetch_body(abstract=ABSTRACT, comments="", pmid=PMID):
     return ("""<?xml version="1.0" ?>
 <!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
 <PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>%s</PMID><Article>
@@ -81,7 +81,7 @@ def efetch_body(abstract=ABSTRACT, comments=""):
 <AuthorList><Author><LastName>Fixture</LastName><ForeName>Ada</ForeName></Author></AuthorList>
 <PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
 </Article>%s</MedlineCitation></PubmedArticle></PubmedArticleSet>"""
-            % (PMID, TITLE, abstract, comments)).encode()
+            % (pmid, TITLE, abstract, comments)).encode()
 
 
 def arxiv_entry(title=TITLE, comment="12 pages", version=2, abstract=ABSTRACT):
@@ -1408,6 +1408,187 @@ class TestReviewRound5Findings(LiteratureCase):
             code, _out, err = self.run_cli("validate", "--input", str(resolved))
         self.assertEqual(code, 2)
         self.assertIn("notes", err)
+
+
+class TestParserHardening(LiteratureCase):
+    """Registry responses that parse but do not answer must never clear a source."""
+
+    def verification(self, resolved):
+        return json.loads(resolved.read_text())["sources"][0]["verification"]
+
+    def observation(self, resolved, resolver):
+        return next(o for o in self.verification(resolved)["observations"]
+                    if o["resolver"] == resolver)
+
+    # 1. A non-Atom arXiv body is an error, never not_found.
+
+    def test_non_atom_arxiv_response_is_an_error_not_not_found(self):
+        bodies = (b"<html>service unavailable</html>", b"<error>rate limit</error>",
+                  b"<feed><entry/></feed>")
+        for body in bodies:
+            with self.subTest(body=body):
+                artifact = self.ingest(
+                    [self.source(doi=None, arxiv_id=ARXIV, year=2021)],
+                    [self.claim()])
+                resolved, _ = self.resolve(artifact, {ARXIV_API: (200, body)})
+                observation = self.observation(resolved, "arxiv")
+                self.assertEqual(observation["outcome"], "error")
+                self.assertIn("not an Atom feed", observation["reason"])
+                verification = self.verification(resolved)
+                self.assertEqual((verification["identity_status"],
+                                  verification["resolver_status"]),
+                                 ("unchecked", "UNVERIFIED_OFFLINE"))
+                claim = self.eligibility(resolved, "--normalize-whitespace")["C1"]
+                self.assertNotEqual(claim["eligibility"], "BLOCKED_NOT_FOUND")
+                self.assertEqual(claim["eligibility"], "UNVERIFIED")
+
+    # 2. An efetch record must carry the requested PMID.
+
+    def test_efetch_for_another_pmid_attaches_nothing(self):
+        bodies = {"different PMID": efetch_body(pmid="27182818"),
+                  "missing PMID": efetch_body().replace(
+                      ("<PMID>%s</PMID>" % PMID).encode(), b""),
+                  "empty PMID": efetch_body(pmid="")}
+        for name, body in bodies.items():
+            with self.subTest(case=name):
+                artifact = self.ingest([self.source(doi=None, pmid=PMID)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, esummary_body()), EFETCH: (200, body)})
+                source = json.loads(resolved.read_text())["sources"][0]
+                self.assertNotIn("fetched_text", source)
+                observation = self.observation(resolved, "pubmed")
+                self.assertTrue(observation["incomplete"])
+                self.assertTrue(any("no PubmedArticle with MedlineCitation/PMID"
+                                    in r for r in observation["reasons"]))
+                verification = self.verification(resolved)
+                self.assertEqual(verification["retraction_status"], "unknown")
+                self.assertEqual(verification["resolver_status"], "PARTIAL")
+                claim = self.eligibility(resolved)["C1"]
+                self.assertNotEqual(claim["quote_status"], "QUOTE_VERIFIED")
+                self.assertNotEqual(claim["eligibility"], "SUPPORTED")
+
+    def test_efetch_set_selects_the_requested_pmid(self):
+        other = efetch_body(abstract="Unrelated abstract.", pmid="27182818")
+        mine = efetch_body()
+        start = b"<PubmedArticle>"
+        body = mine.replace(start, other[other.index(start):other.index(
+            b"</PubmedArticleSet>")] + start, 1)
+        self.assertEqual(body.count(start), 2)
+        artifact = self.ingest([self.source(doi=None, pmid=PMID)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, body)})
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["fetched_text"]["text"], ABSTRACT)
+        self.assertEqual(self.verification(resolved)["retraction_status"], "clear")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+    # 3. A Crossref notice entry that cannot be read is no clear answer.
+
+    def test_malformed_crossref_notices_never_clear(self):
+        def crossref_with(field, value):
+            message = json.loads(crossref_body())["message"]
+            message[field] = value
+            return json.dumps({"message": message}).encode()
+
+        values = {"string": "none", "object": {}, "string item": ["retraction"],
+                  "int type": [{"type": 42}],
+                  "list type": [{"type": ["retraction"]}],
+                  "missing type": [{"DOI": "10.1234/notice"}],
+                  "null type": [{"type": None, "DOI": "10.1234/notice"}],
+                  "empty type": [{"type": " "}],
+                  "int DOI": [{"type": "correction", "DOI": 7}]}
+        for field in ("updated-by", "update-to"):
+            for name, value in values.items():
+                with self.subTest(field=field, case=name):
+                    artifact = self.ingest([self.source()], [self.claim()])
+                    resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                        CROSSREF: (200, crossref_with(field, value))}))
+                    observation = self.observation(resolved, "crossref")
+                    self.assertEqual(observation["outcome"], "error")
+                    self.assertIn("unexpected JSON shape", observation["reason"])
+                    verification = self.verification(resolved)
+                    self.assertNotEqual(verification["retraction_status"], "clear")
+                    self.assertNotEqual(verification["resolver_status"], "RESOLVED")
+                    claim = self.eligibility(resolved, *self.pin())["C1"]
+                    self.assertNotEqual(claim["eligibility"], "SUPPORTED")
+
+    def test_readable_unknown_crossref_notice_type_still_answers(self):
+        notice = {"type": "new_version", "DOI": "10.1234/v2", "source": "publisher"}
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(updated_by=[notice]))}))
+        self.assertEqual(self.verification(resolved)["retraction_status"], "clear")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                         "SUPPORTED")
+
+    # 4. An OpenAlex body without a work and a boolean is_retracted is no answer.
+
+    def test_openalex_empty_error_or_flagless_body_never_clears(self):
+        work = json.loads(openalex_body())
+        bodies = {"empty": b"{}",
+                  "error": b'{"error": "quota exceeded"}',
+                  "error beside work": json.dumps(dict(work, error="quota")).encode(),
+                  "no is_retracted": json.dumps(
+                      {"id": "https://openalex.org/W1", "title": "Paper"}).encode(),
+                  "null is_retracted": json.dumps(
+                      dict(work, is_retracted=None)).encode(),
+                  "no id or title": json.dumps(
+                      {k: v for k, v in work.items()
+                       if k not in ("title", "display_name")}).encode()}
+        for name, body in bodies.items():
+            for crossref in ((200, crossref_body()), (404, b"")):
+                with self.subTest(case=name, crossref=crossref[0]):
+                    artifact = self.ingest([self.source()], [self.claim()])
+                    resolved, _ = self.resolve(artifact, {
+                        CROSSREF: crossref, OPENALEX: (200, body)})
+                    self.assertEqual(self.observation(resolved, "openalex")
+                                     ["outcome"], "error")
+                    verification = self.verification(resolved)
+                    self.assertNotEqual(verification["retraction_status"], "clear")
+                    self.assertNotEqual(verification["resolver_status"], "RESOLVED")
+                    claim = self.eligibility(resolved, *self.pin())["C1"]
+                    self.assertNotEqual(claim["eligibility"], "SUPPORTED")
+
+    # 5. Generational and degree suffixes are not the family name.
+
+    def test_display_family_drops_trailing_suffixes(self):
+        cases = {"Ada Fixture Jr.": "Fixture", "Ada Fixture Jr., Ph.D.": "Fixture",
+                 "Ada Fixture, Jr.": "Fixture", "Jane Doe III, PhD": "Doe",
+                 "John Smith M.D.": "Smith", "Carl Gauss SR": "Gauss",
+                 "Ada Fixture": "Fixture", "Jr.": "Jr.", "": ""}
+        for name, family in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(LIT._display_family(name), family)
+        for display, cited in (("Ada Fixture Jr.", "Ada Fixture"),
+                               ("Ada Fixture Jr.", "Fixture, A."),
+                               ("Jane Doe III, PhD", "Jane Doe"),
+                               ("John Smith M.D.", "John Smith")):
+            with self.subTest(display=display, cited=cited):
+                self.assertTrue(LIT.author_matches(cited,
+                                                   LIT._display_family(display)))
+
+    def test_suffixed_display_names_match_end_to_end(self):
+        for cited in ("Ada Fixture", "Fixture, A."):
+            with self.subTest(registry="openalex", cited=cited):
+                artifact = self.ingest([self.source(authors=[cited])],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    OPENALEX: (200, openalex_body().replace(
+                        b"Ada Fixture", b"Ada Fixture Jr."))}))
+                self.assertEqual(self.observation(resolved, "openalex")
+                                 ["author_match"], True)
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "matched")
+            with self.subTest(registry="arxiv", cited=cited):
+                artifact = self.ingest(
+                    [self.source(doi=None, arxiv_id=ARXIV, year=2021,
+                                 authors=[cited])], [self.claim()])
+                resolved, _ = self.resolve(artifact, {ARXIV_API: (200, arxiv_body(
+                    ).replace(b"Ada Fixture", b"Ada Fixture Jr., Ph.D."))})
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "matched")
+
 
 if __name__ == "__main__":
     unittest.main()

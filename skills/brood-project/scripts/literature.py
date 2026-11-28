@@ -601,10 +601,20 @@ def _name_tokens(name):
     return re.findall(r"[^\W\d_]+", fold(html.unescape(name or "")))
 
 
+NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v", "phd", "md"}
+
+
 def _display_family(name):
-    """Family name of a "Given Family" display name (OpenAlex, arXiv)."""
+    """Family name of a "Given Family" display name (OpenAlex, arXiv).
+
+    Trailing generational and degree suffixes ("Jr.", "III,", "Ph.D.") are
+    dropped first, but never the last remaining token.
+    """
     tokens = (name or "").split()
-    return tokens[-1] if tokens else ""
+    while (len(tokens) > 1 and
+           tokens[-1].strip(".,").replace(".", "").lower() in NAME_SUFFIXES):
+        tokens.pop()
+    return tokens[-1].strip(",") if tokens else ""
 
 
 def author_matches(cited, registry_family):
@@ -715,14 +725,23 @@ def crossref(fetcher, source):
                                                 ids_ok)
     notices = []
     # updated-by sits on the cited work: Retraction Watch records land here.
-    for update in _expect(message.get("updated-by"), list, "crossref updated-by"):
-        notices.append(("updated-by", _expect(update, dict, "crossref updated-by item")))
     # update-to sits on a notice record: the cited DOI is itself a notice.
-    for update in _expect(message.get("update-to"), list, "crossref update-to"):
-        notices.append(("update-to", _expect(update, dict, "crossref update-to item")))
-    retraction, notes = _fold_notices(
-        "Crossref", [(where, u.get("type"), u.get("DOI"),
-                      u.get("source") or u.get("label")) for where, u in notices])
+    for where in ("updated-by", "update-to"):
+        what = "crossref %s" % where
+        for update in _expect(message.get(where), list, what):
+            update = _expect(update, dict, what + " item")
+            kind = update.get("type")
+            # A notice whose type cannot be read might be the retraction.
+            if not isinstance(kind, str) or not kind.strip():
+                raise FetchError("%s item type: unexpected JSON shape (%s, expected "
+                                 "non-empty str)" % (what, type(kind).__name__))
+            notices.append((where, kind,
+                            _optional_text(update.get("DOI"), what + " item DOI"),
+                            _optional_text(update.get("source"),
+                                           what + " item source")
+                            or _optional_text(update.get("label"),
+                                              what + " item label")))
+    retraction, notes = _fold_notices("Crossref", notices)
     if any(NOTICE_PREFIX.match(TAG.sub("", html.unescape(t))) for t in titles if t):
         retraction = "retracted"
         notes.append("Crossref: title carries a retraction or withdrawal notice")
@@ -761,8 +780,14 @@ def openalex(fetcher, source):
         return {"resolver": "openalex", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["OpenAlex: DOI not found"]}
     work = _json_body(body, "openalex")
+    # An HTTP 200 error envelope or empty object is no answer about the work.
+    if "error" in work:
+        raise FetchError("openalex: error envelope (%s)" % str(work["error"])[:200])
     titles = [_optional_text(work.get("title"), "openalex title"),
               _optional_text(work.get("display_name"), "openalex display_name")]
+    work_id = _optional_text(work.get("id"), "openalex id")
+    if not ((work_id or "").strip() or any((t or "").strip() for t in titles)):
+        raise FetchError("openalex work: unexpected JSON shape (no id or title)")
     year = work.get("publication_year")
     years = {year} if isinstance(year, int) and not isinstance(year, bool) else set()
     families = []
@@ -777,8 +802,10 @@ def openalex(fetcher, source):
                                                 [f for f in families if f], ids_ok)
     for flag in ("is_retracted", "is_pulled"):
         value = work.get(flag)
-        # Only a JSON boolean is a retraction answer; "true" or 1 is not.
-        if value is not None and not isinstance(value, bool):
+        # Only a JSON boolean is a retraction answer; "true" or 1 is not, and
+        # a work without is_retracted has given no retraction answer at all.
+        if (value is not None or flag == "is_retracted") \
+                and not isinstance(value, bool):
             raise FetchError("openalex %s: unexpected JSON shape (%s, expected bool)"
                              % (flag, type(value).__name__))
     retraction = "clear"
@@ -866,14 +893,13 @@ def pubmed(fetcher, source):
         status, body = fetcher.get(base + "efetch.fcgi?db=pubmed&retmode=xml&id="
                                    + pmid)
         if status == 200:
-            article = _xml_body(body, "pubmed").find(".//PubmedArticle")
-            if article is not None:
-                detail_checked = True
-                abstract, fetched_families, more = _pubmed_article(article)
-                families = fetched_families or families
-                for state, note in more:
-                    states.add(state)
-                    notes.append(note)
+            article = _pubmed_record(_xml_body(body, "pubmed"), pmid)
+            detail_checked = True
+            abstract, fetched_families, more = _pubmed_article(article)
+            families = fetched_families or families
+            for state, note in more:
+                states.add(state)
+                notes.append(note)
     except FetchError as exc:
         notes.append("PubMed efetch unavailable: %s" % exc)
     identity, reasons, extra = compare_identity(source, titles, years, families,
@@ -891,6 +917,19 @@ def pubmed(fetcher, source):
     if abstract:
         out["text"] = abstract
     return out
+
+
+def _pubmed_record(root, pmid):
+    """The efetch PubmedArticle whose own MedlineCitation/PMID is `pmid`.
+
+    Another article's abstract and correction links say nothing about this
+    PMID, so a set without the requested record is a FetchError.
+    """
+    for article in root.iter("PubmedArticle"):
+        if (article.findtext("MedlineCitation/PMID") or "").strip() == pmid:
+            return article
+    raise FetchError("pubmed efetch: no PubmedArticle with MedlineCitation/PMID %s"
+                     % pmid)
 
 
 def _pubmed_article(article):
@@ -929,6 +968,11 @@ def arxiv(fetcher, source):
         return {"resolver": "arxiv", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["arXiv: id not found"]}
     feed = _xml_body(body, "arxiv")
+    # Only an Atom feed can say an id is absent; an HTML or other error page
+    # with no entries is no answer.
+    if feed.tag != ATOM + "feed":
+        raise FetchError("arxiv: response is not an Atom feed (root %r)"
+                         % feed.tag[:80])
     entry = latest = None
     for candidate in feed.findall(ATOM + "entry"):
         entry_id = (candidate.findtext(ATOM + "id") or "").strip()
