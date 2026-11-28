@@ -292,9 +292,9 @@ def lor_messages(rev, messages, system, timeout, deadline=None, *,
     body = f"{system or ''}\n\n{NO_TOOLS}\n\n---\n\n{(format_messages or _subs.format_messages)(messages)}"
     cmd = [lor, "session", "start", "--canonical-model-id", lor_model_id(rev)]
     cmd += ["--effort", str(rev["effort"])] if rev.get("effort") else []
-    with tempfile.TemporaryDirectory(prefix="hanig-review-lor-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="brood-review-lor-") as tmp:
         cmd += ["--tools", "pass", "--working-directory", tmp,
-                "--title", f"hanig-review {rev.get('name')}"[:80], "--task", "@-"]
+                "--title", f"brood-review {rev.get('name')}"[:80], "--task", "@-"]
         rc, out, err, run_err = _run(cmd, body, env, tmp, seconds)
         sid = (_SID.findall(out) or [None])[0]
         # Untruncated: review.py redacts first, so no secret prefix survives a cut.

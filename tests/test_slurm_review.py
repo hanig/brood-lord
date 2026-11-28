@@ -295,12 +295,12 @@ class TestSlurmExecution(SlurmHost):
         self.assertNotIn("slurm_job_id", results["astra"])
         jobs = {next(a for a in r["argv"] if a.startswith("--job-name=")).split("=", 1)[1]: r
                 for r in self.log("sbatch.log")}
-        self.assertEqual(set(jobs), {"hanig-rev-sonnet-5.5", "hanig-rev-terra"})
+        self.assertEqual(set(jobs), {"brood-rev-sonnet-5.5", "brood-rev-terra"})
         clis = self.log("cli.log")
         self.assertEqual([c["argv"][:2] for c in clis if c["cli"] == "claude"],
                          [["auth", "status"], ["-p", "--model"]])  # auth runs in the job first
         for call in clis:
-            self.assertTrue(Path(call["cwd"]).name.startswith("hanig-review-seat."), call["cwd"])
+            self.assertTrue(Path(call["cwd"]).name.startswith("brood-review-seat."), call["cwd"])
             self.assertEqual(call["env"]["TMPDIR"], call["cwd"])
             for _ in range(100):  # the job's EXIT trap may still be running
                 if not Path(call["cwd"]).exists():
@@ -341,7 +341,7 @@ class TestSlurmExecution(SlurmHost):
                 # traverses a symlink (macOS /var -> /private/var)
                 self.assertEqual(Path(cwd).parent, real.resolve())
                 self.assertNotEqual(Path(cwd).parent, link)
-                self.assertTrue(Path(cwd).name.startswith("hanig-review-seat."), cwd)
+                self.assertTrue(Path(cwd).name.startswith("brood-review-seat."), cwd)
                 self.assertEqual(call["env"]["TMPDIR"], cwd)
                 if call["cli"] == "codex":
                     self.assertEqual(call["argv"][call["argv"].index("-C") + 1], cwd)
@@ -465,6 +465,9 @@ class TestAgentHostDetection(SlurmHost):
                  ({"SLURM_JOB_ID": "999", "SLURM_JOB_NAME": "sh_agentx"}, False),
                  ({"SLURM_JOB_ID": "999", "SLURM_PTY_PORT": "39995", "LOR_SESSION_ID": ""}, False),
                  ({"SLURM_JOB_ID": "999", "SLURM_PTY_PORT": "39995",
+                   "SLURM_JOB_NAME": "brood-rev-terra"}, False),
+                 # legacy seat name, submitted before the brood- rename
+                 ({"SLURM_JOB_ID": "999", "SLURM_PTY_PORT": "39995",
                    "SLURM_JOB_NAME": "hanig-rev-terra"}, False),
                  ({"SLURM_JOB_ID": "999"}, False),
                  ({"SLURM_JOB_NAME": "sh_agent"}, False),
@@ -479,7 +482,9 @@ class TestAgentHostDetection(SlurmHost):
         cases = ((self.AGENT, True),
                  ({"SLURM_JOB_ID": "999", "SLURM_PTY_PORT": "39995"}, True),
                  ({"SLURM_JOB_ID": "999"}, False),
-                 ({"SLURM_JOB_ID": "999", "SLURM_JOB_NAME": "hanig-rev-terra"}, False),
+                 ({"SLURM_JOB_ID": "999", "SLURM_JOB_NAME": "brood-rev-terra"}, False),
+                 ({"SLURM_JOB_ID": "999", "SLURM_JOB_NAME": "brood-rev-terra",
+                   "SLURM_PTY_PORT": "39995"}, False),
                  ({"SLURM_JOB_ID": "999", "SLURM_JOB_NAME": "hanig-rev-terra",
                    "SLURM_PTY_PORT": "39995"}, False),
                  ({"SLURM_JOB_ID": "999", "SLURM_PTY_PORT": "39995", "LOR_SESSION_ID": ""}, False),
@@ -614,7 +619,7 @@ class TestPlanSlurmReceipts(SlurmHost):
         jobs = {}
         for sub in self.log("sbatch.log"):  # in submission order per seat
             name = next(a for a in sub["argv"] if a.startswith("--job-name="))
-            jobs.setdefault(name.split("hanig-rev-", 1)[1], []).append(sub["jid"])
+            jobs.setdefault(name.split("brood-rev-", 1)[1], []).append(sub["jid"])
         self.assertEqual({k: len(v) for k, v in jobs.items()}, {"sonnet-5.5": 2, "terra": 2})
         record = [json.loads(x) for x in Path(report["journal"]["path"]).read_text().splitlines()]
         self.assertEqual(len(record), 1)
