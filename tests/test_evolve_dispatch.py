@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.watchdog_guard import guarded_main
 
@@ -48,6 +49,7 @@ def alt(a, b):
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class World(unittest.TestCase):
     seed = "s1"  # with these scores: arm_a draft -> arm_b child -> arm_a grandchild
+    novelty = None
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -74,6 +76,8 @@ class World(unittest.TestCase):
                "arms": [{"arm_id": "arm_a", "route": ROUTE_A, "style": "diff", "enabled": True},
                         {"arm_id": "arm_b", "route": ROUTE_B, "style": "diff", "enabled": True}],
                "budgets": {"max_nodes": 40, "max_evals": 40}, "seed": self.seed}
+        if self.novelty:
+            cfg["novelty"] = self.novelty
         self.evolve("init", "--config", self.put(cfg), "--harness-root", str(self.tmp / "h"))
 
     # ------------------------------------------------------------ helpers
@@ -366,6 +370,51 @@ class EndToEnd(World):
         self.assertIn("differs from the rapid campaign lock", out)
         self.assertEqual(self.node("n0001")["status"], "ELITE")
 
+    def promote(self, *nodes, batch="b1", code=0):
+        argv = [x for nid in nodes for x in ("--node", nid)]
+        return self.dispatch("emit-promotion", *argv, "--rapid-state-dir", str(self.tmp / "rapid"),
+                             "--batch-id", batch, "--holdout-id", "h1", "--holdout-sha256", "0" * 64,
+                             "--out", str(self.tmp / "p.json"), code=code)
+
+    def test_emit_promotion_resumes_after_a_crash_before_dispatch_json_is_saved(self):
+        _s, _p, (n1,) = self.generation(lambda s: {"src/solver.py": SNIPPETS[0]}, 1.0, 5)
+        _s, _p, (n2,) = self.generation(lambda s: {"src/solver.py": SNIPPETS[0] + SNIPPETS[1]}, 2.0, 25)
+        n1, n2 = n1["node_id"], n2["node_id"]
+        self.rapid_init(self.tmp / "h" / "eval.py")
+        real = D.evolve
+
+        def crash_on_n2(state_dir, command, *argv, **kw):
+            if command == "request-promotion" and n2 in argv:
+                raise D.Refusal("simulated crash after sealing and requesting " + n1)
+            return real(state_dir, command, *argv, **kw)
+
+        with mock.patch.object(D, "evolve", side_effect=crash_on_n2):
+            self.assertIn("simulated crash", self.promote(n1, n2, code=2))
+        self.assertEqual([self.node(n)["status"] for n in (n1, n2)], ["PROMOTION_REQUESTED", "ELITE"])
+        self.assertEqual(self.rapid("summary", "--json")["sealed_batches"][0]["finalists"], [n1, n2])
+        bind_path = Path(self.state) / D.BIND
+        bind = json.loads(bind_path.read_text())
+        self.assertEqual(sorted(bind["promotions"]), [n1])  # bound before the loop moved on
+        bind["promotions"] = {}  # the crash also lost that save
+        bind_path.write_text(json.dumps(bind))
+
+        self.assertIn("outside batch b2", self.promote(n1, batch="b2", code=2))
+        packet = self.promote(n1, n2)
+        self.assertTrue(packet["seal_replayed"])
+        self.assertEqual([f["node_id"] for f in packet["finalists"]], [n1, n2])
+        self.assertEqual([self.node(n)["status"] for n in (n1, n2)], ["PROMOTION_REQUESTED"] * 2)
+        promos = json.loads(bind_path.read_text())["promotions"]
+        self.assertEqual({k: v["batch_id"] for k, v in promos.items()}, {n1: "b1", n2: "b1"})
+        self.assertEqual(self.evolve("verify")["ok"], True)
+
+    def test_a_request_with_the_batch_intent_but_no_rapid_seal_is_not_resumable(self):
+        _s, _p, (n1,) = self.generation(lambda s: {"src/solver.py": SNIPPETS[0]}, 1.0, 5)
+        n1 = n1["node_id"]
+        self.rapid_init(self.tmp / "h" / "eval.py")
+        self.evolve("request-promotion", "--node", n1, "--intent-key", "dispatch:promote:b1:" + n1)
+        self.assertIn("outside batch b1", self.promote(n1, code=2))
+        self.assertEqual(self.rapid("summary", "--json")["sealed_batches"], [])
+
     def test_protected_scripts_are_untouched(self):
         paths = ["skills/brood-swarm/scripts/unit.py", "skills/brood-hillclimb/scripts/hillclimb.py"]
         for ref in ("HEAD", "origin/main"):
@@ -375,6 +424,40 @@ class EndToEnd(World):
             proc = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", ref, "--"] + paths,
                                   stdout=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(proc.stdout, "", ref)
+
+
+class RedirectHints(World):
+    novelty = {"mode": "redirect"}
+
+    def test_a_redirect_hint_author_is_excluded_from_review(self):
+        slots = self.evolve("plan-next", "--batch", "2")["slots"]
+        self.mutate_plan()
+        self.assertEqual([(s["action"], s["arm_id"]) for s in slots], [("draft", "arm_a"), ("draft", "arm_b")])
+        n1 = self.ingest_code(slots[0]["slot"], self.commit(self.base, {"src/solver.py": SNIPPETS[0]}))
+        hint = self.ingest_code(slots[1]["slot"], self.commit(self.base, {"src/solver.py": SNIPPETS[0] + "# x\n"}))
+        n1, hint = n1["node_id"], hint["node_id"]
+        self.assertEqual(self.node(hint)["status"], "NEAR_SKIPPED")
+        self.eval_plan()
+        self.receipt(n1, score=1.0, loc=5)
+        self.ingest_eval(n1)
+        child_slots, plan, (child,) = self.generation(
+            lambda s: {"src/solver.py": SNIPPETS[0] + SNIPPETS[1]}, 2.0, 25)
+        slot, child = child_slots[0], child["node_id"]
+        self.assertEqual((slot["arm_id"], slot["parent_id"], slot["inspiration_ids"], slot["hints"]),
+                         ("arm_a", n1, [], [hint]))
+        self.assertIn("Redirect hint " + hint, plan["units"][0]["prompt"])
+        self.assertEqual(self.node(child)["status"], "ELITE")
+        self.rapid_init(self.tmp / "h" / "eval.py")
+        packet = self.dispatch("emit-promotion", "--node", child, "--rapid-state-dir", str(self.tmp / "rapid"),
+                               "--batch-id", "b1", "--holdout-id", "h1", "--holdout-sha256", "0" * 64,
+                               "--out", str(self.tmp / "p.json"))
+        self.assertEqual(packet["finalists"][0]["lineage"], sorted([n1, hint, child]))
+        self.assertEqual(packet["authors"], sorted([ROUTE_A, ROUTE_B]))
+        hstate, check = str(self.tmp / "hc"), self.put(dict({q: "evidence" for q in QS}, errors=0))
+        self.rapid("confirm-promote", "--batch-id", "b1", "--finalist-id", child, "--hillclimb-state-dir",
+                   hstate, "--runs-json", self.put(alt(A, B)), "--checklist-json", check)
+        argv = self.dispatch("ingest-confirmation", "--node", child, "--out", str(self.tmp / "spec.json"))["argv"]
+        self.assertIn(ROUTE_B, [argv[i + 1] for i, x in enumerate(argv) if x == "--author"])
 
 
 if __name__ == "__main__":

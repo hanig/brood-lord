@@ -171,7 +171,11 @@ def arm_agent(cfg, arm_id):
 
 
 def lineage(st, nid):
-    """The node, its parent chain to the root, and every inspiration's chain."""
+    """The node, its parent chain to the root, and every inspiration's and redirect hint's chain.
+
+    Redirect hints live on the node's slot (evolve.py plan-next copies st["hints"][parent]
+    into slot["hints"]); prompt_for embeds their diffs, so their authors are lineage too.
+    """
     seen, todo = set(), [nid]
     while todo:
         cur = todo.pop()
@@ -179,7 +183,8 @@ def lineage(st, nid):
             continue
         seen.add(cur)
         node = st["nodes"][cur]
-        todo += [node["parent_id"]] + list(node["inspiration_ids"])
+        hints = (st["slots"].get(node["slot"]) or {}).get("hints") or []
+        todo += [node["parent_id"]] + list(node["inspiration_ids"]) + list(hints)
     return sorted(seen)
 
 
@@ -388,13 +393,15 @@ def cmd_emit_promotion(a, state_dir):
     finalists, entries = [], []
     for nid in a.node:
         node = st["nodes"].get(nid)
-        again = (bind["promotions"].get(nid) or {}).get("batch_id") == a.batch_id
-        if not node or not node["eligible"] or not (
-                node["status"] == "ELITE" or (again and node["status"] == "PROMOTION_REQUESTED")):
+        if not node or not node["eligible"] or node["status"] not in ("ELITE", "PROMOTION_REQUESTED"):
             raise Refusal("node %s is not an eligible ELITE node" % nid)
+        head = commit_of(cfg, bind, nid)
+        if node["status"] == "PROMOTION_REQUESTED" and not resumable(
+                rapid, rstate, st, bind, a.batch_id, nid, head):
+            raise Refusal("node %s is not an eligible ELITE node (promotion already requested "
+                          "outside batch %s)" % (nid, a.batch_id))
         ids = lineage(st, nid)
         authors = sorted({arm_agent(cfg, st["nodes"][x]["arm_id"])[1] for x in ids})
-        head = commit_of(cfg, bind, nid)
         finalists.append({"id": nid, "commit": head, "baseline_commit": cfg["base_commit"],
                           "hypothesis": "brood-evolve node %s (fitness %r) beats the base on %s"
                                         % (nid, node["fitness"], cfg["objective"]["metric"]),
@@ -413,13 +420,31 @@ def cmd_emit_promotion(a, state_dir):
                "--intent-key", "dispatch:promote:%s:%s" % (a.batch_id, entry["node_id"]))
         bind["promotions"][entry["node_id"]] = dict(entry, batch_id=a.batch_id,
                                                     rapid_state_dir=rstate)
-    save_bind(state_dir, bind)
+        save_bind(state_dir, bind)  # per node: a crash mid-loop leaves every request bound
     packet = {"schema": "brood_evolve_promotion.v1", "batch_id": a.batch_id,
               "rapid_state_dir": rstate, "rapid_campaign_id": rlock["campaign_id"],
               "harness_sha256": harness_digest(cfg), "finalists": entries,
               "authors": sorted({x for e in entries for x in e["authors"]}),
               "seal_replayed": bool(sealed.get("replayed"))}
     return dict(packet, packet=write_json(a.out, packet))
+
+
+def resumable(rapid, rstate, st, bind, batch_id, nid, head):
+    """A PROMOTION_REQUESTED node may rejoin only the exact batch that requested it.
+
+    The evolve ledger must hold this batch's request intent for the node and rapid must
+    seal the node at this commit in this batch; dispatch.json, if it binds the node at
+    all, must name the same batch. dispatch.json alone is never enough, and its absence
+    (a crash before save_bind) is recoverable from the two ledgers.
+    """
+    promo = bind["promotions"].get(nid)
+    if promo is not None and promo.get("batch_id") != batch_id:
+        return False
+    if "dispatch:promote:%s:%s" % (batch_id, nid) not in st["intents"]:
+        return False
+    seals = [e["record"] for e in rapid.Campaign(rstate).events()
+             if e["kind"] == "seal" and e["record"]["batch_id"] == batch_id]
+    return any(f["id"] == nid and f["commit"] == head for s in seals for f in s["finalists"])
 
 
 def confirmation(rapid, promo, nid, head):

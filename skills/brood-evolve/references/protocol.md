@@ -181,10 +181,13 @@ Any other unit state is refused until it settles.
 **Promotion.** `emit-promotion` requires each node to be an eligible `ELITE`,
 the evolve harness (by real path and SHA-256) to equal the rapid campaign's
 `files`, and a pinned rapid base to equal the evolve base. Each finalist's
-lineage is the node, its parent chain to the root and every inspiration's
-chain; its authors are the sorted, distinct identities of those nodes' arms.
-`rapid.py seal` runs first, then `request-promotion`, then the packet is
-written. `ingest-confirmation` reads the rapid `confirm` event (chain-checked),
+lineage is the node, its parent chain to the root and the chain of every
+inspiration and redirect hint (the slot's `hints`, whose diffs the prompt
+embeds); its authors are the sorted, distinct identities of those nodes' arms.
+`rapid.py seal` runs first, then `request-promotion` per node, each binding
+saved before the next, then the packet is written. A `PROMOTION_REQUESTED`
+node rejoins a rerun only for the batch whose request intent the evolve ledger
+holds and whose rapid seal carries it at its commit. `ingest-confirmation` reads the rapid `confirm` event (chain-checked),
 requires its commit to be the node's, finds the matching decision row in a
 verified `decision.tsv`, and recomputes the Bonferroni check from the exact
 fractions (`p < alpha`, runs per arm, paired p). Keep needs hillclimb `keep`
