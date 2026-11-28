@@ -525,6 +525,11 @@ def _xml_body(body, host):
 
 
 TAG = re.compile(r"<[^>]+>")
+# Publisher notices rename the work "RETRACTED: ..." or "[Retracted] ...";
+# a title that merely starts with the word is not a notice.
+NOTICE_PREFIX = re.compile(
+    r"^\s*(?:\[\s*(?:retracted|withdrawn)\b[^\]]*\]"
+    r"|(?:retracted|withdrawn)(?:\s+(?:article|paper))?\s*:)", re.IGNORECASE)
 
 
 def title_key(text):
@@ -535,19 +540,31 @@ def title_key(text):
     """
     if not text:
         return ""
-    plain = TAG.sub(" ", html.unescape(text)).casefold()
+    plain = TAG.sub("", html.unescape(text)).casefold()
     return " ".join(re.findall(r"[^\W_]+", plain))
 
 
-def _family(name):
-    """Family name from "Given Family", "Family, Given" or "Family GI"."""
-    name = name.strip()
-    if "," in name:
-        name = name.split(",", 1)[0]
-    tokens = re.findall(r"[^\W\d_]+", name)
-    if len(tokens) > 1 and re.fullmatch(r"[A-Z]{1,3}", tokens[-1]):
-        tokens = tokens[:-1]  # PubMed style: "Smith JA"
-    return tokens[-1].casefold() if tokens else ""
+def _name_tokens(name):
+    return re.findall(r"[^\W\d_]+", html.unescape(name or "").casefold())
+
+
+def _display_family(name):
+    """Family name of a "Given Family" display name (OpenAlex, arXiv)."""
+    tokens = (name or "").split()
+    return tokens[-1] if tokens else ""
+
+
+def author_matches(cited, registry_family):
+    """The registry's family name appears as whole tokens in the cited name.
+
+    Cited names come in any order ("Ada Lee", "Lee, Ada", "Lee A", "Ada LEE"),
+    so the family is located rather than guessed from position.
+    """
+    want, have = _name_tokens(registry_family), _name_tokens(cited)
+    if not want:
+        return True
+    return any(have[i:i + len(want)] == want
+               for i in range(len(have) - len(want) + 1))
 
 
 def compare_identity(source, title_options, years, families, ids_ok=True):
@@ -564,14 +581,14 @@ def compare_identity(source, title_options, years, families, ids_ok=True):
         reasons.append("year differs: cited %s, registry %s"
                        % (source["year"], sorted(years)))
     if source.get("authors") and families:
-        first = _family(source["authors"][0])
-        if first and first != _family(families[0]):
-            reasons.append("first author differs: cited %r, registry %r"
+        if not author_matches(source["authors"][0], families[0]):
+            reasons.append("first author differs: cited %r, registry family %r"
                            % (source["authors"][0], families[0]))
-    if not wanted:
+    if not wanted or not keys:
         if reasons:
             return "mismatch", reasons
-        return "unchecked", ["no cited title to compare"]
+        return "unchecked", ["no cited title to compare" if not wanted
+                             else "registry record has no title to compare"]
     return ("mismatch" if reasons else "matched"), reasons
 
 
@@ -635,9 +652,9 @@ def crossref(fetcher, source):
     retraction, notes = _fold_notices(
         "Crossref", [(where, u.get("type"), u.get("DOI"),
                       u.get("source") or u.get("label")) for where, u in notices])
-    if any(title_key(t).startswith("retracted") for t in titles):
+    if any(NOTICE_PREFIX.match(TAG.sub("", html.unescape(t))) for t in titles if t):
         retraction = "retracted"
-        notes.append("Crossref: title is marked RETRACTED")
+        notes.append("Crossref: title carries a retraction or withdrawal notice")
     return {"resolver": "crossref", "identity_status": identity,
             "retraction_status": retraction, "reasons": reasons + notes,
             "registry_title": titles[0] if titles else None}
@@ -677,7 +694,7 @@ def openalex(fetcher, source):
         raise FetchError("openalex: response is not an object")
     titles = [work.get("title"), work.get("display_name")]
     years = {work["publication_year"]} if isinstance(work.get("publication_year"), int) else set()
-    families = [((a.get("author") or {}).get("display_name") or "")
+    families = [_display_family((a.get("author") or {}).get("display_name"))
                 for a in work.get("authorships") or [] if isinstance(a, dict)]
     returned = str(work.get("doi") or "").lower()
     ids_ok = not returned or returned.endswith("doi.org/" + doi)
@@ -759,7 +776,7 @@ def pubmed(fetcher, source):
             break
     out = {"resolver": "pubmed", "identity_status": identity,
            "retraction_status": retraction, "reasons": reasons + notes,
-           "registry_title": record.get("title")}
+           "registry_title": record.get("title"), "incomplete": not detail_checked}
     if abstract:
         out["text"] = abstract
     return out
@@ -821,7 +838,8 @@ def arxiv(fetcher, source):
     title = " ".join((entry.findtext(ATOM + "title") or "").split())
     published = (entry.findtext(ATOM + "published") or "")[:4]
     years = {int(published)} if published.isdigit() else set()
-    families = [(a.findtext(ATOM + "name") or "") for a in entry.findall(ATOM + "author")]
+    families = [_display_family(a.findtext(ATOM + "name"))
+                for a in entry.findall(ATOM + "author")]
     identity, reasons = compare_identity(source, [title], years,
                                          [f for f in families if f])
     comment = latest.findtext(ARXIV_NS + "comment") or ""
@@ -850,17 +868,18 @@ def combine(observations):
         identity = "mismatch"
     elif "matched" in identities:
         identity = "matched"
-    elif "not_found" in identities:
-        identity = "not_found"
+    elif identities == {"not_found"}:
+        identity = "not_found"  # only when no registry found the record
     else:
         identity = "unchecked"
-    states = {o["retraction_status"] for o in answered
-              if o["identity_status"] != "not_found"}
-    concern = any(o["retraction_status"] == "unknown" and o.get("concern")
-                  for o in answered)
+    found = [o for o in answered if o["identity_status"] != "not_found"]
+    states = {o["retraction_status"] for o in found}
+    # A concern or an incomplete check is never outvoted by another
+    # registry's clear: the unchecked notice could be the retraction.
+    uncertain = any(o.get("concern") or o.get("incomplete") for o in found)
     if "retracted" in states:
         retraction = "retracted"
-    elif concern:
+    elif uncertain:
         retraction = "unknown"
     elif "corrected" in states:
         retraction = "corrected"

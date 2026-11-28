@@ -843,5 +843,67 @@ class TestReviewRound2Findings(LiteratureCase):
         self.assertNotIn("evil.invalid", resolved)
 
 
+class TestReviewRound3Findings(LiteratureCase):
+    """Each case reproduces a confirmed round-3 review finding."""
+
+    def test_uppercase_surname_is_not_mistaken_for_initials(self):
+        artifact = self.ingest([self.source(authors=["Ada LEE"], source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(family="Lee")),
+            OPENALEX: (200, openalex_body().replace(b"Ada Fixture", b"Ada Lee"))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+    def test_pubmed_style_author_still_matches(self):
+        artifact = self.ingest([self.source(authors=["Fixture A"], source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+    def test_incomplete_pubmed_check_is_not_overridden_by_clear(self):
+        artifact = self.ingest([self.source(pmid=PMID, source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            ESUMMARY: (200, esummary_body()), EFETCH: (503, b"")}))
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertEqual(verification["retraction_status"], "unknown")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "UNVERIFIED")
+
+    def test_registry_record_without_title_is_not_a_match(self):
+        message = {"message": {"DOI": DOI}}
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            CROSSREF: (200, json.dumps(message).encode())})
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertEqual(verification["identity_status"], "unchecked")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "UNVERIFIED")
+
+    def test_title_beginning_with_the_word_retracted_is_not_a_notice(self):
+        title = "Retracted science and the retraction index"
+        artifact = self.ingest([self.source(title=title, source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(title=title)),
+            OPENALEX: (200, openalex_body(title=title))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+    def test_publisher_retracted_prefix_still_blocks(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(title="RETRACTED: " + TITLE))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_RETRACTED")
+
+    def test_inline_markup_inside_a_word_is_joined(self):
+        title = "Effect of CO2 enrichment on a fixture pathway"
+        artifact = self.ingest([self.source(title=title, source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(
+                title="Effect of CO<sub>2</sub> enrichment on a fixture pathway")),
+            OPENALEX: (200, openalex_body(title=title))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+
 if __name__ == "__main__":
     unittest.main()
