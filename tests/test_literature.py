@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -42,10 +43,10 @@ def explode(*_args, **_kwargs):
 
 
 def crossref_body(doi=DOI, title=TITLE, year=2020, updated_by=(), update_to=(),
-                  family="Fixture"):
+                  family="Fixture", authors=None):
     message = {"DOI": doi.upper(), "title": [title],
                "issued": {"date-parts": [[year, 3, 1]]},
-               "author": [{"given": "Ada", "family": family}]}
+               "author": authors or [{"given": "Ada", "family": family}]}
     if updated_by:
         message["updated-by"] = list(updated_by)
     if update_to:
@@ -72,7 +73,8 @@ def esummary_body(pmid=PMID, title=TITLE, pubtype=("Journal Article",), doi=DOI)
 
 
 def efetch_body(abstract=ABSTRACT, comments=""):
-    return ("""<?xml version="1.0"?>
+    return ("""<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
 <PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>%s</PMID><Article>
 <ArticleTitle>%s.</ArticleTitle>
 <Abstract><AbstractText Label="RESULTS">%s</AbstractText></Abstract>
@@ -82,19 +84,23 @@ def efetch_body(abstract=ABSTRACT, comments=""):
             % (PMID, TITLE, abstract, comments)).encode()
 
 
-def arxiv_body(title=TITLE, comment="12 pages", version=2):
-    wrapped = ABSTRACT.replace(" Knockdown", "\n  Knockdown")
-    return ("""<?xml version="1.0" encoding="UTF-8"?>
-<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-<entry><id>http://arxiv.org/abs/%sv%d</id>
+def arxiv_entry(title=TITLE, comment="12 pages", version=2, abstract=ABSTRACT):
+    wrapped = abstract.replace(" Knockdown", "\n  Knockdown")
+    return """<entry><id>http://arxiv.org/abs/%sv%d</id>
 <published>2021-01-05T00:00:00Z</published>
 <title>%s</title>
 <summary>  %s
 </summary>
 <author><name>Ada Fixture</name></author>
 <arxiv:comment>%s</arxiv:comment>
-</entry></feed>""" % (ARXIV, version, title.replace(" of ", "\n  of "), wrapped,
-                       comment)).encode()
+</entry>""" % (ARXIV, version, title.replace(" of ", "\n  of "), wrapped, comment)
+
+
+def arxiv_body(title=TITLE, comment="12 pages", version=2, entries=None):
+    body = entries if entries is not None else [arxiv_entry(title, comment, version)]
+    return ("""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+%s</feed>""" % "\n".join(body)).encode()
 
 
 class Registry:
@@ -717,6 +723,124 @@ class TestRenderContract(LiteratureCase):
         markdown = self.render(annotated)
         self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
         self.assertIn("| C1 | UNVERIFIED |", markdown)
+
+
+class TestReviewRound2Findings(LiteratureCase):
+    """Each case reproduces a confirmed round-2 review finding."""
+
+    def test_versioned_arxiv_citation_is_judged_against_that_version(self):
+        cited = arxiv_entry(title=TITLE, version=1)
+        latest = arxiv_entry(title="A revised title for the same preprint", version=3)
+        artifact = self.ingest([self.source(doi=None, arxiv_id=ARXIV + "v1",
+                                            year=2021)], [self.claim()])
+        resolved, registry = self.resolve(artifact, {
+            ARXIV_API: (200, arxiv_body(entries=[cited, latest]))})
+        self.assertIn("id_list=%sv1,%s" % (ARXIV, ARXIV), registry.urls[0])
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["verification"]["identity_status"], "matched")
+        self.assertEqual(source["fetched_text"]["version"], "v1")
+        claim = self.eligibility(resolved, "--normalize-whitespace")["C1"]
+        self.assertEqual(claim["eligibility"], "SUPPORTED")
+
+    def test_withdrawn_latest_version_blocks_a_versioned_citation(self):
+        cited = arxiv_entry(version=1)
+        latest = arxiv_entry(version=2, comment="This paper has been withdrawn")
+        artifact = self.ingest([self.source(doi=None, arxiv_id=ARXIV + "v1",
+                                            year=2021)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ARXIV_API: (200, arxiv_body(entries=[cited, latest]))})
+        self.assertEqual(
+            self.eligibility(resolved, "--normalize-whitespace")["C1"]["eligibility"],
+            "BLOCKED_RETRACTED")
+
+    def test_cited_first_author_must_be_the_registry_first_author(self):
+        authors = [{"given": "Alice", "family": "First"},
+                   {"given": "Ada", "family": "Fixture"}]
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(authors=authors))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_MISMATCH")
+
+    def test_failed_efetch_leaves_retraction_unknown(self):
+        artifact = self.ingest([self.source(doi=None, pmid=PMID,
+                                            source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (503, b"")})
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertEqual(verification["retraction_status"], "unknown")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "UNVERIFIED")
+
+    def test_real_efetch_doctype_is_parsed(self):
+        artifact = self.ingest([self.source(doi=None, pmid=PMID)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, efetch_body())})
+        self.assertIn("<!DOCTYPE PubmedArticleSet", efetch_body().decode())
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["fetched_text"]["origin"], "pubmed")
+
+    def test_entity_escaped_registry_title_matches(self):
+        title = "Cats & dogs share a fixture pathway"
+        artifact = self.ingest([self.source(title=title, source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(title="Cats &amp; dogs share a "
+                                                "<i>fixture</i> pathway")),
+            OPENALEX: (200, openalex_body(title=title))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+
+    def test_whitespace_only_quote_is_no_quote(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)],
+                               [self.claim(exact_quote="   ")])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual((claim["quote_status"], claim["eligibility"]),
+                         ("NO_QUOTE", "UNVERIFIED"))
+
+    def test_redirect_outside_the_allowlist_is_refused(self):
+        handler = LIT.AllowlistRedirect()
+        request = urllib.request.Request("https://api.crossref.org/works/x")
+        for target in ("https://evil.invalid/x", "http://api.crossref.org/x"):
+            with self.subTest(target=target), \
+                    self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(request, None, 302, "Found", {}, target)
+        allowed = handler.redirect_request(request, None, 302, "Found", {},
+                                           "https://api.openalex.org/works/W1")
+        self.assertEqual(allowed.full_url, "https://api.openalex.org/works/W1")
+
+    def test_transport_does_not_follow_a_redirect_off_the_allowlist(self):
+        """Through the real transport: a local server redirects off-list."""
+        import http.server
+        import threading
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://evil.invalid/steal")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        resolved = []
+        real = socket.getaddrinfo
+
+        def guard(host, *args, **kwargs):
+            resolved.append(host)
+            if host != "127.0.0.1":
+                raise AssertionError("redirect followed to %s" % host)
+            return real(host, *args, **kwargs)
+
+        with mock.patch.object(socket, "getaddrinfo", side_effect=guard):
+            status, body = LIT.transport("http://127.0.0.1:%d/works/x"
+                                         % server.server_address[1])
+        self.assertEqual((status, body), (302, b""))
+        self.assertNotIn("evil.invalid", resolved)
 
 
 if __name__ == "__main__":

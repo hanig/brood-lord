@@ -52,13 +52,16 @@ producers are untrusted leads. It pins `source_text` by `source_text_sha256`.
 
 - `identity_status` (`matched`, `mismatch`, `not_found`, `unchecked`) compares the
   cited title, first author, year and identifier with each registry record. Titles
-  compare as casefolded alphanumeric token sequences; a source without a cited
-  title stays `unchecked`.
+  compare as casefolded alphanumeric token sequences after HTML entities and tags
+  are dropped; the cited first author is compared with the registry's first author;
+  a versioned arXiv id is compared with that version. A source without a cited
+  title stays `unchecked`, and one disagreeing registry makes the source `mismatch`.
 - `retraction_status` (`clear`, `retracted`, `corrected`, `unknown`) is what the
   registries reported at `checked_at`. Crossref `updated-by` on the cited work
   (where Retraction Watch records appear) and `update-to` on a notice record,
   OpenAlex `is_retracted` and `is_pulled`, PubMed publication types and comment
-  links, and an arXiv withdrawal comment all count. An expression of concern
+  links, and a withdrawal comment on the latest arXiv version all count. An
+  expression of concern, or a PubMed record whose efetch detail could not be read,
   reads as `unknown`.
 - `quote_status` (`QUOTE_VERIFIED`, `QUOTE_UNVERIFIED`, `NO_QUOTE`) is <!-- declaration: plan.literature-grounding -->
   `QUOTE_VERIFIED` only for a verbatim substring of digest-checked text: a PubMed <!-- declaration: plan.literature-grounding -->
@@ -91,5 +94,7 @@ with the artifact digest and assessment time.
   at `checked_at`, like any receipt, and a hand edit can forge them.
 - arXiv keeps no retraction registry, so `clear` from arXiv means the latest
   version carries no withdrawal comment.
+- Publication years are compared exactly per registry, so a work whose
+  online-first and issue years differ across registries can read as `mismatch`.
 - Whether a verified quote supports its claim is never automated; the committee <!-- declaration: plan.literature-grounding -->
   or the owner judges it.

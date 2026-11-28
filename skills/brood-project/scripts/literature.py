@@ -39,6 +39,7 @@ unusable arguments.
 import argparse
 import datetime as dt
 import hashlib
+import html
 import json
 import os
 import re
@@ -311,6 +312,8 @@ def _claim(raw, index, stripped):
            "source_id": _string(raw.get("source_id"), where + ".source_id", True),
            "exact_quote": _string(raw.get("exact_quote"),
                                   where + ".exact_quote") or None}
+    if out["exact_quote"] is not None and not out["exact_quote"].strip():
+        out["exact_quote"] = None
     for key in sorted(raw):
         if key not in CLAIM_FIELDS:
             stripped.append("%s.%s" % (where, key))
@@ -441,12 +444,27 @@ def _check_verification(value, where):
 # Network seam and registry adapters
 # --------------------------------------------------------------------------
 
+class AllowlistRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another allowlisted HTTPS registry URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme != "https" or target.hostname not in ALLOWED_HOSTS:
+            raise urllib.error.HTTPError(req.full_url, code,
+                                         "redirect off the allowlist refused",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(AllowlistRedirect)
+
+
 def transport(url, timeout=TIMEOUT):
     """The one network call. Returns (http_status, body_bytes)."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                    "Accept": "*/*"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         return exc.code, b""
@@ -496,9 +514,10 @@ def _json_body(body, host):
 
 
 def _xml_body(body, host):
-    head = body[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in head:
-        raise FetchError("%s: refused XML with a DOCTYPE" % host)
+    # expat never fetches an external DTD; an internal subset can declare
+    # entities, so refuse those outright.
+    if b"<!entity" in body.lower():
+        raise FetchError("%s: refused XML declaring entities (DOCTYPE subset)" % host)
     try:
         return ET.fromstring(body)
     except ET.ParseError as exc:
@@ -516,7 +535,7 @@ def title_key(text):
     """
     if not text:
         return ""
-    plain = TAG.sub(" ", text).casefold()
+    plain = TAG.sub(" ", html.unescape(text)).casefold()
     return " ".join(re.findall(r"[^\W_]+", plain))
 
 
@@ -546,9 +565,9 @@ def compare_identity(source, title_options, years, families, ids_ok=True):
                        % (source["year"], sorted(years)))
     if source.get("authors") and families:
         first = _family(source["authors"][0])
-        if first and first not in {_family(f) for f in families}:
-            reasons.append("first author %r not among registry authors"
-                           % source["authors"][0])
+        if first and first != _family(families[0]):
+            reasons.append("first author differs: cited %r, registry %r"
+                           % (source["authors"][0], families[0]))
     if not wanted:
         if reasons:
             return "mismatch", reasons
@@ -598,8 +617,10 @@ def crossref(fetcher, source):
         titles.append("%s %s" % (titles[0], subtitles[0]))
     years = _date_years(message, "issued", "published", "published-print",
                         "published-online")
-    families = [a.get("family") for a in message.get("author") or []
-                if isinstance(a, dict) and a.get("family")]
+    # Keep list order: identity compares first authors. Organizations
+    # carry "name" rather than "family".
+    families = [a.get("family") or a.get("name") for a in message.get("author") or []
+                if isinstance(a, dict) and (a.get("family") or a.get("name"))]
     ids_ok = str(message.get("DOI", doi)).lower() == doi
     identity, reasons = compare_identity(source, titles, years, families, ids_ok)
     notices = []
@@ -713,12 +734,14 @@ def pubmed(fetcher, source):
     families = [a.get("name", "").split(" ")[0] for a in record.get("authors") or []
                 if isinstance(a, dict) and a.get("name")]
     abstract = None
+    detail_checked = False
     try:
         status, body = fetcher.get(base + "efetch.fcgi?db=pubmed&retmode=xml&id="
                                    + pmid)
         if status == 200:
             article = _xml_body(body, "pubmed").find(".//PubmedArticle")
             if article is not None:
+                detail_checked = True
                 abstract, fetched_families, more = _pubmed_article(article)
                 families = fetched_families or families
                 for state, note in more:
@@ -727,7 +750,9 @@ def pubmed(fetcher, source):
     except FetchError as exc:
         notes.append("PubMed efetch unavailable: %s" % exc)
     identity, reasons = compare_identity(source, titles, years, families, ids_ok)
-    retraction = "clear"
+    retraction = "clear" if detail_checked else "unknown"
+    if not detail_checked:
+        notes.append("PubMed: retraction links unchecked (no efetch record)")
     for state in ("retracted", "concern", "corrected"):
         if state in states:
             retraction = state
@@ -761,23 +786,33 @@ def _pubmed_article(article):
     return ("\n".join(sections) or None), families, found
 
 
+def _arxiv_version(entry):
+    match = re.search(r"v(\d+)$", (entry.findtext(ATOM + "id") or "").strip())
+    return int(match.group(1)) if match else 0
+
+
 def arxiv(fetcher, source):
     wanted = source["arxiv_id"]
     bare = re.sub(r"v\d+$", "", wanted)
+    ids = bare if wanted == bare else "%s,%s" % (wanted, bare)
     status, body = fetcher.get("https://export.arxiv.org/api/query?id_list="
-                               + urllib.parse.quote(bare, safe="/."))
+                               + urllib.parse.quote(ids, safe="/.,"))
     if status == 404:
         return {"resolver": "arxiv", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["arXiv: id not found"]}
     feed = _xml_body(body, "arxiv")
-    entry = None
+    entry = latest = None
     for candidate in feed.findall(ATOM + "entry"):
         entry_id = (candidate.findtext(ATOM + "id") or "").strip()
         if "/api/errors" in entry_id:
             continue
-        if re.sub(r"v\d+$", "", entry_id.rsplit("/abs/", 1)[-1]) == bare:
+        found = entry_id.rsplit("/abs/", 1)[-1]
+        if re.sub(r"v\d+$", "", found) != bare:
+            continue
+        if found == wanted or (wanted == bare and entry is None):
             entry = candidate
-            break
+        if latest is None or _arxiv_version(candidate) > _arxiv_version(latest):
+            latest = candidate
     if entry is None:
         return {"resolver": "arxiv", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["arXiv: id not found"]}
@@ -789,7 +824,7 @@ def arxiv(fetcher, source):
     families = [(a.findtext(ATOM + "name") or "") for a in entry.findall(ATOM + "author")]
     identity, reasons = compare_identity(source, [title], years,
                                          [f for f in families if f])
-    comment = entry.findtext(ARXIV_NS + "comment") or ""
+    comment = latest.findtext(ARXIV_NS + "comment") or ""
     retraction = "clear"
     if re.search(r"\bwithdrawn\b", comment, re.IGNORECASE):
         retraction = "retracted"
