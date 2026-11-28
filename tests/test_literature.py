@@ -216,6 +216,12 @@ class LiteratureCase(unittest.TestCase):
         _code, report = self.validate(artifact, *flags)
         return {c["claim_id"]: c for c in report["claims"]}
 
+    def pin(self, source_id="S1", text=ABSTRACT):
+        """Operator-pinned authoritative text: `--pinned-text SOURCE_ID=PATH`."""
+        path = self.dir / ("pinned-%s.txt" % source_id)
+        path.write_text(text, encoding="utf-8")
+        return ("--pinned-text", "%s=%s" % (source_id, path))
+
 
 class TestUnavailable(LiteratureCase):
     def test_absent_packet_writes_unavailable_with_zero_network(self):
@@ -284,10 +290,10 @@ class TestOfflineCommands(LiteratureCase):
         self.assertTrue(registry.urls)
         with self.no_network():
             code, out, err = self.run_cli("validate", "--input", str(resolved),
-                                          "--now", NOW, "--strict")
+                                          "--now", NOW, "--strict", *self.pin())
             self.assertEqual(code, 0, err)
             code, out, err = self.run_cli("render", "--input", str(resolved),
-                                          "--now", NOW)
+                                          "--now", NOW, *self.pin())
             self.assertEqual(code, 0, err)
         self.assertIn("| C1 | supports |", out)
 
@@ -355,23 +361,23 @@ class TestProducerFlagsAndQuotes(LiteratureCase):
         self.assertEqual(claim["eligibility"], "UNVERIFIED")
         self.assertEqual(claim["quote_status"], "QUOTE_UNVERIFIED")
 
-    def test_quote_tiers_against_pinned_text(self):
+    def test_quote_tiers_against_operator_pinned_text(self):
         artifact = self.ingest(
-            [self.source(source_text=ABSTRACT)],
+            [self.source()],
             [self.claim(claim_id="EXACT"),
              self.claim(claim_id="HALLUCINATED",
                         exact_quote="Knockdown of FIXA abolished reporter output"),
              self.claim(claim_id="NONE", exact_quote=None)])
         resolved, _ = self.resolve(artifact, clean_doi_routes())
-        claims = self.eligibility(resolved)
+        claims = self.eligibility(resolved, *self.pin())
         self.assertEqual(claims["EXACT"]["quote_status"], "QUOTE_VERIFIED")
-        self.assertEqual(claims["EXACT"]["quote_basis"], "producer-pinned")
+        self.assertEqual(claims["EXACT"]["quote_basis"], "operator-pinned")
         self.assertEqual(claims["EXACT"]["eligibility"], "SUPPORTED")
         self.assertEqual(claims["HALLUCINATED"]["quote_status"], "QUOTE_UNVERIFIED")
         self.assertEqual(claims["HALLUCINATED"]["eligibility"], "UNVERIFIED")
         self.assertEqual(claims["NONE"]["quote_status"], "NO_QUOTE")
         self.assertEqual(claims["NONE"]["eligibility"], "UNVERIFIED")
-        markdown = self.render(resolved)
+        markdown = self.render(resolved, *self.pin())
         self.assertIn("| EXACT | supports |", markdown)
         self.assertIn("### Quarantined / Unverified Leads", markdown)
         self.assertIn("| HALLUCINATED | UNVERIFIED |", markdown)
@@ -416,10 +422,10 @@ class TestCrossrefAndOpenAlex(LiteratureCase):
         verification = json.loads(resolved.read_text())["sources"][0]["verification"]
         self.assertEqual(verification["retraction_status"], "retracted")
         self.assertTrue(any("retraction-watch" in r for r in verification["reasons"]))
-        claim = self.eligibility(resolved)["C1"]
+        claim = self.eligibility(resolved, *self.pin())["C1"]
         self.assertEqual(claim["quote_status"], "QUOTE_VERIFIED")
         self.assertEqual(claim["eligibility"], "BLOCKED_RETRACTED")
-        markdown = self.render(resolved)
+        markdown = self.render(resolved, *self.pin())
         self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
         self.assertIn("| C1 | BLOCKED_RETRACTED |", markdown)
 
@@ -436,9 +442,9 @@ class TestCrossrefAndOpenAlex(LiteratureCase):
         artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
         resolved, _ = self.resolve(artifact, clean_doi_routes(**{
             CROSSREF: (200, crossref_body(updated_by=[notice]))}))
-        claim = self.eligibility(resolved)["C1"]
+        claim = self.eligibility(resolved, *self.pin())["C1"]
         self.assertEqual(claim["eligibility"], "SUPPORTED")
-        self.assertIn("| corrected |", self.render(resolved))
+        self.assertIn("| corrected |", self.render(resolved, *self.pin()))
 
     def test_expression_of_concern_is_not_clear(self):
         notice = {"DOI": "10.1234/eoc", "type": "expression_of_concern"}
@@ -465,17 +471,19 @@ class TestCrossrefAndOpenAlex(LiteratureCase):
                                  "BLOCKED_RETRACTED")
 
     def test_title_year_or_author_disagreement_is_a_mismatch(self):
-        cases = {"title": crossref_body(title="An unrelated paper on soil"),
-                 "year": crossref_body(year=1999),
-                 "author": crossref_body(family="Someoneelse")}
-        for name, body in cases.items():
+        cases = {"title": {CROSSREF: (200, crossref_body(
+                     title="An unrelated paper on soil"))},
+                 # The year is judged across registries, so both disagree.
+                 "year": {CROSSREF: (200, crossref_body(year=1999)),
+                          OPENALEX: (200, openalex_body(year=1999))},
+                 "author": {CROSSREF: (200, crossref_body(family="Someoneelse"))}}
+        for name, routes in cases.items():
             with self.subTest(field=name):
-                artifact = self.ingest([self.source(source_text=ABSTRACT)],
-                                       [self.claim()])
-                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
-                    CROSSREF: (200, body)}))
-                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
-                                 "BLOCKED_MISMATCH")
+                artifact = self.ingest([self.source()], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**routes))
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "BLOCKED_MISMATCH")
 
     def test_unknown_doi_is_not_found(self):
         artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
@@ -632,7 +640,7 @@ class TestStalenessAndDegradation(LiteratureCase):
                 ("2026-12-28T12:00:00Z", (), "BLOCKED_STALE")):
             with self.subTest(checked=checked, flags=flags):
                 resolved, _ = self.resolve(artifact, clean_doi_routes(), now=checked)
-                claim = self.eligibility(resolved, *flags)["C1"]
+                claim = self.eligibility(resolved, *flags, *self.pin())["C1"]
                 self.assertEqual(claim["eligibility"], expected)
 
     def test_stale_render_quarantines_the_source(self):
@@ -698,7 +706,8 @@ class TestRenderContract(LiteratureCase):
             [self.source(source_text=ABSTRACT)],
             [self.claim(exact_statement="pipes | and\nnewlines <b>bold</b>")])
         resolved, _ = self.resolve(artifact, clean_doi_routes())
-        first, second = self.render(resolved), self.render(resolved)
+        first = self.render(resolved, *self.pin())
+        second = self.render(resolved, *self.pin())
         self.assertEqual(first, second)
         digest = LIT.canonical_digest(json.loads(resolved.read_text()))
         self.assertIn(digest, first)
@@ -713,14 +722,15 @@ class TestRenderContract(LiteratureCase):
         annotated = self.dir / "annotated.json"
         with self.no_network():
             code, _out, err = self.run_cli("validate", "--input", str(resolved),
-                                           "--now", NOW, "--output", str(annotated))
+                                           "--now", NOW, "--output", str(annotated),
+                                           *self.pin())
         self.assertEqual(code, 0, err)
         document = json.loads(annotated.read_text())
         self.assertEqual(document["claims"][0]["eligibility"], "SUPPORTED")
         # A stored verdict is display data; render recomputes from evidence.
         document["claims"][0]["exact_quote"] = "words that are not in the text"
         annotated.write_text(json.dumps(document))
-        markdown = self.render(annotated)
+        markdown = self.render(annotated, *self.pin())
         self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
         self.assertIn("| C1 | UNVERIFIED |", markdown)
 
@@ -787,7 +797,7 @@ class TestReviewRound2Findings(LiteratureCase):
             CROSSREF: (200, crossref_body(title="Cats &amp; dogs share a "
                                                 "<i>fixture</i> pathway")),
             OPENALEX: (200, openalex_body(title=title))}))
-        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"], "SUPPORTED")
 
     def test_whitespace_only_quote_is_no_quote(self):
         artifact = self.ingest([self.source(source_text=ABSTRACT)],
@@ -852,13 +862,13 @@ class TestReviewRound3Findings(LiteratureCase):
         resolved, _ = self.resolve(artifact, clean_doi_routes(**{
             CROSSREF: (200, crossref_body(family="Lee")),
             OPENALEX: (200, openalex_body().replace(b"Ada Fixture", b"Ada Lee"))}))
-        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"], "SUPPORTED")
 
     def test_pubmed_style_author_still_matches(self):
         artifact = self.ingest([self.source(authors=["Fixture A"], source_text=ABSTRACT)],
                                [self.claim()])
         resolved, _ = self.resolve(artifact, clean_doi_routes())
-        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"], "SUPPORTED")
 
     def test_incomplete_pubmed_check_is_not_overridden_by_clear(self):
         artifact = self.ingest([self.source(pmid=PMID, source_text=ABSTRACT)],
@@ -885,7 +895,7 @@ class TestReviewRound3Findings(LiteratureCase):
         resolved, _ = self.resolve(artifact, clean_doi_routes(**{
             CROSSREF: (200, crossref_body(title=title)),
             OPENALEX: (200, openalex_body(title=title))}))
-        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"], "SUPPORTED")
 
     def test_publisher_retracted_prefix_still_blocks(self):
         artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
@@ -902,8 +912,303 @@ class TestReviewRound3Findings(LiteratureCase):
             CROSSREF: (200, crossref_body(
                 title="Effect of CO<sub>2</sub> enrichment on a fixture pathway")),
             OPENALEX: (200, openalex_body(title=title))}))
-        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"], "SUPPORTED")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"], "SUPPORTED")
 
+
+
+class TestReviewRound4Findings(LiteratureCase):
+    """Each case reproduces a confirmed round-4 review finding."""
+
+    INVENTED_QUOTE = "FIXA is essential for viability in every tested line"
+    INVENTED_TEXT = "A fabricated excerpt. " + INVENTED_QUOTE + "."
+
+    def verification(self, resolved):
+        return json.loads(resolved.read_text())["sources"][0]["verification"]
+
+    def observation(self, resolved, resolver):
+        return next(o for o in self.verification(resolved)["observations"]
+                    if o["resolver"] == resolver)
+
+    # Finding 1: producer source_text never grants QUOTE_VERIFIED.
+
+    def test_producer_text_with_real_doi_never_verifies_an_invented_quote(self):
+        artifact = self.ingest([self.source(source_text=self.INVENTED_TEXT)],
+                               [self.claim(exact_quote=self.INVENTED_QUOTE)])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        self.assertEqual(self.verification(resolved)["identity_status"], "matched")
+        self.assertNotIn("fetched_text", json.loads(resolved.read_text())["sources"][0])
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual((claim["quote_status"], claim["quote_basis"],
+                          claim["eligibility"]),
+                         ("QUOTE_UNVERIFIED", "producer-only", "UNVERIFIED"))
+        self.assertTrue(any("producer-supplied source_text" in r
+                            for r in claim["eligibility_reasons"]))
+        markdown = self.render(resolved)
+        self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
+        self.assertNotIn(self.INVENTED_QUOTE, markdown)
+        self.assertIn("| C1 | UNVERIFIED |", markdown)
+
+    def test_producer_text_cannot_override_registry_text_that_lacks_the_quote(self):
+        producer = ABSTRACT + " " + self.INVENTED_QUOTE + "."
+        artifact = self.ingest(
+            [self.source(doi=None, pmid=PMID, source_text=producer)],
+            [self.claim(exact_quote=self.INVENTED_QUOTE)])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, efetch_body())})
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["fetched_text"]["text"], ABSTRACT)
+        for flags in ((), ("--normalize-whitespace",)):
+            with self.subTest(flags=flags):
+                claim = self.eligibility(resolved, *flags)["C1"]
+                self.assertEqual((claim["quote_status"], claim["quote_basis"],
+                                  claim["eligibility"]),
+                                 ("QUOTE_UNVERIFIED", "producer-only", "UNVERIFIED"))
+                self.assertTrue(any("absent from the registry text" in r
+                                    for r in claim["eligibility_reasons"]))
+
+    def test_operator_pinned_text_verifies_at_validate_and_render(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        pin = self.pin()
+        digest = LIT.sha256_text(ABSTRACT)
+        _code, report = self.validate(resolved, *pin)
+        claim = report["claims"][0]
+        self.assertEqual((claim["quote_status"], claim["quote_basis"],
+                          claim["eligibility"]),
+                         ("QUOTE_VERIFIED", "operator-pinned", "SUPPORTED"))
+        self.assertEqual(report["sources"][0]["operator_pinned"]["sha256"], digest)
+        markdown = self.render(resolved, *pin)
+        self.assertIn("| C1 | supports |", markdown)
+        self.assertIn("QUOTE_VERIFIED (operator-pinned, exact)", markdown)
+        self.assertIn("Operator-pinned text: S1 sha256 `%s`" % digest, markdown)
+        # render recomputes: without the pin the same artifact is not SUPPORTED.
+        self.assertTrue(self.render(resolved).startswith(LIT.NOT_PERFORMED))
+
+    def test_operator_pin_does_not_rescue_a_quote_it_lacks(self):
+        artifact = self.ingest([self.source()],
+                               [self.claim(exact_quote=self.INVENTED_QUOTE)])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        claim = self.eligibility(resolved, *self.pin())["C1"]
+        self.assertEqual((claim["quote_status"], claim["eligibility"]),
+                         ("QUOTE_UNVERIFIED", "UNVERIFIED"))
+
+    def test_bad_pinned_text_arguments_exit_2(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        good = self.pin()[1]
+        for name, value in (("no separator", "S1"),
+                            ("unknown source", "S9=%s" % good.split("=", 1)[1]),
+                            ("missing file", "S1=%s" % (self.dir / "absent.txt"))):
+            for command in ("validate", "render"):
+                with self.subTest(case=name, command=command), self.no_network():
+                    code, _out, _err = self.run_cli(command, "--input", str(artifact),
+                                                    "--now", NOW,
+                                                    "--pinned-text", value)
+                    self.assertEqual(code, 2)
+        with self.no_network():
+            code, _out, err = self.run_cli("validate", "--input", str(artifact),
+                                           "--pinned-text", good,
+                                           "--pinned-text", good)
+        self.assertEqual(code, 2)
+        self.assertIn("twice", err)
+
+    # Finding 2: an errored registry never lets another registry's clear stand.
+
+    def test_crossref_error_with_openalex_clear_stays_unknown_and_partial(self):
+        for status in (503, 429):
+            with self.subTest(crossref=status):
+                artifact = self.ingest([self.source()], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (status, b"")}))
+                verification = self.verification(resolved)
+                self.assertEqual(verification["retraction_status"], "unknown")
+                self.assertEqual(verification["resolver_status"], "PARTIAL")
+                self.assertEqual(self.observation(resolved, "crossref")["outcome"],
+                                 "error")
+                claim = self.eligibility(resolved, *self.pin())["C1"]
+                self.assertEqual(claim["eligibility"], "UNVERIFIED")
+                self.assertTrue(self.render(resolved, *self.pin())
+                                .startswith(LIT.NOT_PERFORMED))
+
+    def test_crossref_error_with_openalex_retracted_blocks(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (503, b""), OPENALEX: (200, openalex_body(is_retracted=True))}))
+        self.assertEqual(self.verification(resolved)["retraction_status"], "retracted")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                         "BLOCKED_RETRACTED")
+
+    def test_openalex_error_with_crossref_correction_is_corrected_not_supported(self):
+        notice = {"DOI": "10.1234/erratum", "type": "correction"}
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(updated_by=[notice])),
+            OPENALEX: (503, b"")}))
+        verification = self.verification(resolved)
+        self.assertEqual((verification["retraction_status"],
+                          verification["resolver_status"]), ("corrected", "PARTIAL"))
+        claim = self.eligibility(resolved, *self.pin())["C1"]
+        self.assertEqual(claim["eligibility"], "UNVERIFIED")
+        self.assertIn("registry resolution PARTIAL", claim["eligibility_reasons"])
+
+    def test_hand_edited_resolver_status_is_a_schema_error(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        document = json.loads(resolved.read_text())
+        document["sources"][0]["verification"]["resolver_status"] = "TRUST_ME"
+        resolved.write_text(json.dumps(document))
+        with self.no_network():
+            code, _out, err = self.run_cli("validate", "--input", str(resolved))
+        self.assertEqual(code, 2)
+        self.assertIn("resolver_status", err)
+
+    # Finding 3: years are judged across registries; diacritics fold.
+
+    def test_online_first_and_issue_years_across_registries_match(self):
+        for cited in (2020, 2021):
+            with self.subTest(cited=cited):
+                artifact = self.ingest([self.source(year=cited)], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, crossref_body(year=2020)),
+                    OPENALEX: (200, openalex_body(year=2021))}))
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "matched")
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "SUPPORTED")
+
+    def test_year_reported_by_any_registry_matches_without_tolerance(self):
+        # No cited author, so the one-year tolerance cannot apply: only the
+        # union of registry years lets cited 2021 match OpenAlex's 2021.
+        artifact = self.ingest([self.source(year=2021, authors=None)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(year=2019)),
+            OPENALEX: (200, openalex_body(year=2021))}))
+        self.assertEqual(self.verification(resolved)["identity_status"], "matched")
+
+    def test_genuine_year_mismatch_still_blocks(self):
+        cases = {"both registries": {CROSSREF: (200, crossref_body(year=2021)),
+                                     OPENALEX: (200, openalex_body(year=2021))},
+                 "single registry": {CROSSREF: (200, crossref_body(year=2021)),
+                                     OPENALEX: (404, b"")}}
+        for name, routes in cases.items():
+            with self.subTest(case=name):
+                artifact = self.ingest([self.source(year=2015)], [self.claim()])
+                resolved, _ = self.resolve(artifact, routes)
+                verification = self.verification(resolved)
+                self.assertEqual(verification["identity_status"], "mismatch")
+                self.assertTrue(any("year differs: cited 2015" in r
+                                    for r in verification["reasons"]))
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "BLOCKED_MISMATCH")
+
+    def test_one_year_drift_needs_title_and_author_corroboration(self):
+        cases = {"corroborated": (self.source(year=2019), "matched"),
+                 "no cited title": (self.source(year=2019, title=None), "mismatch"),
+                 "no cited author": (self.source(year=2019, authors=None),
+                                     "mismatch")}
+        for name, (source, expected) in cases.items():
+            with self.subTest(case=name):
+                artifact = self.ingest([source], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes())
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 expected)
+
+    def test_author_diacritics_fold_in_both_directions(self):
+        cases = (("Hans Muller", "Müller", "Hans Müller"),
+                 ("Hans Müller", "Muller", "Hans Muller"),
+                 ("Ana García", "Garcia", "Ana Garcia"),
+                 ("Ana Garcia", "García", "Ana García"))
+        for cited, family, display in cases:
+            with self.subTest(cited=cited, registry=family):
+                artifact = self.ingest([self.source(authors=[cited])], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, crossref_body(family=family)),
+                    OPENALEX: (200, openalex_body().replace(
+                        b"Ada Fixture", json.dumps(display)[1:-1].encode()))}))
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "matched")
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "SUPPORTED")
+        self.assertFalse(LIT.author_matches("Hans Miller", "Müller"))
+
+    # Finding 4: non-object JSON degrades to an error observation, exit 0.
+
+    def test_non_object_json_degrades_without_crashing(self):
+        bodies = (b"[1]", b'"str"', b"null", b"42", b"true")
+        for resolver, prefix in (("crossref", CROSSREF), ("openalex", OPENALEX)):
+            for body in bodies:
+                with self.subTest(resolver=resolver, body=body):
+                    artifact = self.ingest([self.source()], [self.claim()])
+                    resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                        prefix: (200, body)}))
+                    observation = self.observation(resolved, resolver)
+                    self.assertEqual(observation["outcome"], "error")
+                    self.assertIn("unexpected JSON shape", observation["reason"])
+                    verification = self.verification(resolved)
+                    self.assertEqual(verification["resolver_status"], "PARTIAL")
+                    self.assertEqual(verification["retraction_status"], "unknown")
+                    self.assertEqual(
+                        self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                        "UNVERIFIED")
+
+    def test_non_object_pubmed_json_degrades_without_crashing(self):
+        for body in (b"[1]", b'"str"', b"null", b'{"result": [1]}',
+                     ('{"result": {"%s": [1]}}' % PMID).encode()):
+            with self.subTest(body=body):
+                artifact = self.ingest([self.source(doi=None, pmid=PMID)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {ESUMMARY: (200, body),
+                                                      EFETCH: (200, efetch_body())})
+                observation = self.observation(resolved, "pubmed")
+                self.assertEqual(observation["outcome"], "error")
+                self.assertIn("unexpected JSON shape", observation["reason"])
+                self.assertEqual(self.verification(resolved)["resolver_status"],
+                                 "UNVERIFIED_OFFLINE")
+                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                                 "UNVERIFIED")
+
+    def test_malformed_nested_fields_degrade_without_crashing(self):
+        def crossref_with(**fields):
+            message = json.loads(crossref_body())["message"]
+            message.update(fields)
+            return json.dumps({"message": message}).encode()
+
+        def openalex_with(**fields):
+            work = json.loads(openalex_body())
+            work.update(fields)
+            return json.dumps(work).encode()
+
+        cases = {
+            "crossref title string": (CROSSREF, "crossref",
+                                      crossref_with(title=TITLE)),
+            "crossref title number": (CROSSREF, "crossref", crossref_with(title=[7])),
+            "crossref author item": (CROSSREF, "crossref", crossref_with(author=["x"])),
+            "crossref family number": (CROSSREF, "crossref",
+                                       crossref_with(author=[{"family": 7}])),
+            "crossref issued list": (CROSSREF, "crossref", crossref_with(issued=[2020])),
+            "crossref date-parts dict": (CROSSREF, "crossref", crossref_with(
+                issued={"date-parts": {"0": 2020}})),
+            "crossref updated-by dict": (CROSSREF, "crossref", crossref_with(
+                **{"updated-by": {"type": "retraction"}})),
+            "openalex title number": (OPENALEX, "openalex", openalex_with(title=7)),
+            "openalex author string": (OPENALEX, "openalex", openalex_with(
+                authorships=[{"author": "Ada Fixture"}])),
+            "openalex display_name number": (OPENALEX, "openalex", openalex_with(
+                authorships=[{"author": {"display_name": 7}}])),
+        }
+        for name, (prefix, resolver, body) in cases.items():
+            with self.subTest(case=name):
+                artifact = self.ingest([self.source()], [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    prefix: (200, body)}))
+                observation = self.observation(resolved, resolver)
+                self.assertEqual(observation["outcome"], "error")
+                self.assertIn("unexpected JSON shape", observation["reason"])
+                self.assertEqual(
+                    self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                    "UNVERIFIED")
 
 if __name__ == "__main__":
     unittest.main()

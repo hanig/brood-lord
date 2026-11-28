@@ -24,9 +24,12 @@ Subcommands:
 Three verification tiers stay separate. `identity_status` compares title,
 authors, year and identifier with a registry record. `retraction_status` is
 what a registry reported at `checked_at`. `quote_status` is
-`QUOTE_VERIFIED` only when `exact_quote` is a verbatim substring of pinned or
-registry-fetched source text; no metadata or producer flag can grant it.
-Whether a verified quote supports a claim is left to the committee or owner.
+`QUOTE_VERIFIED` only when `exact_quote` is a verbatim substring of
+authoritative text: an abstract `resolve` fetched from a registry, or a file
+the operator pins with `validate`/`render --pinned-text SOURCE_ID=PATH`.
+Producer `source_text` is kept and digest-checked as an untrusted excerpt but
+never grants it, and no metadata or producer flag can either. Whether a
+verified quote supports a claim is left to the committee or owner.
 
 Every request leaves through `transport()`, the one network seam; tests
 replace that single function.
@@ -46,6 +49,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,6 +61,12 @@ RELATIONS = ("supports", "contradicts", "qualifies", "context")
 IDENTITY = ("matched", "mismatch", "not_found", "unchecked")
 RETRACTION = ("clear", "retracted", "corrected", "unknown")
 QUOTE = ("QUOTE_VERIFIED", "QUOTE_UNVERIFIED", "NO_QUOTE")
+# RESOLVED: every queried registry answered with a complete check. PARTIAL:
+# at least one answered but another errored or left its retraction check
+# incomplete, so no claim on the source can be SUPPORTED.
+RESOLVER = ("RESOLVED", "PARTIAL", "UNVERIFIED_OFFLINE", "NOT_ATTEMPTED")
+PRODUCER_ONLY = "producer-only"
+OPERATOR_PINNED = "operator-pinned"
 ELIGIBILITY = ("SUPPORTED", "BLOCKED_RETRACTED", "BLOCKED_MISMATCH",
                "BLOCKED_NOT_FOUND", "BLOCKED_STALE", "BLOCKED_DIGEST",
                "UNVERIFIED")
@@ -436,6 +446,8 @@ def _check_verification(value, where):
         raise SchemaError("%s.verification.identity_status invalid" % where)
     if value.get("retraction_status") not in RETRACTION:
         raise SchemaError("%s.verification.retraction_status invalid" % where)
+    if value.get("resolver_status") not in RESOLVER:
+        raise SchemaError("%s.verification.resolver_status invalid" % where)
     if value.get("checked_at") is not None:
         parse_time(value["checked_at"], where + ".verification.checked_at")
 
@@ -507,10 +519,39 @@ class Fetcher:
 
 
 def _json_body(body, host):
+    """A registry JSON response that must be an object; anything else degrades."""
     try:
-        return json.loads(body.decode("utf-8"))
+        document = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise FetchError("%s: unparseable JSON (%s)" % (host, exc))
+    if not isinstance(document, dict):  # null included: no record is no answer
+        raise FetchError("%s response: unexpected JSON shape (%s, expected dict)"
+                         % (host, type(document).__name__))
+    return document
+
+
+def _expect(value, kind, what):
+    """Registry JSON shape check: absent is empty, a wrong type is a FetchError."""
+    if value is None:
+        return kind()
+    if not isinstance(value, kind) or isinstance(value, bool):
+        raise FetchError("%s: unexpected JSON shape (%s, expected %s)"
+                         % (what, type(value).__name__, kind.__name__))
+    return value
+
+
+def _optional_text(value, what):
+    if value is None:
+        return None
+    return _expect(value, str, what)
+
+
+def _texts(value, what):
+    """A JSON list of strings (Crossref title/subtitle)."""
+    items = _expect(value, list, what)
+    for item in items:
+        _expect(item, str, what + " item")
+    return items
 
 
 def _xml_body(body, host):
@@ -525,6 +566,13 @@ def _xml_body(body, host):
 
 
 TAG = re.compile(r"<[^>]+>")
+
+
+def fold(text):
+    """Casefold with combining diacritics dropped: "Müller" -> "muller"."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed
+                   if unicodedata.category(ch) != "Mn").casefold()
 # Publisher notices rename the work "RETRACTED: ..." or "[Retracted] ...";
 # a title that merely starts with the word is not a notice.
 NOTICE_PREFIX = re.compile(
@@ -540,12 +588,12 @@ def title_key(text):
     """
     if not text:
         return ""
-    plain = TAG.sub("", html.unescape(text)).casefold()
+    plain = fold(TAG.sub("", html.unescape(text)))
     return " ".join(re.findall(r"[^\W_]+", plain))
 
 
 def _name_tokens(name):
-    return re.findall(r"[^\W\d_]+", html.unescape(name or "").casefold())
+    return re.findall(r"[^\W\d_]+", fold(html.unescape(name or "")))
 
 
 def _display_family(name):
@@ -568,28 +616,39 @@ def author_matches(cited, registry_family):
 
 
 def compare_identity(source, title_options, years, families, ids_ok=True):
-    """Return (identity_status, reasons) against one registry record."""
+    """Compare one registry record's identifier, title and first author.
+
+    Returns (identity_status, reasons, extra). The year is not judged here:
+    registries legitimately disagree on it (online-first versus issue year),
+    so `combine` judges the cited year against every answering registry.
+    `extra` carries the per-field results it needs.
+    """
     reasons = []
     if not ids_ok:
         reasons.append("registry identifier differs from the cited identifier")
     wanted = title_key(source.get("title"))
     keys = {title_key(t) for t in title_options if t}
-    if wanted and keys and wanted not in keys:
-        reasons.append("title differs: cited %r, registry %r"
-                       % (source.get("title"), sorted(t for t in title_options if t)[0]))
-    if source.get("year") is not None and years and source["year"] not in years:
-        reasons.append("year differs: cited %s, registry %s"
-                       % (source["year"], sorted(years)))
+    title_match = None
+    if wanted and keys:
+        title_match = wanted in keys
+        if not title_match:
+            reasons.append("title differs: cited %r, registry %r"
+                           % (source.get("title"),
+                              sorted(t for t in title_options if t)[0]))
+    author_match = None
     if source.get("authors") and families:
-        if not author_matches(source["authors"][0], families[0]):
+        author_match = author_matches(source["authors"][0], families[0])
+        if not author_match:
             reasons.append("first author differs: cited %r, registry family %r"
                            % (source["authors"][0], families[0]))
-    if not wanted or not keys:
+    extra = {"years": sorted(years), "ids_match": bool(ids_ok),
+             "title_match": title_match, "author_match": author_match}
+    if title_match is None:
         if reasons:
-            return "mismatch", reasons
+            return "mismatch", reasons, extra
         return "unchecked", ["no cited title to compare" if not wanted
-                             else "registry record has no title to compare"]
-    return ("mismatch" if reasons else "matched"), reasons
+                             else "registry record has no title to compare"], extra
+    return ("mismatch" if reasons else "matched"), reasons, extra
 
 
 RETRACT_TYPES = {"retraction", "partial_retraction", "withdrawal", "removal"}
@@ -599,7 +658,7 @@ CONCERN_TYPES = {"expression_of_concern", "expression-of-concern"}
 
 
 def _notice(kind):
-    kind = (kind or "").strip().lower().replace(" ", "_")
+    kind = (kind if isinstance(kind, str) else "").strip().lower().replace(" ", "_")
     if kind in RETRACT_TYPES:
         return "retracted"
     if kind in CORRECT_TYPES:
@@ -612,9 +671,12 @@ def _notice(kind):
 def _date_years(message, *fields):
     years = set()
     for field in fields:
-        parts = (message.get(field) or {}).get("date-parts") or []
-        if parts and parts[0] and isinstance(parts[0][0], int):
-            years.add(parts[0][0])
+        date = _expect(message.get(field), dict, "crossref %s" % field)
+        parts = _expect(date.get("date-parts"), list, "crossref %s date-parts" % field)
+        first = _expect(parts[0], list, "crossref %s date-parts" % field) \
+            if parts else []
+        if first and isinstance(first[0], int) and not isinstance(first[0], bool):
+            years.add(first[0])
     return years
 
 
@@ -625,39 +687,43 @@ def crossref(fetcher, source):
     if status == 404:
         return {"resolver": "crossref", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["Crossref: DOI not found"]}
-    message = (_json_body(body, "crossref") or {}).get("message")
+    message = _json_body(body, "crossref").get("message")
     if not isinstance(message, dict):
         raise FetchError("crossref: response has no message object")
-    titles = list(message.get("title") or [])
-    subtitles = message.get("subtitle") or []
+    titles = list(_texts(message.get("title"), "crossref title"))
+    subtitles = _texts(message.get("subtitle"), "crossref subtitle")
     if titles and subtitles:
         titles.append("%s %s" % (titles[0], subtitles[0]))
     years = _date_years(message, "issued", "published", "published-print",
                         "published-online")
     # Keep list order: identity compares first authors. Organizations
     # carry "name" rather than "family".
-    families = [a.get("family") or a.get("name") for a in message.get("author") or []
-                if isinstance(a, dict) and (a.get("family") or a.get("name"))]
+    families = []
+    for author in _expect(message.get("author"), list, "crossref author"):
+        author = _expect(author, dict, "crossref author item")
+        family = (_optional_text(author.get("family"), "crossref author family")
+                  or _optional_text(author.get("name"), "crossref author name"))
+        if family:
+            families.append(family)
     ids_ok = str(message.get("DOI", doi)).lower() == doi
-    identity, reasons = compare_identity(source, titles, years, families, ids_ok)
+    identity, reasons, extra = compare_identity(source, titles, years, families,
+                                                ids_ok)
     notices = []
     # updated-by sits on the cited work: Retraction Watch records land here.
-    for update in message.get("updated-by") or []:
-        if isinstance(update, dict):
-            notices.append(("updated-by", update))
+    for update in _expect(message.get("updated-by"), list, "crossref updated-by"):
+        notices.append(("updated-by", _expect(update, dict, "crossref updated-by item")))
     # update-to sits on a notice record: the cited DOI is itself a notice.
-    for update in message.get("update-to") or []:
-        if isinstance(update, dict):
-            notices.append(("update-to", update))
+    for update in _expect(message.get("update-to"), list, "crossref update-to"):
+        notices.append(("update-to", _expect(update, dict, "crossref update-to item")))
     retraction, notes = _fold_notices(
         "Crossref", [(where, u.get("type"), u.get("DOI"),
                       u.get("source") or u.get("label")) for where, u in notices])
     if any(NOTICE_PREFIX.match(TAG.sub("", html.unescape(t))) for t in titles if t):
         retraction = "retracted"
         notes.append("Crossref: title carries a retraction or withdrawal notice")
-    return {"resolver": "crossref", "identity_status": identity,
-            "retraction_status": retraction, "reasons": reasons + notes,
-            "registry_title": titles[0] if titles else None}
+    return dict(extra, resolver="crossref", identity_status=identity,
+                retraction_status=retraction, reasons=reasons + notes,
+                registry_title=titles[0] if titles else None)
 
 
 def _fold_notices(name, notices):
@@ -690,16 +756,20 @@ def openalex(fetcher, source):
         return {"resolver": "openalex", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["OpenAlex: DOI not found"]}
     work = _json_body(body, "openalex")
-    if not isinstance(work, dict):
-        raise FetchError("openalex: response is not an object")
-    titles = [work.get("title"), work.get("display_name")]
-    years = {work["publication_year"]} if isinstance(work.get("publication_year"), int) else set()
-    families = [_display_family((a.get("author") or {}).get("display_name"))
-                for a in work.get("authorships") or [] if isinstance(a, dict)]
+    titles = [_optional_text(work.get("title"), "openalex title"),
+              _optional_text(work.get("display_name"), "openalex display_name")]
+    year = work.get("publication_year")
+    years = {year} if isinstance(year, int) and not isinstance(year, bool) else set()
+    families = []
+    for authorship in _expect(work.get("authorships"), list, "openalex authorships"):
+        authorship = _expect(authorship, dict, "openalex authorship")
+        author = _expect(authorship.get("author"), dict, "openalex author")
+        families.append(_display_family(_optional_text(
+            author.get("display_name"), "openalex author display_name")))
     returned = str(work.get("doi") or "").lower()
     ids_ok = not returned or returned.endswith("doi.org/" + doi)
-    identity, reasons = compare_identity(source, titles, years,
-                                         [f for f in families if f], ids_ok)
+    identity, reasons, extra = compare_identity(source, titles, years,
+                                                [f for f in families if f], ids_ok)
     retraction = "clear"
     if work.get("is_retracted") is True:
         retraction = "retracted"
@@ -707,9 +777,9 @@ def openalex(fetcher, source):
     if work.get("is_pulled") is True:
         retraction = "retracted"
         reasons.append("OpenAlex: is_pulled=true")
-    return {"resolver": "openalex", "identity_status": identity,
-            "retraction_status": retraction, "reasons": reasons,
-            "registry_title": work.get("title") or work.get("display_name")}
+    return dict(extra, resolver="openalex", identity_status=identity,
+                retraction_status=retraction, reasons=reasons,
+                registry_title=titles[0] or titles[1])
 
 
 PUBTYPE_STATES = {"retracted publication": "retracted",
@@ -729,27 +799,33 @@ def pubmed(fetcher, source):
     if status == 404:
         return {"resolver": "pubmed", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["PubMed: PMID not found"]}
-    result = (_json_body(body, "pubmed") or {}).get("result") or {}
+    result = _expect(_json_body(body, "pubmed").get("result"), dict, "pubmed result")
     record = result.get(pmid)
-    if not isinstance(record, dict) or record.get("error") or record.get("uid") != pmid:
+    if record is None or (isinstance(record, dict) and (
+            record.get("error") or record.get("uid") != pmid)):
         return {"resolver": "pubmed", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["PubMed: PMID not found"]}
-    titles = [record.get("title")]
+    record = _expect(record, dict, "pubmed record")
+    titles = [_optional_text(record.get("title"), "pubmed title")]
     years = set(int(y) for y in re.findall(r"\b(1[89]\d\d|2\d\d\d)\b",
                                            str(record.get("pubdate") or ""))[:1])
     states, notes = set(), []
-    for kind in record.get("pubtype") or []:
+    for kind in _expect(record.get("pubtype"), list, "pubmed pubtype"):
         state = PUBTYPE_STATES.get(str(kind).strip().lower())
         if state:
             states.add(state)
             notes.append("PubMed: publication type %r" % kind)
     pubmed_doi = None
-    for article_id in record.get("articleids") or []:
+    for article_id in _expect(record.get("articleids"), list, "pubmed articleids"):
         if isinstance(article_id, dict) and article_id.get("idtype") == "doi":
             pubmed_doi = str(article_id.get("value") or "").lower() or None
     ids_ok = not (pubmed_doi and source.get("doi") and pubmed_doi != source["doi"])
-    families = [a.get("name", "").split(" ")[0] for a in record.get("authors") or []
-                if isinstance(a, dict) and a.get("name")]
+    families = []
+    for author in _expect(record.get("authors"), list, "pubmed authors"):
+        name = _optional_text(_expect(author, dict, "pubmed author").get("name"),
+                              "pubmed author name")
+        if name:
+            families.append(name.split(" ")[0])
     abstract = None
     detail_checked = False
     try:
@@ -766,7 +842,8 @@ def pubmed(fetcher, source):
                     notes.append(note)
     except FetchError as exc:
         notes.append("PubMed efetch unavailable: %s" % exc)
-    identity, reasons = compare_identity(source, titles, years, families, ids_ok)
+    identity, reasons, extra = compare_identity(source, titles, years, families,
+                                                ids_ok)
     retraction = "clear" if detail_checked else "unknown"
     if not detail_checked:
         notes.append("PubMed: retraction links unchecked (no efetch record)")
@@ -774,9 +851,9 @@ def pubmed(fetcher, source):
         if state in states:
             retraction = state
             break
-    out = {"resolver": "pubmed", "identity_status": identity,
-           "retraction_status": retraction, "reasons": reasons + notes,
-           "registry_title": record.get("title"), "incomplete": not detail_checked}
+    out = dict(extra, resolver="pubmed", identity_status=identity,
+               retraction_status=retraction, reasons=reasons + notes,
+               registry_title=titles[0], incomplete=not detail_checked)
     if abstract:
         out["text"] = abstract
     return out
@@ -840,8 +917,8 @@ def arxiv(fetcher, source):
     years = {int(published)} if published.isdigit() else set()
     families = [_display_family(a.findtext(ATOM + "name"))
                 for a in entry.findall(ATOM + "author")]
-    identity, reasons = compare_identity(source, [title], years,
-                                         [f for f in families if f])
+    identity, reasons, extra = compare_identity(source, [title], years,
+                                                [f for f in families if f])
     comment = latest.findtext(ARXIV_NS + "comment") or ""
     retraction = "clear"
     if re.search(r"\bwithdrawn\b", comment, re.IGNORECASE):
@@ -850,21 +927,55 @@ def arxiv(fetcher, source):
     else:
         reasons.append("arXiv: latest version not withdrawn (arXiv keeps no "
                        "retraction registry)")
-    out = {"resolver": "arxiv", "identity_status": identity,
-           "retraction_status": retraction, "reasons": reasons,
-           "registry_title": title,
-           "version": "v%s" % version.group(1) if version else None}
+    out = dict(extra, resolver="arxiv", identity_status=identity,
+               retraction_status=retraction, reasons=reasons,
+               registry_title=title,
+               version="v%s" % version.group(1) if version else None)
     summary = (entry.findtext(ATOM + "summary") or "").strip()
     if summary:
         out["text"] = summary
     return out
 
 
-def combine(observations):
-    """Fold per-registry observations into the two metadata tiers."""
+def judge_year(cited, found):
+    """Judge the cited year against every answering registry together.
+
+    Returns (status or None, reason or None). The year matches when any
+    registry reports it, or when it is within one year of a reported year
+    and title and first author were compared and matched with no registry
+    disagreeing on identifier, title or author (online-first versus issue
+    year). Anything further is a mismatch.
+    """
+    years = sorted({y for o in found for y in (o.get("years") or [])})
+    if cited is None or not years:
+        return None, None
+    if cited in years:
+        return "matched", None
+    corroborated = (
+        any(o.get("title_match") is True for o in found)
+        and any(o.get("author_match") is True for o in found)
+        and not any(o.get("title_match") is False or o.get("author_match") is False
+                    or o.get("ids_match") is False for o in found))
+    if corroborated and min(abs(cited - y) for y in years) <= 1:
+        return "matched", ("year %s is within one year of registry years %s; "
+                           "title and first author match" % (cited, years))
+    return "mismatch", "year differs: cited %s, registries %s" % (cited, years)
+
+
+def combine(observations, cited_year=None):
+    """Fold per-registry observations into the two metadata tiers.
+
+    Returns (identity_status, retraction_status, notes). An errored or
+    incomplete registry is never outvoted by another registry's clear: the
+    notice it could not report might be the retraction. A positive
+    retracted or corrected report still stands.
+    """
     answered = [o for o in observations if o.get("outcome") == "answered"]
+    found = [o for o in answered if o["identity_status"] != "not_found"]
     identities = {o["identity_status"] for o in answered}
-    if "mismatch" in identities:
+    year, note = judge_year(cited_year, found)
+    notes = [note] if note else []
+    if "mismatch" in identities or year == "mismatch":
         identity = "mismatch"
     elif "matched" in identities:
         identity = "matched"
@@ -872,22 +983,23 @@ def combine(observations):
         identity = "not_found"  # only when no registry found the record
     else:
         identity = "unchecked"
-    found = [o for o in answered if o["identity_status"] != "not_found"]
     states = {o["retraction_status"] for o in found}
-    # A concern or an incomplete check is never outvoted by another
-    # registry's clear: the unchecked notice could be the retraction.
-    uncertain = any(o.get("concern") or o.get("incomplete") for o in found)
+    concern = any(o.get("concern") for o in found)
+    failed = (any(o.get("outcome") != "answered" for o in observations)
+              or any(o.get("incomplete") for o in found))
     if "retracted" in states:
         retraction = "retracted"
-    elif uncertain:
-        retraction = "unknown"
+    elif concern:
+        retraction = "unknown"  # an expression of concern is never clear
     elif "corrected" in states:
         retraction = "corrected"
+    elif failed:
+        retraction = "unknown"
     elif "clear" in states:
         retraction = "clear"
     else:
         retraction = "unknown"
-    return identity, retraction
+    return identity, retraction, notes
 
 
 def resolve_source(fetcher, source, now):
@@ -911,6 +1023,13 @@ def resolve_source(fetcher, source, now):
             observations.append({"resolver": name, "outcome": "error",
                                  "reason": str(exc)})
             continue
+        except (AttributeError, TypeError, KeyError, IndexError) as exc:
+            # Backstop for a response shape no check above anticipated: the
+            # registry left this source unchecked, which fails closed.
+            observations.append({"resolver": name, "outcome": "error",
+                                 "reason": "%s: unexpected response (%s: %s)"
+                                 % (name, type(exc).__name__, exc)})
+            continue
         text = result.pop("text", None)
         if text and result["identity_status"] == "matched":
             texts.append((name, text, result.get("version")))
@@ -920,15 +1039,25 @@ def resolve_source(fetcher, source, now):
         if result["concern"]:
             result["retraction_status"] = "unknown"
         observations.append(result)
-    identity, retraction = combine(observations)
+    identity, retraction, notes = combine(observations, source.get("year"))
     answered = any(o["outcome"] == "answered" for o in observations)
+    complete = all(o["outcome"] == "answered" and not o.get("incomplete")
+                   for o in observations)
+    if not answered:
+        resolver_status = "UNVERIFIED_OFFLINE"
+    elif complete:
+        resolver_status = "RESOLVED"
+    else:
+        resolver_status = "PARTIAL"
+        notes.append("resolution partial: a registry errored or left its "
+                     "retraction check incomplete")
     reasons = [r for o in observations for r in
                (o.get("reasons") or ([o["reason"]] if o.get("reason") else []))]
     source["verification"] = {
         "identity_status": identity, "retraction_status": retraction,
         "checked_at": iso(now) if answered else None,
-        "resolver_status": "RESOLVED" if answered else "UNVERIFIED_OFFLINE",
-        "reasons": reasons, "observations": observations}
+        "resolver_status": resolver_status,
+        "reasons": reasons + notes, "observations": observations}
     source.pop("fetched_text", None)
     if texts:
         origin, text, version = texts[0]
@@ -945,9 +1074,39 @@ def normalize_whitespace(text):
     return " ".join(text.split())
 
 
-def assess(document, now, max_age_days, normalize=False):
+def load_pins(values):
+    """Parse repeatable `--pinned-text SOURCE_ID=PATH` into operator pins.
+
+    The file is read here, outside the producer packet, and hashed; only
+    text the operator names this way (or a registry abstract) can verify a
+    quote.
+    """
+    pins = {}
+    for value in values or []:
+        source_id, sep, path = value.partition("=")
+        if not sep or not ID_RE.match(source_id) or not path:
+            raise SchemaError("--pinned-text must be SOURCE_ID=PATH, got %r" % value)
+        if source_id in pins:
+            raise SchemaError("--pinned-text names source %r twice" % source_id)
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SchemaError("--pinned-text %s is not UTF-8: %s" % (path, exc))
+        pins[source_id] = {"basis": OPERATOR_PINNED, "path": path, "text": text,
+                           "sha256": sha256_text(text)}
+    return pins
+
+
+def assess(document, now, max_age_days, normalize=False, pins=None):
     """Derive per-source and per-claim verdicts. Pure; never touches network."""
     check_artifact(document)
+    pins = pins or {}
+    unknown = sorted(set(pins) - {s["source_id"] for s in document["sources"]})
+    if unknown:
+        raise SchemaError("--pinned-text names unknown source(s): %s"
+                          % ", ".join(unknown))
     window = dt.timedelta(days=max_age_days)
     sources = {}
     for source in document["sources"]:
@@ -973,31 +1132,40 @@ def assess(document, now, max_age_days, normalize=False):
             effective = "stale"
         elif freshness == "unchecked" and retraction != "retracted":
             effective = "unknown"  # an untimed observation clears nothing
-        texts, digest_problems = [], []
-        pinned = source.get("source_text")
-        if pinned is not None:
-            if sha256_text(pinned) != source.get("source_text_sha256"):
+        # `texts` holds only authoritative text. Producer source_text is an
+        # untrusted excerpt: digest-checked, used to explain a miss, never
+        # able to grant QUOTE_VERIFIED.
+        texts, digest_problems, producer_text = [], [], None
+        excerpt = source.get("source_text")
+        if excerpt is not None:
+            if sha256_text(excerpt) != source.get("source_text_sha256"):
                 digest_problems.append("source_text does not match source_text_sha256")
             else:
-                texts.append(("producer-pinned", pinned))
+                producer_text = excerpt
         fetched = source.get("fetched_text")
         if fetched is not None:
             if sha256_text(fetched["text"]) != fetched["sha256"]:
                 digest_problems.append("fetched_text does not match its sha256")
             else:
-                texts.insert(0, ("resolver:" + fetched["origin"], fetched["text"]))
+                texts.append(("resolver:" + fetched["origin"], fetched["text"]))
+        pin = pins.get(source["source_id"])
+        if pin is not None:
+            texts.append((pin["basis"], pin["text"]))
         sources[source["source_id"]] = {
             "source_id": source["source_id"], "identity_status": identity,
             "retraction_status": effective, "retraction_observed": retraction,
             "freshness": freshness, "checked_at": verification.get("checked_at"),
             "resolver_status": verification.get("resolver_status"),
             "digest_problems": digest_problems, "reasons": reasons,
-            "texts": texts}
+            "operator_pinned": ({k: pin[k] for k in ("basis", "path", "sha256")}
+                                if pin else None),
+            "texts": texts, "producer_text": producer_text}
     claims = []
     for claim in document["claims"]:
         source = sources[claim["source_id"]]
-        quote_status, basis, match = quote_check(claim.get("exact_quote"),
-                                                 source["texts"], normalize)
+        quote_status, basis, match = quote_check(
+            claim.get("exact_quote"), source["texts"], normalize,
+            source["producer_text"])
         reasons = []
         if source["digest_problems"]:
             eligibility = "BLOCKED_DIGEST"
@@ -1016,9 +1184,18 @@ def assess(document, now, max_age_days, normalize=False):
         elif source["retraction_status"] not in ("clear", "corrected"):
             eligibility = "UNVERIFIED"
             reasons.append("retraction status %s" % source["retraction_status"])
+        elif source["resolver_status"] != "RESOLVED":
+            eligibility = "UNVERIFIED"
+            reasons.append("registry resolution %s" % source["resolver_status"])
         elif quote_status != "QUOTE_VERIFIED":
             eligibility = "UNVERIFIED"
             reasons.append(quote_status)
+            if basis == PRODUCER_ONLY:
+                reasons.append(
+                    "quote appears only in producer-supplied source_text, which "
+                    "never verifies a quote%s; pin authoritative text with "
+                    "--pinned-text" % (" and is absent from the registry text"
+                                       if source["texts"] else ""))
         else:
             eligibility = "SUPPORTED"
         if eligibility.startswith("BLOCKED_") and eligibility != "BLOCKED_DIGEST":
@@ -1033,18 +1210,34 @@ def assess(document, now, max_age_days, normalize=False):
     return sources, claims
 
 
-def quote_check(quote, texts, normalize):
-    """QUOTE_VERIFIED only for a verbatim substring of digest-checked text."""
-    if not quote:
-        return "NO_QUOTE", None, None
+def _find(quote, texts, normalize):
     for basis, text in texts:
         if quote in text:
-            return "QUOTE_VERIFIED", basis, "exact"
+            return basis, "exact"
     if normalize:
         wanted = normalize_whitespace(quote)
         for basis, text in texts:
             if wanted and wanted in normalize_whitespace(text):
-                return "QUOTE_VERIFIED", basis, "whitespace-normalized"
+                return basis, "whitespace-normalized"
+    return None, None
+
+
+def quote_check(quote, texts, normalize, producer_text=None):
+    """QUOTE_VERIFIED only for a verbatim substring of authoritative text.
+
+    `texts` is registry-fetched or operator-pinned text. A quote found only
+    in the producer's own source_text stays QUOTE_UNVERIFIED with basis
+    `producer-only`, so the record says why it was not verified.
+    """
+    if not quote:
+        return "NO_QUOTE", None, None
+    basis, match = _find(quote, texts, normalize)
+    if basis is not None:
+        return "QUOTE_VERIFIED", basis, match
+    if producer_text is not None:
+        basis, match = _find(quote, [(PRODUCER_ONLY, producer_text)], normalize)
+        if basis is not None:
+            return "QUOTE_UNVERIFIED", basis, match
     return "QUOTE_UNVERIFIED", None, None
 
 
@@ -1057,7 +1250,8 @@ def summary(document, sources, claims, now, max_age_days, normalize):
         "assessed_at": iso(now), "max_age_days": max_age_days,
         "quote_match": "whitespace-normalized" if normalize else "exact",
         "artifact_sha256": canonical_digest(document),
-        "sources": [{k: v for k, v in s.items() if k != "texts"}
+        "sources": [{k: v for k, v in s.items()
+                     if k not in ("texts", "producer_text")}
                     for s in sources.values()],
         "claims": [{k: c[k] for k in ("claim_id", "source_id", "eligibility",
                                       "quote_status", "quote_basis",
@@ -1082,8 +1276,8 @@ def cell(text, cap=None):
     return flat.replace("<", "&lt;").replace(">", "&gt;") or "-"
 
 
-def render(document, now, max_age_days, normalize):
-    sources, claims = assess(document, now, max_age_days, normalize)
+def render(document, now, max_age_days, normalize, pins=None):
+    sources, claims = assess(document, now, max_age_days, normalize, pins)
     by_id = {s["source_id"]: s for s in document["sources"]}
     supported = [c for c in claims if c["eligibility"] == "SUPPORTED"]
     quarantined = [c for c in claims if c["eligibility"] != "SUPPORTED"]
@@ -1136,6 +1330,11 @@ def render(document, now, max_age_days, normalize):
               "checks expire after %d days; quote match %s." % (
                   SCHEMA, canonical_digest(document), document["mode"], iso(now),
                   max_age_days, "whitespace-normalized" if normalize else "exact")]
+    pinned = [s for s in sources.values() if s["operator_pinned"]]
+    if pinned:
+        lines[-1] += " Operator-pinned text: %s." % ", ".join(
+            "%s sha256 `%s`" % (cell(s["source_id"]), s["operator_pinned"]["sha256"])
+            for s in pinned)
     return "\n".join(lines) + "\n"
 
 
@@ -1199,7 +1398,7 @@ def cmd_validate(args):
     now = _now(args)
     document = load_json(args.input)
     sources, claims = assess(document, now, args.max_age_days,
-                             args.normalize_whitespace)
+                             args.normalize_whitespace, load_pins(args.pinned_text))
     report = summary(document, sources, claims, now, args.max_age_days,
                      args.normalize_whitespace)
     if args.output:
@@ -1210,7 +1409,8 @@ def cmd_validate(args):
         for source in document["sources"]:
             assessed = sources[source["source_id"]]
             source["assessment"] = {k: assessed[k] for k in (
-                "retraction_status", "freshness", "digest_problems")}
+                "retraction_status", "freshness", "digest_problems",
+                "operator_pinned")}
             source["assessment"]["assessed_at"] = iso(now)
         write_json(args.output, document)
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -1223,7 +1423,7 @@ def cmd_render(args):
         text = NOT_PERFORMED
     else:
         text = render(load_json(args.input), now, args.max_age_days,
-                      args.normalize_whitespace)
+                      args.normalize_whitespace, load_pins(args.pinned_text))
     if args.output:
         write_text(args.output, text)
     else:
@@ -1261,6 +1461,11 @@ def build_parser():
                              default=DEFAULT_MAX_AGE_DAYS)
         command.add_argument("--normalize-whitespace", action="store_true",
                              help="match quotes after collapsing whitespace runs")
+        command.add_argument("--pinned-text", action="append", default=[],
+                             metavar="SOURCE_ID=PATH",
+                             help="operator-pinned authoritative text for a "
+                             "source; repeatable. The only way besides a "
+                             "registry abstract to verify a quote")
         command.set_defaults(func=func)
         if name == "validate":
             command.add_argument("--strict", action="store_true")
