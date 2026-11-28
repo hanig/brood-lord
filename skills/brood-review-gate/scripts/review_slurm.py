@@ -27,7 +27,7 @@ configured stage directory is trusted as given; a process killed by SIGKILL
 cannot run `scancel`, so `--time` bounds any such orphan.
 
 Agent hosts: an interactive agent-host allocation (`SLURM_JOB_NAME=sh_agent`,
-or `SLURM_PTY_PORT` plus `LOR_SESSION_ID` outside a `hanig-rev-*` seat job) is
+or `SLURM_PTY_PORT` plus `LOR_SESSION_ID` outside a `brood-rev-*` seat job) is
 a constrained login-like host, so `auto` still offloads from it, while any
 other Slurm job (a batch job or an offloaded seat) never offloads again. When
 no partition is configured, `auto_batch_partition` may pick `<default>_batch`
@@ -78,7 +78,11 @@ GRACE_SECONDS = 15.0
 COMMAND_TIMEOUT = 30.0
 OPTIONAL_TOOLS = ("sacct", "sinfo", "scontrol")
 AGENT_HOST_JOB = "sh_agent"
-SEAT_JOB_PREFIX = "hanig-rev-"
+SEAT_JOB_PREFIX = "brood-rev-"
+# Seat jobs submitted before the brood- rename; still recognized so an
+# in-flight legacy seat is never mistaken for an agent host.
+LEGACY_SEAT_JOB_PREFIXES = ("hanig-rev-",)
+SEAT_JOB_PREFIXES = (SEAT_JOB_PREFIX,) + LEGACY_SEAT_JOB_PREFIXES
 PARTITION_PROBE_SECONDS = 5.0
 _JOB_ID = re.compile(r"^([0-9]+)(?:;[A-Za-z0-9_.-]+)?$")
 _QOS = re.compile(r"(?:^|\s)QoS=(\S+)")
@@ -131,7 +135,7 @@ def is_agent_host_job(environ=None):
 
     True inside a Slurm job named `sh_agent` (or `sh_agent-*`/`sh_agent_*`), or
     one with a pty (`SLURM_PTY_PORT`) and a Lor session (`LOR_SESSION_ID`)
-    whose name is not an offloaded seat's `hanig-rev-*`. Offloaded seats run
+    whose name is not an offloaded seat's `brood-rev-*` (or legacy `hanig-rev-*`). Offloaded seats run
     with `--export=NONE` under `env -i`, so they never carry LOR_SESSION_ID.
     """
     env = _env(environ)
@@ -142,7 +146,7 @@ def is_agent_host_job(environ=None):
         return True
     return bool((env.get("SLURM_PTY_PORT") or "").strip()
                 and (env.get("LOR_SESSION_ID") or "").strip()
-                and not name.startswith(SEAT_JOB_PREFIX))
+                and not name.startswith(SEAT_JOB_PREFIXES))
 
 
 def use_slurm_offload(environ=None):
@@ -254,8 +258,8 @@ def batch_script(cmd, stage, runtime, preflight=None):
         "umask 077",
         f"stage={q(str(stage))}",
         'finish() { printf \'%s\\n\' "$1" > "$stage/rc.tmp" && mv -f "$stage/rc.tmp" "$stage/rc.txt"; }',
-        'work=$(mktemp -d "${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/hanig-review-seat.XXXXXXXX") || '
-        '{ echo "hanig-review: mktemp failed on $(hostname)" > "$stage/stderr.txt"; finish 125; exit 125; }',
+        'work=$(mktemp -d "${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/brood-review-seat.XXXXXXXX") || '
+        '{ echo "brood-review: mktemp failed on $(hostname)" > "$stage/stderr.txt"; finish 125; exit 125; }',
         "trap 'rm -rf \"$work\"' EXIT",
         "trap 'exit 143' TERM INT HUP",
         'cd "$work" || { finish 125; exit 125; }',
@@ -270,7 +274,7 @@ def batch_script(cmd, stage, runtime, preflight=None):
         lines += [
             f'run {_render_argv(pre_argv)} < /dev/null > "$stage/preflight.txt" 2> "$stage/preflight.err"',
             f"if ! ( {gate} ); then",
-            '  echo "hanig-review: compute-node preflight refused the CLI login; '
+            '  echo "brood-review: compute-node preflight refused the CLI login; '
             'review CLI not started" > "$stage/stderr.txt"',
             '  : > "$stage/stdout.txt"',
             f"  finish {PREFLIGHT_REFUSED_RC}",
@@ -359,7 +363,7 @@ def sbatch_argv(sbatch, seat, stage, environ=None, auto_partition=None):
     """sbatch argv; auto_partition applies only when none is configured."""
     env = _env(environ)
     name = re.sub(r"[^A-Za-z0-9._-]", "-", str(seat or "seat"))[:40] or "seat"
-    argv = [sbatch, "--parsable", "--export=NONE", f"--job-name=hanig-rev-{name}",
+    argv = [sbatch, "--parsable", "--export=NONE", f"--job-name={SEAT_JOB_PREFIX}{name}",
             f"--cpus-per-task={(setting(env, 'HANIG_REVIEW_SLURM_CPUS') or DEFAULTS['cpus']).strip()}",
             f"--mem={(setting(env, 'HANIG_REVIEW_SLURM_MEM') or DEFAULTS['mem']).strip()}",
             f"--time={(setting(env, 'HANIG_REVIEW_SLURM_TIME') or DEFAULTS['time']).strip()}",

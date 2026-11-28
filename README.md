@@ -461,7 +461,9 @@ physical root, verification state, shared consumers, actions and conflicts.
 - **Runtime state keeps its names** so live projects continue without
   migration: `~/.local/state/hanig-swarm`, `~/.local/state/hanig-review-gate`,
   `~/.hanig-committee`, `~/.local/state/hanig-conclave` and `.hanig/`, plus
-  Git refs under `refs/hanig-swarm*` and the `hanig-rev-` Slurm job prefix.
+  Git refs under `refs/hanig-swarm*`. Review seat Slurm jobs are now named
+  `brood-rev-*`; a seat still running under the legacy `hanig-rev-*` name is
+  recognized as a seat, never as an agent host.
 
 Relative entries in `HANIG_SKILL_DEP_ROOTS` (or `BROOD_SKILL_DEP_ROOTS`) are
 anchored to the loaded skill directory, never to the project's working

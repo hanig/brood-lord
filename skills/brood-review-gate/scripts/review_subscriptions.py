@@ -464,7 +464,7 @@ def _run_cli(cmd, stdin_text, stripped_env, timeout, deadline=None,
     if err:
         return None, None, None, err
     env = build_child_env(stripped_env, extra_env=extra_env)
-    with tempfile.TemporaryDirectory(prefix="hanig-review-cli-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="brood-review-cli-") as tmp_dir:
         resolved_cmd = [tmp_dir if arg == "__HANIG_EMPTY_CWD__" else arg for arg in cmd]
         try:
             proc = subprocess.Popen(
