@@ -20,8 +20,10 @@ to the same handler the command used and compares the result with the recorded
 function of the lock and the ledger, and `verify` compares it with the rebuild.
 
 Inputs to replay are what the command computed once: diff features (token
-5-shingle and AST 3-gram hashes), canonical-AST and skeleton hashes. Replay never
-re-parses source, so a later Python's AST shape cannot change history.
+5-shingle and AST 3-gram hashes), diff header paths, canonical-AST and skeleton
+hashes. Replay never re-parses source, so a later Python's AST shape cannot
+change history. A source too deep for the parser or the canonicalizer hashes as
+whitespace-normalized text instead.
 
 ## Commit order and recovery
 
@@ -47,7 +49,8 @@ ELITE -> PROMOTION_REQUESTED -> CONFIRMED_KEEP | CONFIRMED_REVERT
 `ELITE` means the node took its cell when scored; a later, better node may hold
 the cell now (see `archive.islands[i].cells`). `ARCHIVED` lost to the
 occupant. `DOMINATED` failed a guardrail. A `SCORED` result with a missing or
-non-finite objective or descriptor is stored as `INVALID_EVAL`. `tamper: true`
+non-finite objective or descriptor (including an integer too large for a
+double) is stored as `INVALID_EVAL`. `tamper: true`
 forces `INVALID_EVAL`. Each node keeps its full `history`.
 
 ## Planning
@@ -59,7 +62,9 @@ For each slot, in order:
 1. **Debug** if some `BUGGY` node still has allowance, `(debug_planned + 1) <=
    max_fraction * (slots_issued + 1)`, and a coin with `debug.probability`
    lands (forced while the scratchpad is due). The parent becomes `DEAD` once
-   its debug children reach `max_children`.
+   `max_children` of its debug children have a non-infra outcome. An
+   `EVAL_INFRA_FAILED` debug child returns its slot to the parent's
+   `debug_children` and to `debug_planned`.
 2. Otherwise, while the scratchpad is due, the slot is skipped.
 3. Otherwise **improve** from the island's eligible members (natives and
    migrants) by the parent selector, or **draft** when that pool is empty.
@@ -71,9 +76,13 @@ offered when the slot has inspirations; `init` requires one enabled `diff` or
 
 ## Admission (record-mutation)
 
-In order: fence check (path outside `editable`, inside the harness, or not
-canonical relative: `normpath(p) == p`, no leading `/`, no `.` or `..`; refused,
-never rewritten), exact `tree_sha256` match against admitted nodes
+In order: fence check over `changed_paths` plus every path the diff's file
+headers name (`diff --git`, `---`, `+++`, `rename`/`copy from|to`, `Binary
+files`; `a/` and `b/` prefixes required, `/dev/null` skipped, hunk bodies
+skipped by their line counts; a malformed or ambiguous header refuses the record
+with exit 2). A path fails when it is outside `editable`, inside the harness, or
+not canonical relative (`normpath(p) == p`, no leading `/`, no `.` or `..`;
+refused, never rewritten). Then exact `tree_sha256` match against admitted nodes
 (`DUPLICATE`, `reuse_of`, receipt), then the near-duplicate check unless the
 slot is `debug`. `EVAL_INFRA_FAILED` nodes are invisible to every check (tree,
 sibling, AST, skeleton count), so an infra retry is admitted. `editable` globs
@@ -120,6 +129,8 @@ best. No node, evaluation or budget unit is created.
 ## Scratchpad
 
 Due when `scored_since_meta >= meta.cadence`; `init` requires
-`cadence >= min_citations` so enough nodes exist to cite. `record-meta` needs at most
+`cadence >= min_citations` so enough nodes exist to cite, and `max_chars` large
+enough for `## Directives`, `min_citations` ids with separators and 16 more
+characters. `record-meta` needs at most
 `max_chars`, a line `## Directives`, and at least `min_citations` (3) distinct
 existing node ids (`n0001` form). The latest directives ride on each plan.

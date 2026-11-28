@@ -47,7 +47,8 @@ recorded outcome and append nothing; a different payload is refused.
 2. Per slot, build a child from `parent_id` (the base commit for a `draft`)
    with the slot's `route` and `style`, editing only `editable` paths.
 3. `record-mutation` with `{"slot", "tree_sha256", "diff", "changed_paths",
-   "sources"}`: `diff` is the incremental parent->child unified diff, `sources`
+   "sources"}`: `diff` is the incremental parent->child unified diff with git
+   `a/` and `b/` prefixes (its header paths are fenced too), `sources`
    the full child text of changed Python files.
 4. Evaluate only `QUEUED_EVAL` nodes. `DUPLICATE` returns the earlier receipt;
    spend nothing. `NEAR_SKIPPED` means resample. `FENCE_VIOLATION` touched the

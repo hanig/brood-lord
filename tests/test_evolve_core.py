@@ -38,8 +38,9 @@ def base_config():
             "budgets": {"max_nodes": 80, "max_evals": 80}, "seed": "test-seed"}
 
 
-def udiff(old, new, ctx=()):
-    lines = (["--- a/src/a.py", "+++ b/src/a.py", "@@ -1 +1 @@"] + [" " + c for c in ctx]
+def udiff(old, new, ctx=(), path="src/a.py"):
+    head = "@@ -1,%d +1,%d @@" % (len(ctx) + len(old), len(ctx) + len(new))
+    lines = (["--- a/" + path, "+++ b/" + path, head] + [" " + c for c in ctx]
              + ["-" + l for l in old] + ["+" + l for l in new])
     return "\n".join(lines) + "\n"
 
@@ -108,6 +109,38 @@ class ConfigAndBins(unittest.TestCase):
         err = Camp(self, meta={"cadence": 1, "min_citations": 3}, init_code=2).init_out
         self.assertIn("meta.cadence must be >= meta.min_citations", err)
         Camp(self, meta={"cadence": 3, "min_citations": 3})
+
+    def test_infeasible_scratchpad_size_is_refused_at_init(self):
+        err = Camp(self, meta={"cadence": 3, "min_citations": 3, "max_chars": 20},
+                   init_code=2).init_out
+        self.assertIn("meta.max_chars must be >= 48", err)
+        Camp(self, meta={"cadence": 3, "min_citations": 3, "max_chars": 47}, init_code=2)
+        c = Camp(self, meta={"cadence": 3, "min_citations": 3, "max_chars": 48})
+        ids = [c.step(score=s)[1]["node_id"] for s in (1.0, 2.0, 3.0)]
+        note = Path(c.dir, "meta.md")
+        note.write_text("## Directives\n%s %s %s\n" % tuple(ids))  # the minimal record fits
+        self.assertEqual(c.call("record-meta", "--text-file", str(note))["cites"], ids)
+        wide = Camp(self, budgets={"max_nodes": 10000, "max_evals": 80}, init_code=2,
+                    meta={"cadence": 3, "min_citations": 3, "max_chars": 48}).init_out
+        self.assertIn("max_chars must be >= 51", wide)  # n10000 is six characters
+
+    def test_overlong_integers_refuse_or_invalidate_without_overflow(self):
+        huge = 10 ** 400
+        self.assertFalse(P.finite(huge))
+        self.assertTrue(P.finite(10 ** 300))
+        for over in ({"budgets": {"max_nodes": huge, "max_evals": 80}},
+                     {"novelty": {"audit_rate": huge}},
+                     {"descriptors": [{"name": "loc", "edges": [1, huge]}]},
+                     {"objective": {"metric": "score", "direction": "higher", "min_delta": huge}}):
+            with self.subTest(config=list(over)):
+                self.assertIn("finite", Camp(self, init_code=2, **over).init_out)
+        c = Camp(self)
+        for kw, want in (({"score": huge}, "INVALID_EVAL"), ({"loc": huge}, "INVALID_EVAL"),
+                         ({"latency": huge}, "DOMINATED")):
+            with self.subTest(**{k: "10**400" for k in kw}):
+                node = c.mutate(c.plan()["slots"][0]["slot"])["node_id"]
+                self.assertEqual(c.evaluate(node, **kw)["status"], want)
+        self.assertTrue(c.call("verify")["ok"])
 
     def test_zscores_stay_finite_on_large_finite_fitness(self):
         for fits in ({"a": 1e200, "b": 2e200}, {"a": 1e200, "b": 2e200, "c": -1e200},
@@ -404,6 +437,64 @@ class DebugPolicy(unittest.TestCase):
             with self.subTest(config=over):
                 self.assertIn("canonical", Camp(self, init_code=2, **over).init_out)
 
+    def test_infra_failed_debug_children_do_not_spend_the_parent_allowance(self):
+        c = Camp(self, debug={"probability": 1.0, "max_fraction": 0.3})
+        for score in range(5):  # no BUGGY node yet, so none of these is a debug slot
+            c.step(score=float(score))
+        _, buggy, _ = c.step(status="BUGGY")
+        bid = buggy["node_id"]
+        for in_flight in (2, 1):  # max_children (2) in flight at once, then one more
+            slots = [c.plan()["slots"][0] for _ in range(in_flight)]
+            for slot in slots:
+                self.assertEqual((slot["action"], slot["parent_id"]), ("debug", bid))
+                self.assertEqual(c.archive()["nodes"][bid]["status"], "BUGGY")
+            for slot in slots:
+                c.evaluate(c.mutate(slot["slot"])["node_id"], "EVAL_INFRA_FAILED")
+            arch = c.archive()
+            self.assertEqual(arch["nodes"][bid]["status"], "BUGGY")
+            self.assertEqual((arch["debug_children"][bid], arch["debug_planned"]), (0, 0))
+        for k in range(2):  # two real debug evaluations spend the allowance
+            slot = c.plan()["slots"][0]
+            self.assertEqual((slot["action"], slot["parent_id"]), ("debug", bid))
+            c.evaluate(c.mutate(slot["slot"])["node_id"], score=10.0 + k)
+            self.assertEqual(c.archive()["nodes"][bid]["status"], "DEAD" if k else "BUGGY")
+        self.assertNotIn(bid, [s["parent_id"] for s in c.plan(batch=2)["slots"]])
+        self.assertTrue(c.call("verify")["ok"])
+
+    def test_diff_headers_are_fenced_even_when_changed_paths_omit_them(self):
+        hunk = "@@ -1 +1 @@\n-x\n+y\n"
+        cases = {
+            "plus": udiff(["x"], ["y"], path="eval.py"),
+            "minus": "--- a/eval.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+            "git": "diff --git a/eval.py b/eval.py\nindex 1..2 100644\n",
+            "rename": ("diff --git a/src/a.py b/src/b.py\nsimilarity index 90%\n"
+                       "rename from eval.py\nrename to src/b.py\n"),
+            "copy": "copy from src/a.py\ncopy to eval.py\n",
+            "second": udiff(["x"], ["y"]) + udiff(["x"], ["y"], path="eval.py"),
+            "timestamp": "--- a/src/a.py\t2026-01-01\n+++ b/eval.py\t2026-01-01\n" + hunk,
+            "quoted": '--- "a/src/a.py"\n+++ "b/\\145val.py"\n' + hunk,
+            "outside": udiff(["x"], ["y"], path="docs/x.md"),
+        }
+        c = Camp(self)
+        for name, diff in sorted(cases.items()):
+            for paths in ([], ["src/a.py"]):
+                with self.subTest(case=name, changed_paths=paths):
+                    out = c.mutate(c.plan()["slots"][0]["slot"], diff=diff, paths=paths)
+                    self.assertEqual(out["status"], "FENCE_VIOLATION", out)
+                    self.assertIn("eval.py" if name != "outside" else "docs/x.md", out["reason"])
+        for bad in ("--- src/a.py\n+++ src/a.py\n" + hunk, "diff --git a/x b/y b/z\n",
+                    '+++ "b/eval.py\n', "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1,2 @@\n-x\n x\n",
+                    "--- a/src/a.py\n+++ b/src/a.py\n@@ -1,3 +1,3 @@\n x\n"):
+            with self.subTest(malformed=bad):
+                self.assertIn("malformed or ambiguous",
+                              c.mutate(c.plan()["slots"][0]["slot"], diff=bad, code=2))
+        content = ("--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,2 @@\n"
+                   "--- eval.py\n-x\n+++ b/eval.py\n+y\n")  # hunk body lines, not headers
+        self.assertEqual(P.diff_paths(content), ["src/a.py"])
+        self.assertEqual(c.mutate(c.plan()["slots"][0]["slot"], diff=content)["status"],
+                         "QUEUED_EVAL")
+        self.assertTrue(c.call("verify")["ok"])
+
     def test_infra_failed_node_is_invisible_to_every_novelty_check(self):
         src = {"src/a.py": "LR = 0.1\ndef f(x):\n    return x * LR\n"}
         diff = udiff(["    return x"], ["    return x * scale + bias"])
@@ -542,6 +633,21 @@ class Novelty(unittest.TestCase):
                 self.assertEqual(list(hints), [root["node_id"]])
                 again = [s for s in c.plan(batch=2)["slots"] if s["parent_id"] == root["node_id"]]
                 self.assertEqual(again[0]["hints"], hints[root["node_id"]])
+
+    def test_deep_expression_sources_degrade_to_tokens_without_crashing(self):
+        chain = "x = " + " + ".join(["a"] * 700) + "\n"
+        hashes = P.program_hashes({"src/a.py": chain})
+        self.assertEqual(hashes, P.program_hashes({"src/a.py": chain}))
+        self.assertTrue(all(len(h) == 64 for h in hashes))
+        self.assertTrue(P.hunk_features(udiff(["pass"], [chain.rstrip()]))["shingles"])
+        tilde = "x = " + "~" * 20000 + "1"  # newer parsers overflow their stack on this
+        self.assertIsInstance(P.hunk_features(udiff(["pass"], [tilde]))["astgrams"], list)
+        self.assertEqual(len(P.program_hashes({"src/a.py": tilde})), 2)
+        c = Camp(self)
+        out = c.mutate(c.plan()["slots"][0]["slot"], sources={"src/a.py": chain},
+                       diff=udiff(["pass"], [chain.rstrip()]))
+        self.assertEqual(out["status"], "QUEUED_EVAL", out)
+        self.assertTrue(c.call("verify")["ok"])
 
     def test_debug_child_of_buggy_parent_is_exempt_from_similarity(self):
         c = Camp(self, debug={"probability": 1.0, "max_fraction": 0.3})

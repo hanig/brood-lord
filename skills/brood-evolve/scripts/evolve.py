@@ -116,7 +116,7 @@ def directives(st):
     if not st["meta"]:
         return None
     text = st["meta"][-1]["text"]
-    return text[text.index("## Directives"):]
+    return text[text.index(P.DIRECTIVES):]
 
 
 def pull(st, arm, reward):
@@ -187,11 +187,9 @@ def h_plan(st, cfg, inp):
         planned[arm] = planned.get(arm, 0) + 1
         st["slots"][sid] = slot
         st["slots_issued"] += 1
-        if action == "debug":
+        if action == "debug":  # the parent turns DEAD in settle_debug, not here
             st["debug_planned"] += 1
             st["debug_children"][parent] = st["debug_children"].get(parent, 0) + 1
-            if not P.debug_allowed(nodes[parent], cfg, st["debug_children"][parent]):
-                set_status(nodes[parent], ["DEAD"])
         out["slots"].append(copy.deepcopy(slot))
     if out["slots"]:
         st["gen"] += 1
@@ -202,6 +200,28 @@ def h_plan(st, cfg, inp):
 def set_status(node, path):
     node["status"] = P.walk(node["status"], path)
     node["history"].extend(path)
+
+
+def settle_debug(st, cfg, child):
+    """A debug child reached an outcome: refund it when infra voided it, else spend it.
+
+    An EVAL_INFRA_FAILED child returns its slot to the parent's allowance and the
+    campaign's debug share. The parent turns DEAD only once max_children debug
+    children have real (non-infra) outcomes.
+    """
+    pid = child["parent_id"]
+    if child["action"] != "debug":
+        return
+    if child["status"] == "EVAL_INFRA_FAILED":
+        st["debug_children"][pid] -= 1
+        st["debug_planned"] -= 1
+        return
+    spent = sum(1 for n in st["nodes"].values() if n["parent_id"] == pid
+                and n["action"] == "debug"
+                and n["status"] not in ("QUEUED_EVAL", "EVAL_INFRA_FAILED"))
+    parent = st["nodes"][pid]
+    if parent["status"] == "BUGGY" and spent >= cfg["debug"]["max_children"]:
+        set_status(parent, ["DEAD"])
 
 
 def live(node):
@@ -227,13 +247,16 @@ def h_mutation(st, cfg, inp):
             "tree_sha256": inp["tree_sha256"], "diff_sha256": inp["diff_sha256"],
             "canonical_ast_sha256": inp["canonical_ast_sha256"],
             "skeleton_sha256": inp["skeleton_sha256"], "changed_paths": inp["changed_paths"],
+            "diff_paths": inp["diff_paths"],
             "features": inp["features"], "metrics": None, "behavior": None, "cell": None,
             "fitness": None, "eligible": False, "status": None, "history": [],
             "offspring_count": 0, "offspring_improved_count": 0, "audit": False,
             "reuse_of": None, "novelty": None, "reason": None, "tamper": False}
     set_status(node, ["DRAFTED", "MUTATED"])
     admitted = sorted(k for k, n in nodes.items() if live(n))
-    bad = P.fence_violations(inp["changed_paths"], cfg["editable"], cfg["harness"])
+    # The diff's own headers are fenced too: changed_paths is only the caller's claim.
+    paths = inp["changed_paths"] + [p for p in inp["diff_paths"] if p not in inp["changed_paths"]]
+    bad = P.fence_violations(paths, cfg["editable"], cfg["harness"])
     twin = [k for k in admitted if nodes[k]["tree_sha256"] == inp["tree_sha256"]]
     result = "QUEUED_EVAL"
     if bad:
@@ -245,6 +268,8 @@ def h_mutation(st, cfg, inp):
     set_status(node, [result])
     nodes[nid] = node
     slot["node_id"] = nid
+    if result != "QUEUED_EVAL":
+        settle_debug(st, cfg, node)
     if result == "QUEUED_EVAL":
         st["evals_reserved"] += 1
         sk = node["skeleton_sha256"]
@@ -355,6 +380,7 @@ def h_eval(st, cfg, inp):
     elif result == "BUGGY" and not P.debug_allowed(dict(node, status="BUGGY"), cfg, 0):
         path.append("DEAD")
     set_status(node, path)
+    settle_debug(st, cfg, node)
     node["reason"] = reason or inp.get("note")
     if result == "EVAL_INFRA_FAILED" or node["tamper"]:
         # Excluded from debug targets, arm rewards and parent offspring counts.
@@ -417,7 +443,7 @@ def h_meta(st, cfg, inp):
     text, m = inp["text"], cfg["meta"]
     if not isinstance(text, str) or len(text) > m["max_chars"]:
         raise Refusal("scratchpad must be text of at most %d characters" % m["max_chars"])
-    if "## Directives" not in [line.strip() for line in text.splitlines()]:
+    if P.DIRECTIVES not in [line.strip() for line in text.splitlines()]:
         raise Refusal("scratchpad needs a '## Directives' section")
     cites = sorted(set(NODE_REF.findall(text)) & set(st["nodes"]))
     if len(cites) < m["min_citations"]:
@@ -617,10 +643,14 @@ def mutation_input(data):
         raise Refusal("mutation needs diff (text) and changed_paths (JSON list)")
     if not isinstance(sources, dict) or not all(isinstance(v, str) for v in sources.values()):
         raise Refusal("sources must map path to text")
+    try:
+        headers = P.diff_paths(diff)
+    except ValueError as exc:
+        raise Refusal("diff headers are malformed or ambiguous (%s)" % exc)
     canon_sha, skel_sha = P.program_hashes(sources) if sources else (None, None)
     return {"slot": data["slot"], "tree_sha256": tree,
             "diff_sha256": sha(diff.encode("utf-8")), "canonical_ast_sha256": canon_sha,
-            "skeleton_sha256": skel_sha, "changed_paths": paths,
+            "skeleton_sha256": skel_sha, "changed_paths": paths, "diff_paths": headers,
             "features": P.hunk_features(diff)}
 
 

@@ -30,6 +30,7 @@ EVAL_RESULTS = TRANSITIONS["EVALUATING"]
 STYLES = ("diff", "rewrite", "crossover")
 SELECTORS = ("weighted", "ucb_offspring")
 NOVELTY_MODES = ("audit_sample", "redirect")
+DIRECTIVES = "## Directives"
 HEX40, HEX64 = re.compile(r"[0-9a-f]{40}\Z"), re.compile(r"[0-9a-f]{64}\Z")
 DEFAULTS = {
     "islands": {"count": 4, "migration_interval": 20},
@@ -74,7 +75,7 @@ def walk(status, path):
 
 def _num(value, name, low=None, high=None, integer=False):
     kinds = (int,) if integer else (int, float)
-    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, kinds) or not finite(value):
         raise ConfigError("%s must be a finite %s" % (name, "integer" if integer else "number"))
     if (low is not None and value < low) or (high is not None and value > high):
         raise ConfigError("%s must be in [%s, %s]" % (name, low, high))
@@ -147,8 +148,15 @@ def normalize_config(raw):
     for (sec, key), (low, high, integer) in sorted(BOUNDS.items(), key=str):
         _num(cfg[sec][key] if key else cfg[sec], ".".join(filter(None, (sec, key))),
              low, high, integer)
-    if cfg["meta"]["cadence"] < cfg["meta"]["min_citations"]:
+    m = cfg["meta"]
+    if m["cadence"] < m["min_citations"]:
         raise ConfigError("meta.cadence must be >= meta.min_citations, or the scratchpad deadlocks")
+    # Room for the directives line, min_citations ids (each plus a separator) and 16 more.
+    id_width = max(5, len("n%04d" % cfg["budgets"]["max_nodes"]))
+    need = len(DIRECTIVES + "\n") + (id_width + 1) * m["min_citations"] + 16
+    if m["max_chars"] < need:
+        raise ConfigError("meta.max_chars must be >= %d to fit '%s' and %d node ids, or "
+                          "record-meta deadlocks" % (need, DIRECTIVES, m["min_citations"]))
     if cfg["novelty"]["mode"] not in NOVELTY_MODES:
         raise ConfigError("novelty.mode must be audit_sample or redirect")
     if cfg["parent_selector"]["mode"] not in SELECTORS:
@@ -182,8 +190,13 @@ OPS = {"<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b,
 
 
 def finite(value):
-    return (not isinstance(value, bool) and isinstance(value, (int, float))
-            and math.isfinite(value))
+    """A non-bool int or float that is a finite double; a too-large int is not."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def cell_of(axes, behavior):
@@ -340,7 +353,7 @@ def hunk_features(diff):
     try:
         types = [type(n).__name__ for n in ast.walk(ast.parse(textwrap.dedent(added)))]
         grams = {_h(types[i:i + 3]) for i in range(len(types) - 2)}
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):  # parser limits
         pass
     return {"shingles": sorted(shingles), "astgrams": sorted(grams)}
 
@@ -426,7 +439,7 @@ def program_hashes(sources):
         for mask, out in ((False, canon), (True, skel)):
             try:
                 body = _dump(_Canon(mask).visit(ast.parse(text)))
-            except (SyntaxError, ValueError):
+            except (SyntaxError, ValueError, RecursionError, MemoryError):  # too deep: tokens
                 body = "text:" + " ".join(text.split())
             out.append(path + "\0" + body)
     return (hashlib.sha256("\n".join(canon).encode()).hexdigest(),
@@ -441,6 +454,118 @@ def canonical_relpath(p):
     """
     return (isinstance(p, str) and bool(p) and "\0" not in p and not p.startswith("/")
             and posixpath.normpath(p) == p and p != "." and ".." not in p.split("/"))
+
+
+HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _git_path(text):
+    """Split one git path off `text`: (path, rest); C-quoted when it starts with '"'."""
+    if not text.startswith('"'):
+        return text, ""
+    out, i = bytearray(), 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return out.decode("utf-8"), text[i + 1:]
+        if ch == "\\":
+            nxt, octal = text[i + 1:i + 2], text[i + 1:i + 4]
+            if nxt in C_ESCAPES:
+                out.append(C_ESCAPES[nxt])
+                i += 2
+            elif re.match(r"[0-3][0-7]{2}\Z", octal):
+                out.append(int(octal, 8))
+                i += 4
+            else:
+                raise ValueError("bad escape in quoted path")
+            continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    raise ValueError("unterminated quoted path")
+
+
+def _only_path(text):
+    """A whole header field: one path, then nothing or a tab-led timestamp."""
+    path, rest = _git_path(text.split("\t", 1)[0] if not text.startswith('"') else text)
+    if rest and not rest.startswith("\t"):
+        raise ValueError("text after quoted path")
+    return path
+
+
+def _strip(path, prefix):
+    if path == "/dev/null":
+        return None
+    if not path.startswith(prefix) or path == prefix:
+        raise ValueError("path %r lacks the %r prefix" % (path, prefix))
+    return path[len(prefix):]
+
+
+def _pair(rest, sep):
+    """Split 'a/X<sep>b/Y'; equal X and Y, or exactly one '<sep>b/', else ambiguous."""
+    if rest.startswith('"'):
+        old, tail = _git_path(rest)
+        if not tail.startswith(sep):
+            raise ValueError("no separator after quoted path")
+        return old, _only_path(tail[len(sep):])
+    if rest.endswith('"') and rest.count(sep + '"') == 1:
+        old, new = rest.split(sep + '"', 1)
+        return old, _only_path('"' + new)
+    half = (len(rest) - len(sep)) // 2  # 'a/X' and 'b/X' have equal length
+    if rest[half:half + len(sep)] == sep and rest[2:half] == rest[half + len(sep) + 2:]:
+        return rest[:half], rest[half + len(sep):]
+    if rest.count(sep + "b/") != 1:
+        raise ValueError("ambiguous paths in header")
+    old, new = rest.split(sep + "b/", 1)
+    return old, "b/" + new
+
+
+def diff_paths(diff):
+    """Every path a unified diff's file headers name, outside hunk bodies.
+
+    Reads `diff --git`, `---`, `+++`, `rename from|to` and `copy from|to`;
+    `/dev/null` is skipped and `a/`/`b/` prefixes are required and stripped.
+    Hunk bodies are skipped by their line counts, so a removed `-- x` line is
+    content, not a header. Anything malformed or ambiguous raises ValueError.
+    """
+    found, left = [], [0, 0]
+    for n, line in enumerate(diff.split("\n"), 1):
+        try:
+            if left[0] > 0 or left[1] > 0:
+                tag = line[:1]
+                if tag == "\\":
+                    continue
+                if tag not in (" ", "-", "+", ""):
+                    raise ValueError("hunk ends early")
+                for i, hit in ((0, tag in (" ", "-", "")), (1, tag in (" ", "+", ""))):
+                    left[i] -= hit
+                if min(left) < 0:
+                    raise ValueError("hunk overruns its line counts")
+                continue
+            paths = []
+            if line.startswith("@@"):
+                m = HUNK.match(line)
+                if not m:
+                    raise ValueError("bad hunk header")
+                left = [int(m.group(1) or 1), int(m.group(2) or 1)]
+            elif line.startswith("diff --git "):
+                old, new = _pair(line[len("diff --git "):], " ")
+                paths = [_strip(old, "a/"), _strip(new, "b/")]
+            elif line.startswith(("--- ", "+++ ")):
+                paths = [_strip(_only_path(line[4:]), "a/" if line[0] == "-" else "b/")]
+            elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                paths = [_only_path(line.split(" ", 2)[2])]
+            elif line.startswith("Binary files ") and line.endswith(" differ"):
+                old, new = _pair(line[len("Binary files "):-len(" differ")], " and ")
+                paths = [_strip(old, "a/"), _strip(new, "b/")]
+        except (ValueError, IndexError, UnicodeDecodeError) as exc:
+            raise ValueError("diff line %d: %s" % (n, exc))
+        for p in paths:
+            if p is not None and p not in found:
+                found.append(p)
+    if left[0] > 0 or left[1] > 0:
+        raise ValueError("diff ends inside a hunk")
+    return found
 
 
 def fence_violations(paths, editable, harness):
