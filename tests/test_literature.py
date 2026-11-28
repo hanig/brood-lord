@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""brood-project literature grounding: offline degradation and three-tier checks.
+
+No test reaches the internet. Registry responses are synthetic fixtures served
+through `literature.transport`, the script's single network seam, and every
+offline path runs with both that seam and `socket.socket` patched to explode.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import socket
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from watchdog_guard import guarded_main  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "skills" / "brood-project" / "scripts" / "literature.py"
+SPEC = importlib.util.spec_from_file_location("brood_project_literature", SCRIPT)
+LIT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(LIT)
+
+NOW = "2026-11-28T12:00:00Z"
+DOI = "10.1234/fixture.2020.001"
+PMID = "31415926"
+ARXIV = "2101.01234"
+TITLE = "Synthetic regulators of a fixture pathway"
+ABSTRACT = ("We measured the fixture pathway in synthetic cells. Knockdown of "
+            "FIXA reduced reporter output by 40 percent across three replicates.")
+QUOTE = "Knockdown of FIXA reduced reporter output by 40 percent"
+SECRET = "PRIVATE-PROJECT-QUERY-TEXT"
+
+
+def explode(*_args, **_kwargs):
+    raise AssertionError("network touched")
+
+
+def crossref_body(doi=DOI, title=TITLE, year=2020, updated_by=(), update_to=(),
+                  family="Fixture"):
+    message = {"DOI": doi.upper(), "title": [title],
+               "issued": {"date-parts": [[year, 3, 1]]},
+               "author": [{"given": "Ada", "family": family}]}
+    if updated_by:
+        message["updated-by"] = list(updated_by)
+    if update_to:
+        message["update-to"] = list(update_to)
+    return json.dumps({"status": "ok", "message": message}).encode()
+
+
+def openalex_body(doi=DOI, title=TITLE, year=2020, is_retracted=False,
+                  is_pulled=None):
+    work = {"doi": "https://doi.org/" + doi, "title": title,
+            "display_name": title, "publication_year": year,
+            "is_retracted": is_retracted,
+            "authorships": [{"author": {"display_name": "Ada Fixture"}}]}
+    if is_pulled is not None:
+        work["is_pulled"] = is_pulled
+    return json.dumps(work).encode()
+
+
+def esummary_body(pmid=PMID, title=TITLE, pubtype=("Journal Article",), doi=DOI):
+    return json.dumps({"result": {"uids": [pmid], pmid: {
+        "uid": pmid, "title": title + ".", "pubdate": "2020 Mar 1",
+        "authors": [{"name": "Fixture A"}], "pubtype": list(pubtype),
+        "articleids": [{"idtype": "doi", "value": doi}]}}}).encode()
+
+
+def efetch_body(abstract=ABSTRACT, comments=""):
+    return ("""<?xml version="1.0"?>
+<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>%s</PMID><Article>
+<ArticleTitle>%s.</ArticleTitle>
+<Abstract><AbstractText Label="RESULTS">%s</AbstractText></Abstract>
+<AuthorList><Author><LastName>Fixture</LastName><ForeName>Ada</ForeName></Author></AuthorList>
+<PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
+</Article>%s</MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+            % (PMID, TITLE, abstract, comments)).encode()
+
+
+def arxiv_body(title=TITLE, comment="12 pages", version=2):
+    wrapped = ABSTRACT.replace(" Knockdown", "\n  Knockdown")
+    return ("""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+<entry><id>http://arxiv.org/abs/%sv%d</id>
+<published>2021-01-05T00:00:00Z</published>
+<title>%s</title>
+<summary>  %s
+</summary>
+<author><name>Ada Fixture</name></author>
+<arxiv:comment>%s</arxiv:comment>
+</entry></feed>""" % (ARXIV, version, title.replace(" of ", "\n  of "), wrapped,
+                       comment)).encode()
+
+
+class Registry:
+    """A stub registry keyed by URL prefix; records every requested URL."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.urls = []
+
+    def __call__(self, url, timeout=None):
+        self.urls.append(url)
+        for prefix, answer in self.routes.items():
+            if url.startswith(prefix):
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+        return 404, b""
+
+
+CROSSREF = "https://api.crossref.org/works/"
+OPENALEX = "https://api.openalex.org/works/"
+ESUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+ARXIV_API = "https://export.arxiv.org/api/query"
+
+
+def clean_doi_routes(**overrides):
+    routes = {CROSSREF: (200, crossref_body()), OPENALEX: (200, openalex_body())}
+    routes.update(overrides)
+    return routes
+
+
+class LiteratureCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dir = Path(temporary.name)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = guarded_main(lambda: LIT.main(list(argv)))
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue(), err.getvalue()
+
+    @contextlib.contextmanager
+    def no_network(self):
+        with mock.patch.object(LIT, "transport", side_effect=explode) as seam, \
+                mock.patch.object(socket, "socket", side_effect=explode), \
+                mock.patch.object(socket, "create_connection", side_effect=explode):
+            yield seam
+        seam.assert_not_called()
+
+    def packet(self, sources, claims, **extra):
+        packet = {"query": SECRET, "as_of": "2026-11-27T00:00:00Z",
+                  "mode": "packet", "producer": {"name": "fixture-producer"},
+                  "sources": sources, "claims": claims}
+        packet.update(extra)
+        path = self.dir / "packet.json"
+        path.write_text(json.dumps(packet))
+        return path
+
+    def source(self, **fields):
+        base = {"source_id": "S1", "doi": DOI, "title": TITLE, "year": 2020,
+                "authors": ["Ada Fixture"]}
+        base.update(fields)
+        return {k: v for k, v in base.items() if v is not None}
+
+    def claim(self, **fields):
+        base = {"claim_id": "C1", "relation": "supports",
+                "exact_statement": "FIXA knockdown lowers reporter output.",
+                "source_id": "S1", "exact_quote": QUOTE}
+        base.update(fields)
+        return {k: v for k, v in base.items() if v is not None}
+
+    def ingest(self, sources, claims, **extra):
+        packet = self.packet(sources, claims, **extra)
+        artifact = self.dir / "literature.json"
+        with self.no_network():
+            code, out, err = self.run_cli("ingest", "--input", str(packet),
+                                          "--output", str(artifact))
+        self.assertEqual(code, 0, err)
+        return artifact
+
+    def resolve(self, artifact, routes, now=NOW):
+        registry = Registry(routes)
+        resolved = self.dir / "resolved.json"
+        with mock.patch.object(LIT, "transport", side_effect=registry), \
+                mock.patch.object(socket, "socket", side_effect=explode):
+            code, out, err = self.run_cli("resolve", "--input", str(artifact),
+                                          "--output", str(resolved), "--online",
+                                          "--delay", "0", "--now", now)
+        self.assertEqual(code, 0, err)
+        return resolved, registry
+
+    def validate(self, artifact, *flags):
+        with self.no_network():
+            code, out, err = self.run_cli("validate", "--input", str(artifact),
+                                          "--now", NOW, *flags)
+        self.assertIn(code, (0, 1), err)
+        return code, json.loads(out)
+
+    def render(self, artifact, *flags):
+        with self.no_network():
+            code, out, err = self.run_cli("render", "--input", str(artifact),
+                                          "--now", NOW, *flags)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def eligibility(self, artifact, *flags):
+        _code, report = self.validate(artifact, *flags)
+        return {c["claim_id"]: c for c in report["claims"]}
+
+
+class TestUnavailable(LiteratureCase):
+    def test_absent_packet_writes_unavailable_with_zero_network(self):
+        artifact = self.dir / "literature.json"
+        with self.no_network():
+            code, out, err = self.run_cli(
+                "ingest", "--allow-missing", "--input", str(self.dir / "absent.json"),
+                "--output", str(artifact))
+        self.assertEqual(code, 0, err)
+        document = json.loads(artifact.read_text())
+        self.assertEqual((document["mode"], document["sources"], document["claims"]),
+                         ("unavailable", [], []))
+        markdown = self.render(artifact)
+        self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
+        self.assertIn("Literature grounding: not performed", markdown)
+        self.assertNotIn("Quarantined", markdown)
+
+    def test_unavailable_flag_and_missing_render_need_no_input(self):
+        artifact = self.dir / "literature.json"
+        with self.no_network():
+            code, _out, err = self.run_cli("ingest", "--unavailable",
+                                           "--output", str(artifact))
+            self.assertEqual(code, 0, err)
+            code, out, err = self.run_cli("render", "--allow-missing", "--input",
+                                          str(self.dir / "never-written.json"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, LIT.NOT_PERFORMED)
+        self.assertEqual(json.loads(artifact.read_text())["mode"], "unavailable")
+
+    def test_ingest_without_any_input_choice_is_refused(self):
+        with self.no_network():
+            code, _out, err = self.run_cli("ingest", "--output",
+                                           str(self.dir / "x.json"))
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-missing", err)
+
+    def test_unavailable_artifact_with_sources_is_a_schema_error(self):
+        path = self.dir / "bad.json"
+        path.write_text(json.dumps({"query": "", "as_of": NOW, "mode": "unavailable",
+                                    "sources": [self.source()], "claims": []}))
+        with self.no_network():
+            code, _out, err = self.run_cli("ingest", "--input", str(path),
+                                           "--output", str(self.dir / "o.json"))
+        self.assertEqual(code, 2, err)
+
+
+class TestOfflineCommands(LiteratureCase):
+    def test_resolve_without_online_opens_no_socket(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        output = self.dir / "out.json"
+        with self.no_network():
+            code, out, err = self.run_cli("resolve", "--input", str(artifact),
+                                          "--output", str(output))
+        self.assertEqual(code, 0, err)
+        self.assertIn("no network contacted", err)
+        self.assertEqual(json.loads(out)["requests"], 0)
+        verification = json.loads(output.read_text())["sources"][0]["verification"]
+        self.assertEqual((verification["identity_status"],
+                          verification["retraction_status"],
+                          verification["resolver_status"]),
+                         ("unchecked", "unknown", "NOT_ATTEMPTED"))
+
+    def test_validate_and_render_never_call_transport_even_on_resolved_input(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, registry = self.resolve(artifact, clean_doi_routes())
+        self.assertTrue(registry.urls)
+        with self.no_network():
+            code, out, err = self.run_cli("validate", "--input", str(resolved),
+                                          "--now", NOW, "--strict")
+            self.assertEqual(code, 0, err)
+            code, out, err = self.run_cli("render", "--input", str(resolved),
+                                          "--now", NOW)
+            self.assertEqual(code, 0, err)
+        self.assertIn("| C1 | supports |", out)
+
+    def test_malformed_json_exits_2(self):
+        bad = self.dir / "bad.json"
+        bad.write_text("{not json")
+        for command in (("ingest", "--input", str(bad), "--output",
+                         str(self.dir / "o.json")),
+                        ("validate", "--input", str(bad)),
+                        ("render", "--input", str(bad)),
+                        ("resolve", "--input", str(bad), "--output",
+                         str(self.dir / "o.json"))):
+            with self.subTest(command=command[0]), self.no_network():
+                code, _out, err = self.run_cli(*command)
+                self.assertEqual(code, 2)
+                self.assertIn("not valid JSON", err)
+
+    def test_schema_corruption_exits_2(self):
+        cases = {
+            "unknown source": ([self.source()], [self.claim(source_id="S9")]),
+            "duplicate source": ([self.source(), self.source()], []),
+            "string authors": ([self.source(authors="Ada Fixture")], []),
+            "bad relation": ([self.source()], [self.claim(relation="proves")]),
+            "bad doi": ([self.source(doi="not-a-doi")], []),
+        }
+        for name, (sources, claims) in cases.items():
+            with self.subTest(case=name), self.no_network():
+                path = self.packet(sources, claims)
+                code, _out, err = self.run_cli("ingest", "--input", str(path),
+                                               "--output", str(self.dir / "o.json"))
+                self.assertEqual(code, 2, err)
+
+    def test_validate_refuses_a_raw_producer_packet(self):
+        path = self.packet([self.source()], [self.claim()])
+        with self.no_network():
+            code, _out, err = self.run_cli("validate", "--input", str(path))
+        self.assertEqual(code, 2)
+        self.assertIn("run ingest first", err)
+
+
+class TestProducerFlagsAndQuotes(LiteratureCase):
+    def test_producer_verification_claims_are_stripped_at_ingest(self):
+        packet = self.packet(
+            [dict(self.source(), verified=True,
+                  verification={"identity_status": "matched",
+                                "retraction_status": "clear",
+                                "checked_at": NOW})],
+            [dict(self.claim(), quote_status="QUOTE_VERIFIED",
+                  eligibility="SUPPORTED", verified=True)])
+        artifact = self.dir / "literature.json"
+        with self.no_network():
+            code, out, err = self.run_cli("ingest", "--input", str(packet),
+                                          "--output", str(artifact))
+        self.assertEqual(code, 0, err)
+        stripped = json.loads(out)["stripped_fields"]
+        for field in ("sources[0].verified", "sources[0].verification",
+                      "claims[0].quote_status", "claims[0].eligibility",
+                      "claims[0].verified"):
+            self.assertIn(field, stripped)
+        document = json.loads(artifact.read_text())
+        self.assertEqual(document["claims"][0]["quote_status"], "QUOTE_UNVERIFIED")
+        self.assertEqual(document["sources"][0]["verification"]["identity_status"],
+                         "unchecked")
+        claim = self.eligibility(artifact)["C1"]
+        self.assertEqual(claim["eligibility"], "UNVERIFIED")
+        self.assertEqual(claim["quote_status"], "QUOTE_UNVERIFIED")
+
+    def test_quote_tiers_against_pinned_text(self):
+        artifact = self.ingest(
+            [self.source(source_text=ABSTRACT)],
+            [self.claim(claim_id="EXACT"),
+             self.claim(claim_id="HALLUCINATED",
+                        exact_quote="Knockdown of FIXA abolished reporter output"),
+             self.claim(claim_id="NONE", exact_quote=None)])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        claims = self.eligibility(resolved)
+        self.assertEqual(claims["EXACT"]["quote_status"], "QUOTE_VERIFIED")
+        self.assertEqual(claims["EXACT"]["quote_basis"], "producer-pinned")
+        self.assertEqual(claims["EXACT"]["eligibility"], "SUPPORTED")
+        self.assertEqual(claims["HALLUCINATED"]["quote_status"], "QUOTE_UNVERIFIED")
+        self.assertEqual(claims["HALLUCINATED"]["eligibility"], "UNVERIFIED")
+        self.assertEqual(claims["NONE"]["quote_status"], "NO_QUOTE")
+        self.assertEqual(claims["NONE"]["eligibility"], "UNVERIFIED")
+        markdown = self.render(resolved)
+        self.assertIn("| EXACT | supports |", markdown)
+        self.assertIn("### Quarantined / Unverified Leads", markdown)
+        self.assertIn("| HALLUCINATED | UNVERIFIED |", markdown)
+        self.assertNotIn("abolished", markdown, "quarantined quotes are withheld")
+
+    def test_metadata_match_alone_never_verifies_a_quote(self):
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual(claim["quote_status"], "QUOTE_UNVERIFIED")
+        self.assertEqual(claim["eligibility"], "UNVERIFIED")
+        self.assertTrue(self.render(resolved).startswith(LIT.NOT_PERFORMED))
+
+    def test_tampered_pinned_text_blocks_and_fails_strict(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        document = json.loads(resolved.read_text())
+        document["sources"][0]["source_text"] += " Added later."
+        resolved.write_text(json.dumps(document))
+        code, report = self.validate(resolved, "--strict")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["claims"][0]["eligibility"], "BLOCKED_DIGEST")
+
+    def test_ingest_refuses_a_declared_digest_that_disagrees(self):
+        path = self.packet([self.source(source_text=ABSTRACT,
+                                        source_text_sha256="0" * 64)], [])
+        with self.no_network():
+            code, _out, err = self.run_cli("ingest", "--input", str(path),
+                                           "--output", str(self.dir / "o.json"))
+        self.assertEqual(code, 2)
+        self.assertIn("does not match", err)
+
+
+class TestCrossrefAndOpenAlex(LiteratureCase):
+    def test_crossref_updated_by_retraction_watch_blocks_supported(self):
+        notice = {"DOI": "10.1234/retraction.notice", "type": "retraction",
+                  "source": "retraction-watch", "label": "Retraction",
+                  "updated": {"date-parts": [[2023, 5, 1]]}}
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(updated_by=[notice]))}))
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertEqual(verification["retraction_status"], "retracted")
+        self.assertTrue(any("retraction-watch" in r for r in verification["reasons"]))
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual(claim["quote_status"], "QUOTE_VERIFIED")
+        self.assertEqual(claim["eligibility"], "BLOCKED_RETRACTED")
+        markdown = self.render(resolved)
+        self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
+        self.assertIn("| C1 | BLOCKED_RETRACTED |", markdown)
+
+    def test_crossref_update_to_marks_a_cited_notice(self):
+        target = {"DOI": "10.1234/original", "type": "retraction"}
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(update_to=[target]))}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_RETRACTED")
+
+    def test_crossref_correction_is_reported_but_not_blocking(self):
+        notice = {"DOI": "10.1234/erratum", "type": "correction"}
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(updated_by=[notice]))}))
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual(claim["eligibility"], "SUPPORTED")
+        self.assertIn("| corrected |", self.render(resolved))
+
+    def test_expression_of_concern_is_not_clear(self):
+        notice = {"DOI": "10.1234/eoc", "type": "expression_of_concern"}
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            CROSSREF: (200, crossref_body(updated_by=[notice]))}))
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual(claim["eligibility"], "UNVERIFIED")
+        self.assertIn("retraction status unknown", claim["eligibility_reasons"])
+
+    def test_openalex_retracted_and_pulled_each_block(self):
+        for name, body in (("is_retracted", openalex_body(is_retracted=True)),
+                           ("is_pulled", openalex_body(is_pulled=True))):
+            with self.subTest(flag=name):
+                artifact = self.ingest([self.source(source_text=ABSTRACT)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    OPENALEX: (200, body)}))
+                verification = json.loads(
+                    resolved.read_text())["sources"][0]["verification"]
+                self.assertEqual(verification["retraction_status"], "retracted")
+                self.assertIn("OpenAlex: %s=true" % name, verification["reasons"])
+                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                                 "BLOCKED_RETRACTED")
+
+    def test_title_year_or_author_disagreement_is_a_mismatch(self):
+        cases = {"title": crossref_body(title="An unrelated paper on soil"),
+                 "year": crossref_body(year=1999),
+                 "author": crossref_body(family="Someoneelse")}
+        for name, body in cases.items():
+            with self.subTest(field=name):
+                artifact = self.ingest([self.source(source_text=ABSTRACT)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+                    CROSSREF: (200, body)}))
+                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                                 "BLOCKED_MISMATCH")
+
+    def test_unknown_doi_is_not_found(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, {})
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_NOT_FOUND")
+
+    def test_only_public_identifiers_reach_allowlisted_https_hosts(self):
+        artifact = self.ingest(
+            [self.source(pmid=PMID, arxiv_id=ARXIV, source_text=ABSTRACT)],
+            [self.claim()])
+        _resolved, registry = self.resolve(artifact, clean_doi_routes(**{
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, efetch_body()),
+            ARXIV_API: (200, arxiv_body())}))
+        self.assertEqual(len(registry.urls), 5)
+        for url in registry.urls:
+            self.assertTrue(url.startswith("https://"), url)
+            self.assertIn(url.split("/")[2], LIT.ALLOWED_HOSTS)
+            for private in (SECRET, "FIXA", TITLE.split()[0], "fixture-producer"):
+                self.assertNotIn(private, url)
+
+    def test_fetcher_refuses_hosts_outside_the_allowlist(self):
+        fetcher = LIT.Fetcher(delay=0)
+        with mock.patch.object(LIT, "transport", side_effect=explode):
+            for url in ("http://api.crossref.org/works/x",
+                        "https://example.org/works/x"):
+                with self.subTest(url=url):
+                    with self.assertRaises(LIT.FetchError):
+                        fetcher.get(url)
+
+
+class TestPubMed(LiteratureCase):
+    def pubmed_source(self, **fields):
+        return self.source(doi=None, pmid=PMID, **fields)
+
+    def test_retracted_publication_blocks(self):
+        artifact = self.ingest([self.pubmed_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body(pubtype=("Journal Article",
+                                                   "Retracted Publication"))),
+            EFETCH: (200, efetch_body())})
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertEqual(verification["retraction_status"], "retracted")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_RETRACTED")
+
+    def test_retraction_comment_in_efetch_blocks(self):
+        comment = ('<CommentsCorrectionsList><CommentsCorrections RefType='
+                   '"RetractionIn"><PMID>99999999</PMID></CommentsCorrections>'
+                   '</CommentsCorrectionsList>')
+        artifact = self.ingest([self.pubmed_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()),
+            EFETCH: (200, efetch_body(comments=comment))})
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_RETRACTED")
+
+    def test_clean_abstract_verifies_a_verbatim_quote(self):
+        artifact = self.ingest([self.pubmed_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, efetch_body())})
+        fetched = json.loads(resolved.read_text())["sources"][0]["fetched_text"]
+        self.assertEqual(fetched["origin"], "pubmed")
+        self.assertEqual(fetched["text"], ABSTRACT)
+        self.assertEqual(fetched["sha256"], LIT.sha256_text(ABSTRACT))
+        claim = self.eligibility(resolved)["C1"]
+        self.assertEqual((claim["quote_status"], claim["quote_basis"],
+                          claim["eligibility"]),
+                         ("QUOTE_VERIFIED", "resolver:pubmed", "SUPPORTED"))
+        markdown = self.render(resolved)
+        self.assertIn("https://pubmed.ncbi.nlm.nih.gov/%s/" % PMID, markdown)
+        self.assertIn(QUOTE, markdown)
+
+    def test_pubmed_doi_that_disagrees_with_the_cited_doi_is_a_mismatch(self):
+        artifact = self.ingest([self.source(pmid=PMID, source_text=ABSTRACT)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(**{
+            ESUMMARY: (200, esummary_body(doi="10.9999/other")),
+            EFETCH: (200, efetch_body())}))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_MISMATCH")
+
+    def test_doctype_xml_is_refused_without_failing_the_run(self):
+        evil = b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><x>&a;</x>'
+        artifact = self.ingest([self.pubmed_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ESUMMARY: (200, esummary_body()), EFETCH: (200, evil)})
+        verification = json.loads(resolved.read_text())["sources"][0]["verification"]
+        self.assertTrue(any("DOCTYPE" in r for r in verification["reasons"]))
+        self.assertEqual(self.eligibility(resolved)["C1"]["quote_status"],
+                         "QUOTE_UNVERIFIED")
+
+
+class TestArxiv(LiteratureCase):
+    def arxiv_source(self, **fields):
+        return self.source(doi=None, arxiv_id=ARXIV, year=2021, **fields)
+
+    def test_atom_is_parsed_and_wrapped_abstract_needs_normalization(self):
+        spanning = "in synthetic cells. Knockdown of FIXA"  # crosses a line wrap
+        artifact = self.ingest([self.arxiv_source()],
+                               [self.claim(exact_quote=spanning)])
+        resolved, registry = self.resolve(artifact, {ARXIV_API: (200, arxiv_body())})
+        self.assertIn("id_list=" + ARXIV, registry.urls[0])
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["verification"]["identity_status"], "matched")
+        self.assertEqual(source["verification"]["retraction_status"], "clear")
+        self.assertEqual(source["fetched_text"]["version"], "v2")
+        self.assertEqual(source["fetched_text"]["origin"], "arxiv")
+        exact = self.eligibility(resolved)["C1"]
+        self.assertEqual(exact["quote_status"], "QUOTE_UNVERIFIED")
+        normalized = self.eligibility(resolved, "--normalize-whitespace")["C1"]
+        self.assertEqual((normalized["quote_status"], normalized["eligibility"]),
+                         ("QUOTE_VERIFIED", "SUPPORTED"))
+        markdown = self.render(resolved, "--normalize-whitespace")
+        self.assertIn("whitespace-normalized", markdown)
+        self.assertIn("https://arxiv.org/abs/%s" % ARXIV, markdown)
+
+    def test_wrong_title_is_a_mismatch_that_blocks(self):
+        artifact = self.ingest([self.arxiv_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            ARXIV_API: (200, arxiv_body(title="A different preprint entirely"))})
+        source = json.loads(resolved.read_text())["sources"][0]
+        self.assertEqual(source["verification"]["identity_status"], "mismatch")
+        self.assertNotIn("fetched_text", source, "mismatched text is not pinned")
+        self.assertEqual(
+            self.eligibility(resolved, "--normalize-whitespace")["C1"]["eligibility"],
+            "BLOCKED_MISMATCH")
+
+    def test_withdrawn_preprint_blocks(self):
+        artifact = self.ingest([self.arxiv_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {ARXIV_API: (200, arxiv_body(
+            comment="This paper has been withdrawn by the author"))})
+        self.assertEqual(
+            self.eligibility(resolved, "--normalize-whitespace")["C1"]["eligibility"],
+            "BLOCKED_RETRACTED")
+
+    def test_error_feed_is_not_found(self):
+        feed = (b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+                b'<id>http://arxiv.org/api/errors#incorrect_id</id>'
+                b'<title>Error</title></entry></feed>')
+        artifact = self.ingest([self.arxiv_source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {ARXIV_API: (200, feed)})
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_NOT_FOUND")
+
+
+class TestStalenessAndDegradation(LiteratureCase):
+    def test_retraction_check_older_than_max_age_is_stale(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        for checked, flags, expected in (
+                ("2026-10-28T11:00:00Z", (), "BLOCKED_STALE"),
+                ("2026-10-30T12:00:00Z", (), "SUPPORTED"),
+                ("2026-10-28T11:00:00Z", ("--max-age-days", "60"), "SUPPORTED"),
+                ("2026-12-28T12:00:00Z", (), "BLOCKED_STALE")):
+            with self.subTest(checked=checked, flags=flags):
+                resolved, _ = self.resolve(artifact, clean_doi_routes(), now=checked)
+                claim = self.eligibility(resolved, *flags)["C1"]
+                self.assertEqual(claim["eligibility"], expected)
+
+    def test_stale_render_quarantines_the_source(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes(),
+                                   now="2026-09-01T00:00:00Z")
+        markdown = self.render(resolved)
+        self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
+        self.assertIn("| C1 | BLOCKED_STALE |", markdown)
+        self.assertIn("older than 30 days", markdown)
+
+    def test_untimed_clear_observation_is_never_supported(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        document = json.loads(resolved.read_text())
+        document["sources"][0]["verification"]["checked_at"] = None
+        resolved.write_text(json.dumps(document))
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "UNVERIFIED")
+
+    def test_timeout_and_network_errors_degrade_to_unverified_offline(self):
+        for error in (socket.timeout("timed out"),
+                      urllib.error.URLError("unreachable"),
+                      ConnectionResetError("reset")):
+            with self.subTest(error=type(error).__name__):
+                artifact = self.ingest([self.source(source_text=ABSTRACT)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {CROSSREF: error,
+                                                      OPENALEX: error})
+                verification = json.loads(
+                    resolved.read_text())["sources"][0]["verification"]
+                self.assertEqual(verification["resolver_status"], "UNVERIFIED_OFFLINE")
+                self.assertEqual(verification["identity_status"], "unchecked")
+                self.assertIsNone(verification["checked_at"])
+                claim = self.eligibility(resolved)["C1"]
+                self.assertEqual(claim["eligibility"], "UNVERIFIED")
+                self.assertIn("UNVERIFIED_OFFLINE", claim["eligibility_reasons"][0])
+
+    def test_http_errors_and_rate_limit_degrade_and_stop_that_host(self):
+        artifact = self.ingest(
+            [self.source(source_text=ABSTRACT),
+             self.source(source_id="S2", doi="10.1234/fixture.2020.002")],
+            [self.claim()])
+        resolved, registry = self.resolve(artifact, {
+            CROSSREF: (429, b""), OPENALEX: (503, b"")})
+        crossref_calls = [u for u in registry.urls if u.startswith(CROSSREF)]
+        self.assertEqual(len(crossref_calls), 1, "no request after a 429")
+        for source in json.loads(resolved.read_text())["sources"]:
+            self.assertEqual(source["verification"]["resolver_status"],
+                             "UNVERIFIED_OFFLINE")
+
+    def test_resolve_sleeps_between_requests_by_default(self):
+        fetcher = LIT.Fetcher(sleep=mock.Mock())
+        with mock.patch.object(LIT, "transport", return_value=(200, b"{}")):
+            fetcher.get(CROSSREF + "a")
+            fetcher.get(CROSSREF + "b")
+        fetcher.sleep.assert_called_once_with(LIT.DEFAULT_DELAY)
+
+
+class TestRenderContract(LiteratureCase):
+    def test_render_is_deterministic_digest_bound_and_sanitized(self):
+        artifact = self.ingest(
+            [self.source(source_text=ABSTRACT)],
+            [self.claim(exact_statement="pipes | and\nnewlines <b>bold</b>")])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        first, second = self.render(resolved), self.render(resolved)
+        self.assertEqual(first, second)
+        digest = LIT.canonical_digest(json.loads(resolved.read_text()))
+        self.assertIn(digest, first)
+        row = next(line for line in first.splitlines() if line.startswith("| C1 |"))
+        self.assertIn("pipes \\| and newlines &lt;b&gt;bold&lt;/b&gt;", row)
+        self.assertIn("https://doi.org/%s" % DOI, row)
+        self.assertEqual(row.count(" | "), 8)
+
+    def test_validate_output_round_trips_without_trusting_stored_verdicts(self):
+        artifact = self.ingest([self.source(source_text=ABSTRACT)], [self.claim()])
+        resolved, _ = self.resolve(artifact, clean_doi_routes())
+        annotated = self.dir / "annotated.json"
+        with self.no_network():
+            code, _out, err = self.run_cli("validate", "--input", str(resolved),
+                                           "--now", NOW, "--output", str(annotated))
+        self.assertEqual(code, 0, err)
+        document = json.loads(annotated.read_text())
+        self.assertEqual(document["claims"][0]["eligibility"], "SUPPORTED")
+        # A stored verdict is display data; render recomputes from evidence.
+        document["claims"][0]["exact_quote"] = "words that are not in the text"
+        annotated.write_text(json.dumps(document))
+        markdown = self.render(annotated)
+        self.assertTrue(markdown.startswith(LIT.NOT_PERFORMED))
+        self.assertIn("| C1 | UNVERIFIED |", markdown)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,6 +10,7 @@
     "paths.skill-directory",
     "workflow.order",
     "plan.design-step",
+    "plan.literature-grounding",
     "plan.decision-ledger",
     "plan.unit-contract",
     "plan.gate-advisory",
@@ -87,6 +88,7 @@
       "id": "placement.reference-elaboration",
       "normative_text": "References may elaborate a registered declaration or hold non-deciding measurements and examples; they must not be the only source of a behavior decision.",
       "references": [
+        "references/literature-grounding.md",
         "references/reporting-evidence.md",
         "references/survey-interview.md",
         "references/tracker-sync.md",
@@ -123,6 +125,13 @@
     {
       "id": "plan.design-step",
       "normative_text": "Between interview and plan, convene the planning committee with `committee.py open --profile planning` on the survey output and interview answers, put one cross-critique to it with `ask --with-peers`, then `synthesize`; send divergence to the tiebreak seat or the owner, and never let the committee change an owner decision."
+    },
+    {
+      "id": "plan.literature-grounding",
+      "normative_text": "Literature grounding is optional and never blocks planning. When an external producer (Robin, PaperQA2, Biomni, an MCP server or a web search) supplied a packet, run `literature.py ingest`, then `resolve --online` only when the session may contact public registries (it sends DOI, PMID and arXiv identifiers, never query or project text), then the offline `validate` and `render`, and append the rendered Markdown to `design-input.md` or a conclave brief; without a packet, `render --allow-missing` appends the `not performed` block and the plan proceeds unchanged. Treat a claim as literature-backed only when `render` lists it as `SUPPORTED`; producer flags and metadata never verify a quote, and whether a verified quote supports its claim stays the committee's or owner's judgment.",
+      "references": [
+        "references/literature-grounding.md"
+      ]
     },
     {
       "id": "plan.decision-ledger",
