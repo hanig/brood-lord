@@ -801,13 +801,13 @@ def openalex(fetcher, source):
     identity, reasons, extra = compare_identity(source, titles, years,
                                                 [f for f in families if f], ids_ok)
     for flag in ("is_retracted", "is_pulled"):
-        value = work.get(flag)
-        # Only a JSON boolean is a retraction answer; "true" or 1 is not, and
-        # a work without is_retracted has given no retraction answer at all.
-        if (value is not None or flag == "is_retracted") \
-                and not isinstance(value, bool):
+        # Only a JSON boolean is a retraction answer; "true", 1 or null is not.
+        # A work without is_retracted has given no retraction answer at all;
+        # is_pulled may be absent, but a present is_pulled must be a boolean.
+        if (flag in work or flag == "is_retracted") \
+                and not isinstance(work.get(flag), bool):
             raise FetchError("openalex %s: unexpected JSON shape (%s, expected bool)"
-                             % (flag, type(value).__name__))
+                             % (flag, type(work.get(flag)).__name__))
     retraction = "clear"
     if work.get("is_retracted") is True:
         retraction = "retracted"
@@ -824,6 +824,8 @@ PUBTYPE_STATES = {"retracted publication": "retracted",
                   "retraction of publication": "retracted",
                   "published erratum": "corrected",
                   "expression of concern": "concern"}
+# Per-record esummary error text that means the PMID has no document.
+PUBMED_MISSING_ERRORS = ("cannot get document summary", "invalid uid")
 COMMENT_STATES = {"RetractionIn": "retracted", "RetractionOf": "retracted",
                   "ErratumIn": "corrected", "ExpressionOfConcernIn": "concern",
                   "CorrectedandRepublishedIn": "corrected"}
@@ -860,8 +862,14 @@ def pubmed(fetcher, source):
                          "record %s)" % (pmid, "listed" if pmid in uids
                                          else "not listed in uids",
                                          type(record).__name__))
-    if record.get("error"):
-        # The documented per-record answer for a PMID with no document.
+    if "error" in record:
+        # Only the documented missing-document answers mean no record; any
+        # other per-record error (backend timeout, throttling) is no answer.
+        error = record["error"]
+        if not (isinstance(error, str)
+                and any(marker in error.casefold()
+                        for marker in PUBMED_MISSING_ERRORS)):
+            raise FetchError("pubmed: esummary record error (%s)" % str(error)[:200])
         return {"resolver": "pubmed", "identity_status": "not_found",
                 "retraction_status": "unknown", "reasons": ["PubMed: PMID not found"]}
     if record.get("uid") != pmid:
@@ -883,10 +891,12 @@ def pubmed(fetcher, source):
     ids_ok = not (pubmed_doi and source.get("doi") and pubmed_doi != source["doi"])
     families = []
     for author in _expect(record.get("authors"), list, "pubmed authors"):
-        name = _optional_text(_expect(author, dict, "pubmed author").get("name"),
-                              "pubmed author name")
+        author = _expect(author, dict, "pubmed author")
+        name = _optional_text(author.get("name"), "pubmed author name")
         if name:
-            families.append(name.split(" ")[0])
+            # "Smith J" carries the family first; a consortium is one name.
+            collective = author.get("authtype") == "CollectiveName"
+            families.append(name.strip() if collective else name.split(" ")[0])
     abstract = None
     detail_checked = False
     try:
@@ -938,8 +948,16 @@ def _pubmed_article(article):
         text = "".join(node.itertext()).strip()
         if text:
             sections.append(text)
-    families = [node.text for node in article.findall(".//AuthorList/Author/LastName")
-                if node.text]
+    families = []
+    for author in article.findall(".//AuthorList/Author"):
+        # A consortium author has CollectiveName instead of LastName; dropping
+        # it would promote the second author to first.
+        node = author.find("LastName")
+        if node is None:
+            node = author.find("CollectiveName")
+        name = " ".join("".join(node.itertext()).split()) if node is not None else ""
+        if name:
+            families.append(name)
     found = []
     for node in article.findall(".//CommentsCorrectionsList/CommentsCorrections"):
         state = COMMENT_STATES.get(node.get("RefType", ""))
@@ -973,11 +991,20 @@ def arxiv(fetcher, source):
     if feed.tag != ATOM + "feed":
         raise FetchError("arxiv: response is not an Atom feed (root %r)"
                          % feed.tag[:80])
-    entry = latest = None
-    for candidate in feed.findall(ATOM + "entry"):
+    entries = feed.findall(ATOM + "entry")
+    for candidate in entries:
+        # arXiv reports a bad query as HTTP 200 with an "Error" entry whose id
+        # is under /api/errors: no answer about the id. An absent id is a feed
+        # with no entries.
         entry_id = (candidate.findtext(ATOM + "id") or "").strip()
-        if "/api/errors" in entry_id:
-            continue
+        title = (candidate.findtext(ATOM + "title") or "").strip()
+        if title.casefold() == "error" or "/api/errors" in entry_id.casefold():
+            raise FetchError("arxiv: API error entry (%s: %s)" % (
+                entry_id[:120],
+                " ".join((candidate.findtext(ATOM + "summary") or "").split())[:200]))
+    entry = latest = None
+    for candidate in entries:
+        entry_id = (candidate.findtext(ATOM + "id") or "").strip()
         found = entry_id.rsplit("/abs/", 1)[-1]
         if re.sub(r"v\d+$", "", found) != bare:
             continue

@@ -34,8 +34,10 @@ OpenAlex, PubMed E-utilities, the arXiv API); query and project text stay local.
 A timeout, HTTP error, rate limit or response that is not the expected JSON <!-- declaration: plan.literature-grounding -->
 object shape is an `error` observation and `resolve` still exits 0. That
 includes a PubMed HTTP 200 body carrying an `error` envelope or lacking a
-`result` object with the PMID in `uids`, and a non-boolean OpenAlex
-`is_retracted` or `is_pulled`. When every registry errors the source stays
+`result` object with the PMID in `uids`, a PubMed per-record `error` other than
+NCBI's missing-document or invalid-uid message, an arXiv Atom entry titled `Error` or with an `/api/errors` id, and a non-boolean
+OpenAlex `is_retracted` or a present non-boolean `is_pulled` (including `null`).
+When every registry errors the source stays
 `unchecked` with `resolver_status` `UNVERIFIED_OFFLINE`; when some answer and
 another errors or leaves its retraction check incomplete, `resolver_status` is
 `PARTIAL`. An HTTP 429 stops further requests to that host for the run.
@@ -81,7 +83,8 @@ that text is an untrusted excerpt and never verifies a quote. <!-- declaration: 
   compare casefolded with combining diacritics dropped (`Müller` matches
   `Muller`); titles compare as alphanumeric token sequences after HTML entities and
   tags are dropped; the registry's first-author family name has to appear as whole <!-- declaration: plan.literature-grounding -->
-  tokens in the cited first author; a versioned arXiv id is compared with that
+  tokens in the cited first author (a PubMed `CollectiveName` consortium keeps
+  its author position and its whole name); a versioned arXiv id is compared with that
   version. The year matches when any registry reports it, or when it is within
   two years of a reported year and identifier, title and first author all
   matched with no registry disagreeing (online-first versus print-issue year,

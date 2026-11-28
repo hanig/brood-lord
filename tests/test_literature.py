@@ -620,12 +620,16 @@ class TestArxiv(LiteratureCase):
             self.eligibility(resolved, "--normalize-whitespace")["C1"]["eligibility"],
             "BLOCKED_RETRACTED")
 
-    def test_error_feed_is_not_found(self):
+    def test_error_feed_is_an_error_and_empty_feed_is_not_found(self):
         feed = (b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
                 b'<id>http://arxiv.org/api/errors#incorrect_id</id>'
                 b'<title>Error</title></entry></feed>')
         artifact = self.ingest([self.arxiv_source()], [self.claim()])
         resolved, _ = self.resolve(artifact, {ARXIV_API: (200, feed)})
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "UNVERIFIED")
+        resolved, _ = self.resolve(artifact, {ARXIV_API: (200, arxiv_body(
+            entries=[]))})
         self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
                          "BLOCKED_NOT_FOUND")
 
@@ -1325,9 +1329,9 @@ class TestReviewRound5Findings(LiteratureCase):
                     claim = self.eligibility(resolved, *self.pin())["C1"]
                     self.assertNotEqual(claim["eligibility"], "SUPPORTED")
 
-    def test_boolean_and_null_openalex_flags_still_answer(self):
+    def test_boolean_and_absent_openalex_flags_still_answer(self):
         work = json.loads(openalex_body())
-        work["is_pulled"] = None
+        work.pop("is_pulled", None)
         artifact = self.ingest([self.source()], [self.claim()])
         resolved, _ = self.resolve(artifact, clean_doi_routes(**{
             OPENALEX: (200, json.dumps(work).encode())}))
@@ -1588,6 +1592,196 @@ class TestParserHardening(LiteratureCase):
                     ).replace(b"Ada Fixture", b"Ada Fixture Jr., Ph.D."))})
                 self.assertEqual(self.verification(resolved)["identity_status"],
                                  "matched")
+
+
+class TestReviewRound6Findings(LiteratureCase):
+    """Registry error answers are never not_found; consortium authors keep position."""
+
+    def verification(self, resolved):
+        return json.loads(resolved.read_text())["sources"][0]["verification"]
+
+    def observation(self, resolved, resolver):
+        return next(o for o in self.verification(resolved)["observations"]
+                    if o["resolver"] == resolver)
+
+    def assert_errored(self, resolved, resolver, *flags):
+        self.assertEqual(self.observation(resolved, resolver)["outcome"], "error")
+        verification = self.verification(resolved)
+        self.assertEqual((verification["identity_status"],
+                          verification["resolver_status"]),
+                         ("unchecked", "UNVERIFIED_OFFLINE"))
+        claim = self.eligibility(resolved, *flags)["C1"]
+        self.assertNotEqual(claim["eligibility"], "BLOCKED_NOT_FOUND")
+        self.assertEqual(claim["eligibility"], "UNVERIFIED")
+
+    # 1. Only a missing-document per-record PubMed error is not_found.
+
+    def esummary_record_error(self, error):
+        return json.dumps({"result": {"uids": [PMID], PMID: {
+            "uid": PMID, "error": error}}}).encode()
+
+    def test_pubmed_missing_document_record_error_is_not_found(self):
+        for error in ("cannot get document summary", "Cannot Get Document Summary",
+                      "Invalid uid 0 at position=0"):
+            with self.subTest(error=error):
+                artifact = self.ingest([self.source(doi=None, pmid=PMID)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, self.esummary_record_error(error))})
+                self.assertEqual(self.observation(resolved, "pubmed")["outcome"],
+                                 "answered")
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "not_found")
+                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                                 "BLOCKED_NOT_FOUND")
+
+    def test_pubmed_transient_record_error_is_an_error_not_not_found(self):
+        for error in ("temporary backend timeout", "temporary server error",
+                      "API rate limit exceeded", "", "   ", None, 42,
+                      {"message": "cannot get document summary"}):
+            with self.subTest(error=error):
+                artifact = self.ingest([self.source(doi=None, pmid=PMID)],
+                                       [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, self.esummary_record_error(error)),
+                    EFETCH: (200, efetch_body())})
+                self.assertIn("record error",
+                              self.observation(resolved, "pubmed")["reason"])
+                self.assert_errored(resolved, "pubmed")
+
+    # 2. An arXiv Atom error entry is an error; an empty feed is not_found.
+
+    def test_arxiv_error_entry_is_an_error_not_not_found(self):
+        entries = {
+            "http errors id": "<entry><id>http://arxiv.org/api/errors#"
+                              "incorrect_id_format_for_2101.01234</id>"
+                              "<title>Error</title><summary>incorrect id format "
+                              "for 2101.01234</summary></entry>",
+            "https errors id": "<entry><id>https://arxiv.org/API/Errors#x</id>"
+                               "<title>Something</title></entry>",
+            "error title only": "<entry><id>http://arxiv.org/abs/x</id>"
+                                "<title>  error </title></entry>",
+            "error beside a real entry": "<entry><id>http://arxiv.org/api/"
+                                         "errors#x</id><title>Error</title>"
+                                         "</entry>" + arxiv_entry()}
+        for name, entry in entries.items():
+            with self.subTest(case=name):
+                artifact = self.ingest(
+                    [self.source(doi=None, arxiv_id=ARXIV, year=2021)],
+                    [self.claim()])
+                resolved, _ = self.resolve(artifact, {ARXIV_API: (200, arxiv_body(
+                    entries=[entry]))})
+                self.assertIn("API error entry",
+                              self.observation(resolved, "arxiv")["reason"])
+                self.assert_errored(resolved, "arxiv", "--normalize-whitespace")
+
+    def test_arxiv_feed_without_entries_is_still_not_found(self):
+        artifact = self.ingest([self.source(doi=None, arxiv_id=ARXIV, year=2021)],
+                               [self.claim()])
+        resolved, _ = self.resolve(artifact, {ARXIV_API: (200, arxiv_body(
+            entries=[]))})
+        self.assertEqual(self.verification(resolved)["identity_status"],
+                         "not_found")
+        self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                         "BLOCKED_NOT_FOUND")
+
+    # 3. A present OpenAlex is_pulled must be a boolean; null is malformed.
+
+    def test_openalex_null_is_pulled_is_an_error_not_clear(self):
+        work = json.loads(openalex_body())
+        work["is_pulled"] = None
+        for crossref in ((200, crossref_body()), (404, b"")):
+            with self.subTest(crossref=crossref[0]):
+                artifact = self.ingest([self.source()], [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    CROSSREF: crossref, OPENALEX: (200, json.dumps(work).encode())})
+                observation = self.observation(resolved, "openalex")
+                self.assertEqual(observation["outcome"], "error")
+                self.assertIn("is_pulled", observation["reason"])
+                self.assertNotEqual(self.verification(resolved)
+                                    ["retraction_status"], "clear")
+                claim = self.eligibility(resolved, *self.pin())["C1"]
+                self.assertNotEqual(claim["eligibility"], "SUPPORTED")
+
+    def test_openalex_without_is_pulled_still_clears(self):
+        work = json.loads(openalex_body())
+        self.assertNotIn("is_pulled", work)
+        artifact = self.ingest([self.source()], [self.claim()])
+        resolved, _ = self.resolve(artifact, {
+            CROSSREF: (404, b""), OPENALEX: (200, json.dumps(work).encode())})
+        self.assertEqual(self.observation(resolved, "openalex")["outcome"],
+                         "answered")
+        self.assertEqual(self.verification(resolved)["retraction_status"], "clear")
+        self.assertEqual(self.eligibility(resolved, *self.pin())["C1"]["eligibility"],
+                         "SUPPORTED")
+
+    # 4. A PubMed consortium first author keeps its position and whole name.
+
+    CONSORTIUM = "ENCODE Project Consortium"
+
+    def consortium_esummary(self):
+        record = json.loads(esummary_body())
+        record["result"][PMID]["authors"] = [
+            {"name": self.CONSORTIUM, "authtype": "CollectiveName",
+             "clusterid": ""},
+            {"name": "Smith J", "authtype": "Author", "clusterid": ""}]
+        return json.dumps(record).encode()
+
+    def consortium_efetch(self):
+        return efetch_body().replace(
+            b"<AuthorList><Author><LastName>Fixture</LastName><ForeName>Ada"
+            b"</ForeName></Author></AuthorList>",
+            b"<AuthorList><Author><CollectiveName>ENCODE Project Consortium"
+            b"</CollectiveName></Author><Author><LastName>Smith</LastName>"
+            b"<ForeName>Jane</ForeName></Author></AuthorList>")
+
+    def test_consortium_first_pubmed_paper_matches_and_verifies(self):
+        self.assertIn(b"CollectiveName", self.consortium_efetch())
+        for cited in (self.CONSORTIUM, "encode project consortium.",
+                      "The ENCODE Project Consortium"):
+            with self.subTest(cited=cited):
+                artifact = self.ingest(
+                    [self.source(doi=None, pmid=PMID, authors=[cited, "Jane Smith"])],
+                    [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, self.consortium_esummary()),
+                    EFETCH: (200, self.consortium_efetch())})
+                observation = self.observation(resolved, "pubmed")
+                self.assertEqual(observation["author_match"], True)
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "matched")
+                claim = self.eligibility(resolved)["C1"]
+                self.assertEqual((claim["quote_status"], claim["eligibility"]),
+                                 ("QUOTE_VERIFIED", "SUPPORTED"))
+
+    def test_consortium_first_pubmed_paper_cited_with_wrong_author_blocks(self):
+        for cited in ("Jane Smith", "Ada Fixture"):
+            with self.subTest(cited=cited):
+                artifact = self.ingest(
+                    [self.source(doi=None, pmid=PMID, authors=[cited])],
+                    [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, self.consortium_esummary()),
+                    EFETCH: (200, self.consortium_efetch())})
+                self.assertEqual(self.verification(resolved)["identity_status"],
+                                 "mismatch")
+                self.assertEqual(self.eligibility(resolved)["C1"]["eligibility"],
+                                 "BLOCKED_MISMATCH")
+
+    def test_esummary_consortium_author_keeps_its_whole_name(self):
+        # efetch unavailable: identity rests on the esummary author list.
+        for cited, identity in ((self.CONSORTIUM, "matched"),
+                                ("Ada Encode", "mismatch"),
+                                ("Jane Smith", "mismatch")):
+            with self.subTest(cited=cited):
+                artifact = self.ingest(
+                    [self.source(doi=None, pmid=PMID, authors=[cited])],
+                    [self.claim()])
+                resolved, _ = self.resolve(artifact, {
+                    ESUMMARY: (200, self.consortium_esummary()),
+                    EFETCH: (503, b"")})
+                self.assertEqual(self.observation(resolved, "pubmed")
+                                 ["identity_status"], identity)
 
 
 if __name__ == "__main__":
