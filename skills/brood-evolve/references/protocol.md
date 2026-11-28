@@ -1,0 +1,136 @@
+# brood-evolve protocol
+
+## Files
+
+| File | Role |
+|---|---|
+| `campaign.lock.json` | Created with `O_EXCL`, mode 0444. Schema `brood_evolve_campaign.v1`, `harness_root`, normalized `config` with every default pinned. |
+| `nodes.jsonl` | One canonical JSON object per line: `seq`, `prev`, `event`, `sha`. |
+| `nodes.state.json` | `[committed size, last line sha]`, written after the line is fsynced. |
+| `archive.json` | Projection written after each commit; never read to decide anything. |
+| `.lock` | `flock` target; one coordinator at a time. |
+
+`sha = sha256(canonical({"seq", "prev", "event"}))`, where canonical JSON uses
+sorted keys, no spaces, ASCII escapes and refuses NaN. Line 0 is the `campaign`
+event whose input is the SHA-256 of the lock bytes; its `prev` is 64 zeros.
+
+Each event is `{"type", "input", "outcome", "intent"?}`. Replay feeds `input`
+to the same handler the command used and compares the result with the recorded
+`outcome`; any divergence is a replay error. `archive.json` is therefore a pure
+function of the lock and the ledger, and `verify` compares it with the rebuild.
+
+Inputs to replay are what the command computed once: diff features (token
+5-shingle and AST 3-gram hashes), diff header paths, canonical-AST and skeleton
+hashes. Replay never re-parses source, so a later Python's AST shape cannot
+change history. A source too deep for the parser or the canonicalizer hashes as
+whitespace-normalized text instead.
+
+## Commit order and recovery
+
+1. Append the line, `flush`, `fsync`.
+2. Atomically replace `nodes.state.json`, then `archive.json`.
+
+Every command except `init`, `recover` and `verify` refuses unless the ledger
+replays cleanly and its size and last sha equal `nodes.state.json`. `recover`
+replays to the longest valid prefix. A complete, chained, replay-consistent
+line beyond the committed size (a crash after step 1) is adopted. A torn or
+invalid tail is truncated. A damaged committed prefix is refused, never cut.
+
+## Node state machine
+
+```
+DRAFTED -> MUTATED -> DUPLICATE | NEAR_SKIPPED | FENCE_VIOLATION | QUEUED_EVAL
+QUEUED_EVAL -> EVALUATING -> SCORED | BUGGY | TIMEOUT | EVAL_INFRA_FAILED | INVALID_EVAL
+SCORED -> ELITE | ARCHIVED | DOMINATED
+BUGGY -> DEAD
+ELITE -> PROMOTION_REQUESTED -> CONFIRMED_KEEP | CONFIRMED_REVERT
+```
+
+`ELITE` means the node took its cell when scored; a later, better node may hold
+the cell now (see `archive.islands[i].cells`). `ARCHIVED` lost to the
+occupant. `DOMINATED` failed a guardrail. A `SCORED` result with a missing or
+non-finite objective or descriptor (including an integer too large for a
+double) is stored as `INVALID_EVAL`. `tamper: true`
+forces `INVALID_EVAL`. Each node keeps its full `history`.
+
+## Planning
+
+Slots are numbered `g<gen>s<slot>`; slot k of batch gen draws from
+`random.Random("<seed>:<gen>:<k>")`. Slot islands rotate over all slots issued.
+For each slot, in order:
+
+1. **Debug** if some `BUGGY` node still has allowance, `(debug_planned + 1) <=
+   max_fraction * (slots_issued + 1)`, and a coin with `debug.probability`
+   lands (forced while the scratchpad is due). The parent becomes `DEAD` once
+   `max_children` of its debug children have a non-infra outcome. An
+   `EVAL_INFRA_FAILED` debug child returns its slot to the parent's
+   `debug_children` and to `debug_planned`.
+2. Otherwise, while the scratchpad is due, the slot is skipped.
+3. Otherwise **improve** from the island's eligible members (natives and
+   migrants) by the parent selector, or **draft** when that pool is empty.
+
+Inspirations are the island's best eligible peers. `crossover` arms are only
+offered when the slot has inspirations; `init` requires one enabled `diff` or
+`rewrite` arm so a draft always has an arm. Unused slots count against
+`max_nodes` until consumed.
+
+## Admission (record-mutation)
+
+In order: fence check over `changed_paths` plus every path the diff's file
+headers name (`diff --git`, `---`, `+++`, `rename`/`copy from|to`, `Binary
+files`; `a/` and `b/` prefixes required, `/dev/null` skipped, hunk bodies
+skipped by their line counts; a malformed or ambiguous header refuses the record
+with exit 2). A path fails when it is outside `editable`, inside the harness, or
+not canonical relative (`normpath(p) == p`, no leading `/`, no `.` or `..`;
+refused, never rewritten). Then exact `tree_sha256` match against admitted nodes
+(`DUPLICATE`, `reuse_of`, receipt), then the near-duplicate check unless the
+slot is `debug`. `EVAL_INFRA_FAILED` nodes are invisible to every check (tree,
+sibling, AST, skeleton count), so an infra retry is admitted. `editable` globs
+and `harness` paths must be canonical at `init`. Near means, in priority: sibling or parent
+hunk similarity at or above `novelty.threshold` (cluster `near:<id>`), an
+equal canonical AST (`ast:<id>`), or a skeleton whose admitted numeric tweaks
+reach the cap (`skeleton:<hash>`).
+
+Similarity is `min(token Jaccard, AST Jaccard)` when the added lines parse,
+else token Jaccard. Local names are alpha-renamed by first use; attribute names,
+builtins and keywords keep their spelling. Context lines are ignored.
+
+`audit_sample`: each cluster gets one lottery value
+`Random("<seed>:audit:<cluster>")`; it wins below `1 / audit_rate`. A win is
+admitted only when `ordinary_spent >= audit_ratio * (audit_units + 1)`.
+`ordinary_spent` counts non-audit nodes with a terminal, non-infra, non-tamper
+result, so reservations that never ran fund nothing. A lost or admitted cluster
+is closed; a won but unfunded cluster stays open. The node's `novelty` log
+records cluster, neighbor, score, draw, `funded` and inclusion probability `p`.
+
+`redirect`: the child is `NEAR_SKIPPED` and listed under `hints[<neighbor>]`;
+a slot whose parent is that neighbor carries the hints. The skeleton cap is
+`redirect_base_cap` plus the family's children that improved on their parent.
+
+## Evaluation (record-eval)
+
+The harness files are re-hashed first; drift refuses. Rewards use z-scores of
+direction-adjusted fitness over eligible nodes, including the child (values are
+scaled by a power of two first, so any finite fitness gives finite z):
+`(exp(min(max(z_child - max(z_parent, 0), 0), 5)) - 1) / (e^5 - 1)`, with
+`z_parent = 0` for drafts. `BUGGY`, `TIMEOUT`, non-tamper `INVALID_EVAL` and
+`DOMINATED` pull the arm with 0. `EVAL_INFRA_FAILED` and tamper results pull
+nothing, leave the parent's offspring counts alone and release the eval
+reservation (infra only). A child improves when `delta > 0` and
+`delta >= min_delta`.
+
+## Migration
+
+For each island i, the best native elite not already on island `(i+1) mod n` is
+appended to that island's members. It takes its cell there only if the cell is
+empty, or if it is fitter than an occupant that is not the destination's island
+best. No node, evaluation or budget unit is created.
+
+## Scratchpad
+
+Due when `scored_since_meta >= meta.cadence`; `init` requires
+`cadence >= min_citations` so enough nodes exist to cite, and `max_chars` large
+enough for `## Directives`, `min_citations` ids with separators and 16 more
+characters. `record-meta` needs at most
+`max_chars`, a line `## Directives`, and at least `min_citations` (3) distinct
+existing node ids (`n0001` form). The latest directives ride on each plan.
