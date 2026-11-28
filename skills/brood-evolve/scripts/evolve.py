@@ -170,8 +170,10 @@ def h_plan(st, cfg, inp):
             peers = [m for m in st["islands"][island]["members"]
                      if nodes[m]["eligible"] and m != parent]
             insp = sorted(set(peers), key=lambda m: (-nodes[m]["fitness"], m))[:cfg["inspirations"]]
-        arms = [a for a in enabled if a["style"] != "crossover" or insp] or enabled
-        arm = P.select_arm(arms, stats, planned, cfg["arm_ucb_c"])
+        try:
+            arm = P.select_arm(enabled, stats, planned, cfg["arm_ucb_c"], insp)
+        except ValueError as exc:
+            raise Refusal(str(exc))
         sid = "g%ds%d" % (gen, k)
         slot = {"slot": sid, "action": action, "parent_id": parent, "island": island,
                 "arm_id": arm, "route": [a["route"] for a in enabled if a["arm_id"] == arm][0],
@@ -202,8 +204,9 @@ def set_status(node, path):
     node["history"].extend(path)
 
 
-def queued(node):
-    return "QUEUED_EVAL" in node["history"]
+def live(node):
+    """Admitted to evaluation and not voided by infra: the set every dedupe check sees."""
+    return "QUEUED_EVAL" in node["history"] and node["status"] != "EVAL_INFRA_FAILED"
 
 
 def h_mutation(st, cfg, inp):
@@ -229,10 +232,9 @@ def h_mutation(st, cfg, inp):
             "offspring_count": 0, "offspring_improved_count": 0, "audit": False,
             "reuse_of": None, "novelty": None, "reason": None, "tamper": False}
     set_status(node, ["DRAFTED", "MUTATED"])
-    admitted = sorted(k for k, n in nodes.items() if queued(n))
+    admitted = sorted(k for k, n in nodes.items() if live(n))
     bad = P.fence_violations(inp["changed_paths"], cfg["editable"], cfg["harness"])
-    twin = [k for k in admitted if nodes[k]["tree_sha256"] == inp["tree_sha256"]
-            and nodes[k]["status"] != "EVAL_INFRA_FAILED"]
+    twin = [k for k in admitted if nodes[k]["tree_sha256"] == inp["tree_sha256"]]
     result = "QUEUED_EVAL"
     if bad:
         result, node["reason"] = "FENCE_VIOLATION", "outside allowlist or harness: " + ", ".join(bad)
@@ -358,6 +360,7 @@ def h_eval(st, cfg, inp):
         # Excluded from debug targets, arm rewards and parent offspring counts.
         if result == "EVAL_INFRA_FAILED":
             st["evals_reserved"] -= 1  # the reservation bought no evaluation
+            void_skeleton(st, node["skeleton_sha256"])
         out.update(status=node["status"], excluded=True)
         return out
     if not node["audit"]:
@@ -380,6 +383,17 @@ def h_eval(st, cfg, inp):
     out.update(status=node["status"], reward=reward, cell=node["cell"], improved=improved,
                fitness=node["fitness"])
     return out
+
+
+def void_skeleton(st, sk):
+    """Recount a skeleton family after an infra failure so a retry is not a tweak."""
+    if sk not in st["skeletons"]:
+        return
+    rest = sorted(k for k, n in st["nodes"].items() if n["skeleton_sha256"] == sk and live(n))
+    if rest:
+        st["skeletons"][sk].update(variants=len(rest), first=rest[0])
+    else:
+        del st["skeletons"][sk]
 
 
 def h_migrate(st, cfg, inp):
@@ -540,6 +554,10 @@ def cmd_init(args, state_dir):
     if not isinstance(raw, dict) or not isinstance(raw.get("harness"), list) or not raw["harness"]:
         raise Refusal("config.harness must be a non-empty JSON list of paths under --harness-root")
     root = os.path.abspath(args.harness_root)
+    bad = [rel for rel in raw["harness"] if not P.canonical_relpath(rel)]
+    if bad or len(set(raw["harness"])) != len(raw["harness"]):
+        raise Refusal("config.harness needs distinct canonical relative paths; refused: %s"
+                      % ", ".join(map(repr, bad or raw["harness"])))
     try:
         raw["harness"] = {rel: sha(read_bytes(J(root, rel))) for rel in raw["harness"]}
     except (OSError, TypeError) as exc:

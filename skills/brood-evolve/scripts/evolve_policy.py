@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import keyword
 import math
+import posixpath
 import random
 import re
 import textwrap
@@ -102,11 +103,12 @@ def normalize_config(raw):
     if not isinstance(cfg["base_commit"], str) or not HEX40.match(cfg["base_commit"]):
         raise ConfigError("base_commit must be a lowercase 40-hex commit SHA")
     if (not isinstance(cfg["editable"], list) or not cfg["editable"]
-            or not all(isinstance(g, str) and g for g in cfg["editable"])):
-        raise ConfigError("editable must be a non-empty JSON list of path globs")
+            or not all(canonical_relpath(g) for g in cfg["editable"])):
+        raise ConfigError("editable must be a non-empty JSON list of canonical relative globs")
     if (not isinstance(cfg["harness"], dict) or not cfg["harness"]
+            or not all(canonical_relpath(k) for k in cfg["harness"])
             or not all(isinstance(v, str) and HEX64.match(v) for v in cfg["harness"].values())):
-        raise ConfigError("harness must map each frozen path to its SHA-256")
+        raise ConfigError("harness must map each canonical relative path to its SHA-256")
     if not isinstance(cfg["seed"], str) or not cfg["seed"]:
         raise ConfigError("seed must be a non-empty string")
     obj = cfg["objective"]
@@ -135,8 +137,8 @@ def normalize_config(raw):
                 or not isinstance(arm["enabled"], bool) or arm["arm_id"] in seen):
             raise ConfigError("each arm is {arm_id (unique), route, style diff|rewrite|crossover, enabled}")
         seen.add(arm["arm_id"])
-    if not any(a["enabled"] for a in arms):
-        raise ConfigError("at least one arm must be enabled")
+    if not any(a["enabled"] and a["style"] != "crossover" for a in arms):
+        raise ConfigError("at least one enabled arm must be diff or rewrite (drafts have no inspirations)")
     b = cfg["budgets"]
     if not isinstance(b, dict) or set(b) != {"max_nodes", "max_evals"}:
         raise ConfigError("budgets must be {max_nodes, max_evals}")
@@ -145,6 +147,8 @@ def normalize_config(raw):
     for (sec, key), (low, high, integer) in sorted(BOUNDS.items(), key=str):
         _num(cfg[sec][key] if key else cfg[sec], ".".join(filter(None, (sec, key))),
              low, high, integer)
+    if cfg["meta"]["cadence"] < cfg["meta"]["min_citations"]:
+        raise ConfigError("meta.cadence must be >= meta.min_citations, or the scratchpad deadlocks")
     if cfg["novelty"]["mode"] not in NOVELTY_MODES:
         raise ConfigError("novelty.mode must be audit_sample or redirect")
     if cfg["parent_selector"]["mode"] not in SELECTORS:
@@ -203,13 +207,19 @@ def guardrails_ok(guardrails, metrics):
 
 
 def zscores(fits):
-    """Population z-scores; math.fsum keeps them independent of dict order."""
+    """Population z-scores; math.fsum keeps them independent of dict order.
+
+    Values are first scaled by a power of two so |u| < 1: exact for normal
+    floats, so ordinary inputs give the same bits, and no finite input overflows.
+    """
     if not fits:
         return {}
     n = len(fits)
-    mean = math.fsum(fits.values()) / n
-    sd = math.sqrt(math.fsum((v - mean) ** 2 for v in fits.values()) / n)
-    return {k: 0.0 if sd == 0 else (v - mean) / sd for k, v in fits.items()}
+    shift = math.frexp(max(abs(v) for v in fits.values()))[1]
+    u = {k: math.ldexp(v, -shift) for k, v in fits.items()}
+    mean = math.fsum(u.values()) / n
+    sd = math.sqrt(math.fsum((v - mean) ** 2 for v in u.values()) / n)
+    return {k: 0.0 if sd == 0 else (v - mean) / sd for k, v in u.items()}
 
 
 def median(values):
@@ -262,14 +272,18 @@ def select_parent(rng, pool, z, offspring, occupants, sel):
     return weighted_draw(rng, pool, shinka_weights(pool, z, offspring, sel["lambda"])), "weighted"
 
 
-def select_arm(arms, stats, planned, c):
+def select_arm(arms, stats, planned, c, inspirations):
     """UCB1 over enabled arms: unpulled first, ties broken by arm_id.
 
     `planned` counts pulls already assigned earlier in this batch; they count as
-    pulls at the arm's current mean so one batch spreads across arms.
+    pulls at the arm's current mean so one batch spreads across arms. A
+    crossover arm is never chosen without inspirations; no eligible arm raises.
     """
+    eligible = sorted(a["arm_id"] for a in arms if a["style"] != "crossover" or inspirations)
+    if not eligible:
+        raise ValueError("no enabled non-crossover arm for a slot without inspirations")
     eff = {}
-    for arm in sorted(a["arm_id"] for a in arms):
+    for arm in eligible:
         n, s = stats.get(arm, (0, 0.0))
         k = planned.get(arm, 0)
         eff[arm] = (n + k, s + k * (s / n if n else 0.0))
@@ -419,12 +433,21 @@ def program_hashes(sources):
             hashlib.sha256("\n".join(skel).encode()).hexdigest())
 
 
+def canonical_relpath(p):
+    """True for a relative POSIX path already in normpath form inside the repo.
+
+    Refused, never rewritten: './eval.py', 'a//b', 'sub/../x', '.', '..', '../x',
+    '/abs'. Deciding on the raw spelling keeps one path one string.
+    """
+    return (isinstance(p, str) and bool(p) and "\0" not in p and not p.startswith("/")
+            and posixpath.normpath(p) == p and p != "." and ".." not in p.split("/"))
+
+
 def fence_violations(paths, editable, harness):
-    """Changed paths outside the allowlist, inside the harness, or not plain relative."""
+    """Changed paths outside the allowlist, inside the harness, or not canonical relative."""
     bad = []
     for p in paths:
-        parts = p.split("/")
-        if (not p or p.startswith("/") or ".." in parts or p in harness
+        if (not canonical_relpath(p) or p in harness
                 or not any(fnmatch.fnmatchcase(p, g) for g in editable)):
             bad.append(p)
     return bad

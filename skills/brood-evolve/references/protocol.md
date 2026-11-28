@@ -65,15 +65,19 @@ For each slot, in order:
    migrants) by the parent selector, or **draft** when that pool is empty.
 
 Inspirations are the island's best eligible peers. `crossover` arms are only
-offered when the slot has inspirations. Unused slots count against
+offered when the slot has inspirations; `init` requires one enabled `diff` or
+`rewrite` arm so a draft always has an arm. Unused slots count against
 `max_nodes` until consumed.
 
 ## Admission (record-mutation)
 
-In order: fence check (path outside `editable`, inside the harness, absolute or
-containing `..`), exact `tree_sha256` match against admitted nodes other than
-`EVAL_INFRA_FAILED` (`DUPLICATE`, `reuse_of`, receipt), then the near-duplicate
-check unless the slot is `debug`. Near means, in priority: sibling or parent
+In order: fence check (path outside `editable`, inside the harness, or not
+canonical relative: `normpath(p) == p`, no leading `/`, no `.` or `..`; refused,
+never rewritten), exact `tree_sha256` match against admitted nodes
+(`DUPLICATE`, `reuse_of`, receipt), then the near-duplicate check unless the
+slot is `debug`. `EVAL_INFRA_FAILED` nodes are invisible to every check (tree,
+sibling, AST, skeleton count), so an infra retry is admitted. `editable` globs
+and `harness` paths must be canonical at `init`. Near means, in priority: sibling or parent
 hunk similarity at or above `novelty.threshold` (cluster `near:<id>`), an
 equal canonical AST (`ast:<id>`), or a skeleton whose admitted numeric tweaks
 reach the cap (`skeleton:<hash>`).
@@ -97,7 +101,8 @@ a slot whose parent is that neighbor carries the hints. The skeleton cap is
 ## Evaluation (record-eval)
 
 The harness files are re-hashed first; drift refuses. Rewards use z-scores of
-direction-adjusted fitness over eligible nodes, including the child:
+direction-adjusted fitness over eligible nodes, including the child (values are
+scaled by a power of two first, so any finite fitness gives finite z):
 `(exp(min(max(z_child - max(z_parent, 0), 0), 5)) - 1) / (e^5 - 1)`, with
 `z_parent = 0` for drafts. `BUGGY`, `TIMEOUT`, non-tamper `INVALID_EVAL` and
 `DOMINATED` pull the arm with 0. `EVAL_INFRA_FAILED` and tamper results pull
@@ -114,6 +119,7 @@ best. No node, evaluation or budget unit is created.
 
 ## Scratchpad
 
-Due when `scored_since_meta >= meta.cadence`. `record-meta` needs at most
+Due when `scored_since_meta >= meta.cadence`; `init` requires
+`cadence >= min_citations` so enough nodes exist to cite. `record-meta` needs at most
 `max_chars`, a line `## Directives`, and at least `min_citations` (3) distinct
 existing node ids (`n0001` form). The latest directives ride on each plan.

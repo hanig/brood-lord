@@ -45,19 +45,20 @@ def udiff(old, new, ctx=()):
 
 
 class Camp:
-    def __init__(self, tc, harness=None, **over):
+    def __init__(self, tc, harness_root=None, init_code=0, **over):
         self.tc, self.n, self.trees = tc, 0, 0
         tmp = tempfile.TemporaryDirectory()
         tc.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        self.harness = Path(harness) if harness else self.dir / "h"
+        self.harness = Path(harness_root) if harness_root else self.dir / "h"
         self.harness.mkdir(exist_ok=True)
         (self.harness / "eval.py").write_text("print('frozen')\n")
         cfg = base_config()
         for key, value in over.items():
             cfg[key] = dict(cfg[key], **value) if isinstance(cfg.get(key), dict) else value
         self.state = str(self.dir / "state")
-        self.call("init", "--config", self.put(cfg), "--harness-root", str(self.harness))
+        self.init_out = self.call("init", "--config", self.put(cfg), "--harness-root",
+                                  str(self.harness), code=init_code)
 
     def put(self, payload):
         self.n += 1
@@ -103,6 +104,29 @@ class Camp:
 
 
 class ConfigAndBins(unittest.TestCase):
+    def test_cadence_below_min_citations_is_refused_at_init(self):
+        err = Camp(self, meta={"cadence": 1, "min_citations": 3}, init_code=2).init_out
+        self.assertIn("meta.cadence must be >= meta.min_citations", err)
+        Camp(self, meta={"cadence": 3, "min_citations": 3})
+
+    def test_zscores_stay_finite_on_large_finite_fitness(self):
+        for fits in ({"a": 1e200, "b": 2e200}, {"a": 1e200, "b": 2e200, "c": -1e200},
+                     {"a": -1e308, "b": 1e308}, {"a": 1.7e308, "b": 1.7e308},
+                     {"a": 5e-324, "b": 0.0}):
+            z = P.zscores(fits)
+            self.assertTrue(all(math.isfinite(v) for v in z.values()), (fits, z))
+            self.assertAlmostEqual(math.fsum(z.values()), 0.0, places=9)
+        self.assertEqual(P.zscores({"a": -1e308, "b": 1e308}), {"a": -1.0, "b": 1.0})
+        small = {"a": 1.0, "b": 2.0, "c": 7.5}  # power-of-two scaling keeps ordinary bits
+        mean = math.fsum(small.values()) / 3
+        sd = math.sqrt(math.fsum((v - mean) ** 2 for v in small.values()) / 3)
+        self.assertEqual(P.zscores(small), {k: (v - mean) / sd for k, v in small.items()})
+        c = Camp(self)
+        c.step(score=1e200)
+        _, _, ev = c.step(score=2e200)
+        self.assertTrue(math.isfinite(ev["reward"]) and ev["status"] == "ELITE", ev)
+        self.assertTrue(c.call("verify")["ok"])
+
     def test_fitness_cannot_be_a_behavior_descriptor(self):
         cfg = base_config()
         cfg["harness"] = {"eval.py": "0" * 64}
@@ -146,12 +170,23 @@ class Selection(unittest.TestCase):
     def test_ucb1_tries_every_arm_once_then_prefers_the_best_mean(self):
         planned, picks = {}, []
         for _ in range(3):
-            arm = P.select_arm(ARMS, {}, planned, 1.0)
+            arm = P.select_arm(ARMS, {}, planned, 1.0, ["n0001"])
             planned[arm] = planned.get(arm, 0) + 1
             picks.append(arm)
         self.assertEqual(picks, ["a-diff", "b-rewrite", "c-cross"])
         stats = {"a-diff": (50, 5.0), "b-rewrite": (50, 45.0), "c-cross": (50, 5.0)}
-        self.assertEqual(P.select_arm(ARMS, stats, {}, 1.0), "b-rewrite")
+        self.assertEqual(P.select_arm(ARMS, stats, {}, 1.0, ["n0001"]), "b-rewrite")
+
+    def test_crossover_needs_inspirations_and_a_non_crossover_arm_at_init(self):
+        cross = [dict(ARMS[2])]
+        with self.assertRaisesRegex(ValueError, "non-crossover"):
+            P.select_arm(cross, {}, {}, 1.0, [])
+        self.assertEqual(P.select_arm(cross, {}, {}, 1.0, ["n0001"]), "c-cross")
+        stats = {"a-diff": (9, 0.0), "c-cross": (1, 9.0)}  # crossover has the best UCB
+        self.assertEqual(P.select_arm([ARMS[0]] + cross, stats, {}, 1.0, []), "a-diff")
+        only = [dict(ARMS[0], enabled=False), dict(ARMS[1], enabled=False), cross[0]]
+        err = Camp(self, arms=only, init_code=2).init_out
+        self.assertIn("diff or rewrite", err)
 
     def test_arm_reward_is_clamped_to_unit_interval(self):
         self.assertEqual(P.arm_reward(-3.0, 2.0), 0.0)
@@ -352,6 +387,40 @@ class DebugPolicy(unittest.TestCase):
             self.assertLessEqual(n["lineage_debug"], 3)
         self.assertTrue(all(v <= 2 for v in arch["debug_children"].values()))
         self.assertIn("DEAD", {n["status"] for n in nodes.values()})
+
+    def test_non_canonical_and_escaping_paths_are_fence_violations(self):
+        c = Camp(self, editable=["*"])
+        for paths in (["./eval.py"], ["./sub/../eval.py"], ["sub/../eval.py"], ["a//eval.py"],
+                      ["../eval.py"], ["/abs/eval.py"], [""], ["."], ["src/"]):
+            with self.subTest(paths=paths):
+                out = c.mutate(c.plan()["slots"][0]["slot"], paths=paths)
+                self.assertEqual(out["status"], "FENCE_VIOLATION", out)
+        self.assertEqual(c.mutate(c.plan()["slots"][0]["slot"], paths=["src/a.py"])["status"],
+                         "QUEUED_EVAL")
+        for over in ({"harness": ["./eval.py"]}, {"harness": ["../h/eval.py"]},
+                     {"harness": ["eval.py", "eval.py"]},
+                     {"editable": ["./src/*.py"]}, {"editable": ["../*"]},
+                     {"editable": ["/abs/*"]}):
+            with self.subTest(config=over):
+                self.assertIn("canonical", Camp(self, init_code=2, **over).init_out)
+
+    def test_infra_failed_node_is_invisible_to_every_novelty_check(self):
+        src = {"src/a.py": "LR = 0.1\ndef f(x):\n    return x * LR\n"}
+        diff = udiff(["    return x"], ["    return x * scale + bias"])
+        for mode in P.NOVELTY_MODES:
+            with self.subTest(mode=mode):
+                c = Camp(self, novelty={"mode": mode, "skeleton_cap": 0, "redirect_base_cap": 0})
+                first = c.mutate(c.plan()["slots"][0]["slot"], diff=diff, tree="d" * 40,
+                                 sources=src)
+                self.assertEqual((first["node_id"], first["status"]), ("n0001", "QUEUED_EVAL"))
+                c.evaluate("n0001", "EVAL_INFRA_FAILED")
+                self.assertEqual(c.archive()["skeletons"], {})
+                retry = c.mutate(c.plan()["slots"][0]["slot"], diff=diff, tree="d" * 40,
+                                 sources=src)
+                self.assertEqual(retry["status"], "QUEUED_EVAL", retry)
+                self.assertEqual(retry["novelty"], {"near": False})
+                self.assertEqual(c.archive()["hints"], {})
+                self.assertTrue(c.call("verify")["ok"])
 
     def test_infra_failure_fence_and_tamper_are_excluded(self):
         c = Camp(self)
