@@ -93,8 +93,32 @@ descriptor.
 The state machine, ledger, admission order and recovery rules are in
 [the protocol reference](references/protocol.md).
 
+## Dispatch through brood-swarm and brood-hillclimb
+
+`scripts/evolve_dispatch.py --state-dir S <command>` connects the loop to
+brood-swarm, brood-hillclimb and brood-review-gate, which must be installed
+beside this skill. It emits plans and packets and ingests judged evidence; it
+never submits a job, calls a model or writes `decision.tsv`. An arm `route` is
+a swarm provider spelling, `<lor|claude|codex|pi>/<model>`, which sets the code
+unit's agent and the `--author` identity.
+
+| Command | Does |
+|---|---|
+| `emit-mutate-plan --repo R --target-branch B --out P` | Stage A: one `kind: code` unit per open slot, scoped to `editable`. |
+| `ingest-code --slot G --repo R --swarm-state-dir D` | File the `READY_FOR_PR` attempt's produced head from Git. |
+| `emit-eval-plan --scorer CMD --out P [--sbatch=F]...` | Stage B: one `kind: slurm` unit per `QUEUED_EVAL` node. |
+| `ingest-eval --node N --swarm-state-dir D` | Check `eval_receipt.json`; file it with `record-eval`. |
+| `emit-promotion --node N... --rapid-state-dir RS ...` | Seal finalists with `rapid.py seal`; request promotion. |
+| `ingest-confirmation --node N --out F` | Read the confirmation; on keep write the review argv. |
+
+Stage B has no `needs` edge to Stage A: a code unit stops at `READY_FOR_PR`
+until its PR merges, so evaluation runs on the unmerged commit in its own plan.
+Run both plans through `swarm.py validate`. Receipt checks, bindings and
+the promotion rules are in the protocol reference's Dispatch section.
+
 ## Limits
 
 The SHA-256 chain catches accidental edits and torn writes, not a same-UID
 writer. `record-confirmation` records a promotion decision; a separate
-authorized step must check the candidate first.
+authorized step must check the candidate first (`ingest-confirmation`
+reads it from brood-hillclimb).
