@@ -130,3 +130,9 @@ models or tasks) needs `--paired-deltas-json`: one baseline-to-candidate delta p
 paired unit. The paired-unit p is an exact sign-flip permutation for up to 16 nonzero
 deltas and an exact sign test above; zero deltas are dropped. Eight or more units all
 in one direction are needed to reach `1/(20K)` at `K = 5`.
+
+## Before the first screen
+
+Run `scripts/check_seeding.py` on the harness first (see `SKILL.md`). If different
+seeds give identical values, or same-seed reruns differ as much as different seeds,
+the per-run noise band and `run_seed` sampling unit do not mean what they claim.
