@@ -57,6 +57,8 @@ FIXTURE = textwrap.dedent("""
         print("metric=%d.5 done 7" % seed)
     elif mode == "huge":
         print(["1e308", "1e308", "1.1e308", "1.1e308"][n])
+    elif mode == "extremes":
+        print(["-1e308", "1e308", "-1e308", "1e308"][n])
 """)
 
 
@@ -171,6 +173,44 @@ class TestStaticScan(Base):
             (5, "unseeded_rng", "sklearn.model_selection.KFold"),
             (7, "unseeded_rng", "umap.UMAP")])
 
+    def test_kfold_judged_only_when_shuffling(self):
+        path = self.write("folds.py", """\
+            from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
+            KFold(n_splits=5)
+            StratifiedKFold(n_splits=5, shuffle=False)
+            train_test_split(X, y, shuffle=False)
+            KFold(n_splits=5, shuffle=True)
+            StratifiedKFold(n_splits=5, shuffle=True)
+            KFold(n_splits=5, shuffle=True, random_state=args.seed)
+            train_test_split(X, y, shuffle=True)
+            """)
+        self.assertEqual(self.cats(self.scan(path)), [
+            (5, "unseeded_rng", "sklearn.model_selection.KFold"),
+            (6, "unseeded_rng", "sklearn.model_selection.StratifiedKFold"),
+            (8, "unseeded_rng", "sklearn.model_selection.train_test_split")])
+        quiet = self.write("quiet.py", """\
+            from sklearn.model_selection import KFold, train_test_split
+            KFold(n_splits=5)
+            train_test_split(X, y, shuffle=False)
+            """)
+        self.assertEqual(self.scan(quiet)["findings"], [])
+
+    def test_string_and_bytes_seed_literals_are_constant(self):
+        path = self.write("strseed.py", """\
+            import random
+            random.seed("fixed")
+            random.seed(b"fixed")
+            random.seed(args.seed)
+            run(seed="auto")
+            """)
+        report = self.scan(path)
+        self.assertEqual(self.cats(report), [(2, "constant_seed", "random.seed"),
+                                             (3, "constant_seed", "random.seed")])
+        self.assertEqual([r["detail"].split(";")[0] for r in report["findings"]],
+                         ["string literal seed", "bytes literal seed"])
+        dynamic = self.write("dynseed.py", "import random\nrandom.seed(args.seed)\n")
+        self.assertEqual(self.scan(dynamic)["findings"], [])
+
     def test_unseedable_entropy(self):
         path = self.write("ent.py", """\
             import os, uuid, secrets
@@ -259,6 +299,34 @@ class TestStaticScan(Base):
         self.assertEqual(code, 0)  # the same file met by a walk is advisory
         self.assertEqual(cs.scan([str(self.tmp)])["findings"][0]["category"],
                          "unreadable_file")
+
+    def _locked_dir(self, rel):
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            self.skipTest("permission bits do not bind this user")
+        locked = self.tmp / rel
+        locked.mkdir(parents=True)
+        (locked / "hidden.py").write_text("import os\nos.urandom(1)\n")
+        os.chmod(str(locked), 0)
+        self.addCleanup(os.chmod, str(locked), 0o700)
+        return locked
+
+    def test_unreadable_subdirectory_is_advisory(self):
+        self.write("tree/ok.py", "import os\nos.urandom(1)\n")
+        locked = self._locked_dir("tree/locked")
+        report = self.scan(self.tmp / "tree")
+        self.assertEqual(report["files_scanned"], 1)
+        rows = [r for r in report["findings"] if r["category"] == "unreadable_dir"]
+        self.assertEqual([(r["file"], r["line"], r["symbol"]) for r in rows], [(str(locked), 0, "")])
+        self.assertTrue(rows[0]["detail"])
+        code, out, _ = run_main(["--scan-only", "--scan", str(self.tmp / "tree")])
+        self.assertEqual(code, 0)
+        self.assertIn("locked:0:unreadable_dir", out)
+
+    def test_unreadable_explicit_directory_exits_3(self):
+        locked = self._locked_dir("sealed")
+        code, out, err = run_main(["--scan-only", "--json", "--scan", str(locked)])
+        self.assertEqual((code, json.loads(out)["status"]), (3, "ERROR"))
+        self.assertIn("cannot list scan path", err)
 
     def test_os_error_in_main_exits_3(self):
         def boom(paths):
@@ -379,6 +447,45 @@ class TestLiveProbe(Base):
         mx = sys.float_info.max
         out = cs.verdict([mx, mx, mx, mx], "stochastic", 0.0, 0.5)
         self.assertEqual((out["status"], out["a_median"]), ("FAIL_IDENTICAL_ACROSS_SEEDS", mx))
+
+    def test_opposite_sign_extremes_emit_strict_json(self):
+        cmd = "%s %s {seed} extremes %s" % (shlex.quote(sys.executable), shlex.quote(str(self.fixture)),
+                                           shlex.quote(str(self.log)))
+        code, out, _ = run_main(["--cmd", cmd, "--json", "--timeout", "20"])
+
+        def reject(token):
+            raise ValueError("non-standard JSON constant %s" % token)
+        report = json.loads(out, parse_constant=reject)
+        self.assertNotIn("Infinity", out)
+        self.assertNotIn("NaN", out)
+        self.assertEqual((code, report["status"], report["ratio"]), (0, "OK", 0.0))
+        self.assertEqual((report["same_seed_spread"], report["a_median"]), (0.0, -1e308))
+        self.assertEqual((report["between_seed_spread"], report["all_spread"]), (None, None))
+        self.log.unlink()
+        code, text, _ = run_main(["--cmd", cmd, "--timeout", "20"])
+        self.assertEqual(code, 0)
+        self.assertIn("between-seed spread beyond the largest double", text)
+        mx = sys.float_info.max
+        for values in ([-mx, mx, -mx, mx], [-mx, mx, mx, -mx], [mx, -mx, mx, -mx]):
+            out = cs.verdict(values, "stochastic", 0.0, 0.5)
+            json.dumps(out, allow_nan=False)
+            for key in ("same_seed_spread", "between_seed_spread", "all_spread", "ratio", "a_median"):
+                self.assertTrue(out[key] is None or abs(out[key]) <= mx, (values, key))
+        # A subnormal between-seed spread overflows the ratio itself; the verdict stands.
+        out = cs.verdict([-1e150, 0.0, 1e150, 5e-324], "stochastic", 0.0, 0.5)
+        self.assertEqual((out["status"], out["exit_code"], out["ratio"]), ("WARN_UNSEEDED_NOISE", 1, None))
+        json.dumps(out, allow_nan=False)
+
+    def test_non_finite_numeric_options_exit_3(self):
+        cmd = "%s %s {seed} healthy %s" % (shlex.quote(sys.executable), shlex.quote(str(self.fixture)),
+                                          shlex.quote(str(self.log)))
+        for flag, value in (("--timeout", "inf"), ("--timeout", "nan"), ("--tol", "nan"), ("--tol", "inf"),
+                            ("--warn-ratio", "inf"), ("--warn-ratio", "nan")):
+            with self.subTest(flag=flag, value=value):
+                code, out, err = run_main(["--cmd", cmd, "--json", flag, value])
+                self.assertEqual((code, json.loads(out)["status"]), (3, "ERROR"))
+                self.assertIn("must be finite", err)
+        self.assertFalse(self.log.exists())  # refused before any run
 
     def test_ratio_below_threshold_is_ok_and_threshold_is_configurable(self):
         code, report, _ = self.probe("noisy", "--warn-ratio", "1.5")

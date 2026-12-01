@@ -102,6 +102,19 @@ def int_literal(node):
     return isinstance(node, ast.Constant) and type(node.value) is int
 
 
+def seed_literal(node, sink):
+    """'integer', 'string' or 'bytes' for a constant seed literal, else None.
+
+    Strings and bytes count only as the argument of a seeding call: a `seed="auto"`
+    keyword elsewhere is more often a mode name than a seed.
+    """
+    if int_literal(node):
+        return "integer"
+    if sink and isinstance(node, ast.Constant) and type(node.value) in (str, bytes):
+        return "string" if type(node.value) is str else "bytes"
+    return None
+
+
 def is_none(node):
     return isinstance(node, ast.Constant) and node.value is None
 
@@ -151,8 +164,9 @@ def scan_file(path, display, explicit=False):
         sink = name in SEED_CALLS or (isinstance(call.func, ast.Attribute) and call.func.attr in SEED_METHODS)
         has_seed = any(not is_none(v) for v in carriers)
         for value in carriers:
-            if int_literal(value):
-                constants.append((call, name or "%s=" % _kwname(call, value)))
+            literal = seed_literal(value, sink)
+            if literal:
+                constants.append((call, name or "%s=" % _kwname(call, value), literal))
             elif not is_none(value):
                 parameterized = True
         if has_seed and name in FAMILY_SEED.values():
@@ -176,7 +190,8 @@ def scan_file(path, display, explicit=False):
             if workers is not None and int_literal(workers) and ast.literal_eval(workers) > 0 \
                     and "worker_init_fn" not in kw:
                 add(call, "unseeded_rng", name, "num_workers > 0 without worker_init_fn=")
-        if leaf in SKLEARN and name.split(".")[0] in ("sklearn", "umap") and not splat:
+        if leaf in SKLEARN and name.split(".")[0] in ("sklearn", "umap") and not splat \
+                and _shuffles(leaf, kw.get("shuffle")):
             if "random_state" not in kw or is_none(kw["random_state"]):
                 add(call, "unseeded_rng", name, "random_state omitted or None")
         parts = name.split(".")
@@ -191,10 +206,25 @@ def scan_file(path, display, explicit=False):
             pending.append((family, _row(display, call.lineno, "unseeded_rng", name, "")))
     note = ("parameterized seeding also present in this file" if parameterized
             else "no parameterized seeding in this file")
-    for call, symbol in constants:
-        add(call, "constant_seed", symbol, "integer literal seed; " + note)
+    for call, symbol, literal in constants:
+        add(call, "constant_seed", symbol, "%s literal seed; %s" % (literal, note))
     pending = [(family, row) for family, row in pending if FAMILY_SEED[family] not in seeded]
     return [found[k] for k in sorted(found)], [], seeded, pending
+
+
+def _shuffles(leaf, shuffle):
+    """Whether this sklearn call draws randomness given its literal `shuffle=` argument.
+
+    KFold and StratifiedKFold default to shuffle=False and refuse a random_state then,
+    so they are judged only with an explicit shuffle=True; train_test_split defaults to
+    shuffling and is skipped only with an explicit shuffle=False.
+    """
+    literal = shuffle.value if isinstance(shuffle, ast.Constant) else None
+    if leaf in ("KFold", "StratifiedKFold"):
+        return literal is True
+    if leaf == "train_test_split":
+        return literal is not False
+    return True
 
 
 def _kwname(call, value):
@@ -206,28 +236,45 @@ def _row(path, line, category, symbol, detail):
 
 
 def iter_sources(paths):
+    """Yield (path, explicit, None) per source file and (path, False, OSError) per
+    walked directory that could not be listed. A named directory that cannot be
+    listed is refused rather than read as empty."""
     for root in paths:
         if not os.path.exists(root):
             raise Refusal("scan path does not exist: %s" % root)
         if not (os.path.isfile(root) or os.path.isdir(root)):
             raise Refusal("scan path is not a file or directory: %s" % root)
+        if os.path.isdir(root):
+            try:
+                os.listdir(root)
+            except OSError as exc:
+                raise Refusal("cannot list scan path %s: %s" % (root, exc))
     for root in paths:
         if os.path.isfile(root):
-            yield root, True
+            yield root, True, None
             continue
-        for current, dirs, files in os.walk(root):
+        errors = []
+        for current, dirs, files in os.walk(root, onerror=errors.append):
+            while errors:
+                exc = errors.pop(0)
+                yield exc.filename or current, False, exc
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for name in sorted(files):
                 path = os.path.join(current, name)
                 # A dangling link is yielded (and reported unreadable); a FIFO or device is not opened.
                 if name.endswith(".py") and (os.path.isfile(path) or not os.path.exists(path)):
-                    yield path, False
+                    yield path, False, None
+        for exc in errors:
+            yield exc.filename or root, False, exc
 
 
 def scan(paths):
     """Global RNG seeding is judged per file; a seed elsewhere in the scan is noted, not trusted."""
     findings, notes, seeded, pending, count = [], [], set(), [], 0
-    for path, explicit in iter_sources(paths):
+    for path, explicit, error in iter_sources(paths):
+        if error is not None:
+            findings.append(_row(os.fspath(path), 0, "unreadable_dir", "", str(error)))
+            continue
         count += 1
         f, n, s, p = scan_file(path, path, explicit)
         findings += f
@@ -344,10 +391,22 @@ def verdict(values, kind, tol, warn_ratio):
             note = "same-seed spread is small next to between-seed spread; a screen, not proof"
     if kind == "timing" and status == "WARN_UNSEEDED_NOISE":
         note += "; timing variance often exceeds seed variance"
-    scale = 2.0 ** shift  # a spread wider than the largest double reports as inf
-    return {"a_median": a_med * scale, "same_seed_spread": same * scale,
-            "between_seed_spread": between * scale, "all_spread": spread * scale, "ratio": ratio,
-            "status": status, "exit_code": code, "note": note}
+    # A spread wider than the largest double, or a ratio past it, has no finite
+    # report value and is given as null; the verdict above is unaffected.
+    return {"a_median": _unscaled(a_med, shift), "same_seed_spread": _unscaled(same, shift),
+            "between_seed_spread": _unscaled(between, shift), "all_spread": _unscaled(spread, shift),
+            "ratio": _unscaled(ratio, 0), "status": status, "exit_code": code, "note": note}
+
+
+def _unscaled(value, shift):
+    """value * 2**shift, or None when that is not a finite double."""
+    if value is None:
+        return None
+    try:
+        value = math.ldexp(value, shift)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def probe(args):
@@ -356,7 +415,9 @@ def probe(args):
     seeds = list(args.seeds)
     if len(set(seeds)) != 3:
         raise Refusal("--seeds needs three distinct integers, got %s" % seeds)
-    if not (args.timeout > 0 and math.isfinite(args.tol) and args.tol >= 0 and args.warn_ratio > 0):
+    if not all(math.isfinite(v) for v in (args.timeout, args.tol, args.warn_ratio)):
+        raise Refusal("--timeout, --tol and --warn-ratio must be finite")
+    if not (args.timeout > 0 and args.tol >= 0 and args.warn_ratio > 0):
         raise Refusal("--timeout and --warn-ratio must be positive and --tol non-negative")
     try:
         template = shlex.split(args.cmd)
@@ -409,8 +470,10 @@ def render_probe(report):
         ratio_text = "%.4g" % ratio
     lines = ["seeding probe (%s metric), order %s:" % (report["metric_kind"], report["order"])]
     lines += ["  run %d seed %d -> %r" % (r["index"], r["seed"], r["value"]) for r in report["runs"]]
-    lines.append("same-seed spread %.6g, between-seed spread %.6g, all spread %.6g, ratio %s"
-                 % (report["same_seed_spread"], report["between_seed_spread"], report["all_spread"], ratio_text))
+    spreads = ["beyond the largest double" if report[k] is None else "%.6g" % report[k]
+               for k in ("same_seed_spread", "between_seed_spread", "all_spread")]
+    lines.append("same-seed spread %s, between-seed spread %s, all spread %s, ratio %s"
+                 % tuple(spreads + [ratio_text]))
     lines.append("%s: %s" % (report["status"], report["note"]))
     if report["cache_root"]:
         lines.append("cache dirs kept under %s" % report["cache_root"])
@@ -446,17 +509,17 @@ def main(argv=None):
             if args.cmd is not None:
                 raise Refusal("--scan-only takes no --cmd")
             report = scan(args.scan or ["."])
-            print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_scan(report))
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) if args.json else render_scan(report))
             return 0
         if args.cmd is None:
             raise Refusal("give --cmd for a live probe or --scan-only for a static screen")
         report = probe(args)
     except (Refusal, OSError) as exc:
         if as_json:
-            print(json.dumps({"schema": SCHEMA, "status": "ERROR", "exit_code": 3, "error": str(exc)}))
+            print(json.dumps({"schema": SCHEMA, "status": "ERROR", "exit_code": 3, "error": str(exc)}, allow_nan=False))
         print("check_seeding: refused: %s" % exc, file=sys.stderr)
         return 3
-    print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_probe(report))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) if args.json else render_probe(report))
     return report["exit_code"]
 
 
