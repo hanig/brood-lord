@@ -30,6 +30,16 @@ the checklist answers each question plus `"errors": N`.
 6. **Does it matter?** Report the end-to-end path share.
 7. **Did it even happen?** Confirm the work ran inside the timed region.
 
+## Pre-baseline seeding check
+
+Before the first baseline, run `scripts/check_seeding.py`: a screen, not proof, of
+replicate independence. `--scan-only --scan PATH...` lists advisory AST suspects
+(constant seeds, unseeded RNGs, unseedable entropy) and exits 0. `--cmd "... {seed} ..."`
+runs seeds A, B, A, C interleaved, each with a fresh cache dir (`{cache_dir}` and JIT
+cache env vars), and exits 0 OK, 1 `WARN_UNSEEDED_NOISE` (same-seed spread `>= 0.5` of
+between-seed), 2 `FAIL_IDENTICAL_ACROSS_SEEDS` (`--metric-kind timing` reports
+`DETERMINISTIC_TIMING`, exit 0) or 3 on a refused input or failed run.
+
 ## The paired A/B noise screen
 
 `keep` needs 5+ runs per arm, strict alternation, median gain `>= min_effect`
