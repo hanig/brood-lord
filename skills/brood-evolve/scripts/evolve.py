@@ -32,6 +32,9 @@ LOCK, LEDGER, STATE, ARCHIVE = ("campaign.lock.json", "nodes.jsonl",
                                 "nodes.state.json", "archive.json")
 GENESIS = "0" * 64
 NODE_REF = re.compile(r"\bn\d{4,}\b")
+KNOWLEDGE_TAGS = ("machine", "harness", "closed", "bug")
+SUBSYSTEM = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
+MAX_KNOWLEDGE_TEXT = 240
 J = os.path.join
 
 
@@ -96,7 +99,7 @@ def new_state(cfg):
             "debug_children": {}, "evals_reserved": 0, "ordinary_spent": 0,
             "audit_units": 0, "clusters": {}, "hints": {}, "skeletons": {},
             "scored_total": 0, "scored_since_meta": 0, "migrated_at": 0, "migrations": 0,
-            "meta": [], "intents": {}}
+            "meta": [], "intents": {}, "knowledge": [], "knowledge_next": 1}
 
 
 def eligible_fitness(st):
@@ -485,9 +488,51 @@ def h_confirmation(st, cfg, inp):
     return {"node_id": node["node_id"], "status": node["status"]}
 
 
+def active_knowledge(st):
+    """Knowledge entries no later entry has struck, in recording order."""
+    return [e for e in st.get("knowledge", []) if e["superseded_by"] is None]
+
+
+def h_knowledge(st, cfg, inp):
+    """Append one advice-only fact; touches no search, budget or archive state.
+
+    `corrects` must be a literal substring of exactly one active entry; that entry
+    is struck. The target is resolved from replayed state, so replay strikes the
+    same entry and the recorded outcome pins its id.
+    """
+    tag, node, text, corrects = inp["tag"], inp["node"], inp["text"], inp["corrects"]
+    if not isinstance(tag, str) or not (tag in KNOWLEDGE_TAGS or (
+            tag.startswith("code:") and SUBSYSTEM.match(tag[5:]))):
+        raise Refusal("--tag must be machine, harness, closed, bug or code:<subsystem> "
+                      "(subsystem matching [a-z0-9][a-z0-9_-]{0,47})")
+    if node != "base" and node not in st["nodes"]:
+        raise Refusal("--node must be base or an existing node id")
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_KNOWLEDGE_TEXT \
+            or not text.isprintable():
+        raise Refusal("--text must be one non-empty printable line of at most %d characters"
+                      % MAX_KNOWLEDGE_TEXT)
+    target = None
+    if corrects is not None:
+        hits = [e for e in active_knowledge(st) if isinstance(corrects, str) and corrects
+                and corrects in e["text"]]
+        if len(hits) != 1:
+            raise Refusal("--corrects must match exactly one active knowledge entry (matched %d)"
+                          % len(hits))
+        target = hits[0]
+    kid = "k%04d" % st["knowledge_next"]
+    st["knowledge_next"] += 1
+    if target:
+        target["superseded_by"] = kid
+    st["knowledge"].append({"id": kid, "tag": tag, "node": node, "text": text.strip(),
+                            "corrects": corrects, "corrects_id": target and target["id"],
+                            "superseded_by": None})
+    return {"knowledge_id": kid, "tag": tag, "node": node,
+            "corrects_id": target and target["id"]}
+
+
 HANDLERS = {"campaign": h_campaign, "plan": h_plan, "mutation": h_mutation, "eval": h_eval,
             "migrate": h_migrate, "meta": h_meta, "promotion": h_promotion,
-            "confirmation": h_confirmation}
+            "confirmation": h_confirmation, "knowledge": h_knowledge}
 
 
 def seal(st, event, seq, line_sha):
@@ -691,7 +736,8 @@ def summary(st, cfg):
                      for k, v in sorted(st["arms"].items())},
             "audit": {"units": st["audit_units"], "ordinary_spent": st["ordinary_spent"],
                       "clusters": st["clusters"]},
-            "hints": st["hints"], "meta_records": len(st["meta"])}
+            "hints": st["hints"], "meta_records": len(st["meta"]),
+            "active_knowledge": len(active_knowledge(st)), "total_knowledge": len(st["knowledge"])}
 
 
 def cmd_verify(state_dir, lock, cfg, lock_sha, data):
@@ -703,7 +749,11 @@ def cmd_verify(state_dir, lock, cfg, lock_sha, data):
     except Refusal as exc:
         problems.append(str(exc))
     try:
-        if canon(load_json(J(state_dir, ARCHIVE))) != canon(st):
+        disk = load_json(J(state_dir, ARCHIVE))
+        if isinstance(disk, dict) and not st["knowledge"] and \
+                "knowledge" not in disk and "knowledge_next" not in disk:
+            disk = dict(disk, knowledge=[], knowledge_next=1)  # written before the ledger had it
+        if canon(disk) != canon(st):
             problems.append("archive.json differs from the deterministic rebuild")
     except (OSError, ValueError) as exc:
         problems.append("archive.json unreadable: %s" % exc)
@@ -765,6 +815,8 @@ def build_event(args):
         "record-confirmation": lambda: ("confirmation", {"node": args.node,
                                                          "decision": args.decision,
                                                          "evidence": args.evidence}),
+        "record-knowledge": lambda: ("knowledge", {"tag": args.tag, "node": args.node,
+                                                   "text": args.text, "corrects": args.corrects}),
     }[args.command]()
     event = {"type": kind, "input": inp}
     if args.intent_key:
@@ -781,6 +833,8 @@ def parser():
         "record-eval": [("--input", True)], "migrate": [], "record-meta": [("--text-file", True)],
         "request-promotion": [("--node", True)],
         "record-confirmation": [("--node", True), ("--decision", True), ("--evidence", True)],
+        "record-knowledge": [("--tag", True), ("--node", False), ("--text", True),
+                             ("--corrects", False)],
         "status": [], "verify": [], "recover": [],
     }
     for name, flags in specs.items():
@@ -788,6 +842,8 @@ def parser():
         cmd.add_argument("--state-dir", required=True)
         for flag, required in flags:
             extra = {"type": int, "default": 1} if flag == "--batch" else {}
+            if name == "record-knowledge" and flag == "--node":
+                extra = {"default": "base"}
             cmd.add_argument(flag, required=required, **extra)
         if name not in ("init", "status", "verify", "recover"):
             cmd.add_argument("--intent-key", default=None)
