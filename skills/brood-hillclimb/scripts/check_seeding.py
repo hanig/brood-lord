@@ -3,7 +3,7 @@
 
 Two modes. `--scan-only` parses Python sources with `ast` (comments, docstrings and
 string literals never match) and lists advisory suspects: constant seeds, unseeded
-RNGs and unseedable entropy. It always exits 0 unless a path is missing.
+RNGs and unseedable entropy. It always exits 0 unless a named path is missing or unreadable.
 
 `--cmd "... {seed} ..."` runs the harness four times in the interleaved order
 A, B, A, C, each with a fresh empty cache dir (`{cache_dir}`, plus NUMBA_CACHE_DIR,
@@ -117,11 +117,21 @@ def seed_args(call, name):
     return out
 
 
-def scan_file(path, display):
-    """(findings, notes, seeded families, global RNG calls awaiting a tree-wide seed)."""
+def scan_file(path, display, explicit=False):
+    """(findings, notes, seeded families, global RNG calls this file never seeds).
+
+    A walked file that cannot be read is an advisory `unreadable_file` finding; an
+    explicitly named one is refused.
+    """
     try:
         with open(path, "rb") as handle:
-            tree = ast.parse(handle.read(), filename=display)
+            source = handle.read()
+    except OSError as exc:
+        if explicit:
+            raise Refusal("cannot read scan path %s: %s" % (display, exc))
+        return [_row(display, 0, "unreadable_file", "", str(exc))], [], set(), []
+    try:
+        tree = ast.parse(source, filename=display)
     except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
         line = getattr(exc, "lineno", None) or 0
         return [], [_row(display, line, "syntax_error", "", "not parsed: %s" % exc)], set(), []
@@ -178,13 +188,12 @@ def scan_file(path, display):
         elif len(parts) == 2 and parts[0] == "torch" and parts[1] in TORCH_FNS:
             family = "torch"
         if family:
-            pending.append((family, _row(display, call.lineno, "unseeded_rng", name,
-                                         "global %s RNG; no %s(...) in the scanned tree"
-                                         % (family, FAMILY_SEED[family])), call.col_offset))
+            pending.append((family, _row(display, call.lineno, "unseeded_rng", name, "")))
     note = ("parameterized seeding also present in this file" if parameterized
             else "no parameterized seeding in this file")
     for call, symbol in constants:
         add(call, "constant_seed", symbol, "integer literal seed; " + note)
+    pending = [(family, row) for family, row in pending if FAMILY_SEED[family] not in seeded]
     return [found[k] for k in sorted(found)], [], seeded, pending
 
 
@@ -200,27 +209,37 @@ def iter_sources(paths):
     for root in paths:
         if not os.path.exists(root):
             raise Refusal("scan path does not exist: %s" % root)
+        if not (os.path.isfile(root) or os.path.isdir(root)):
+            raise Refusal("scan path is not a file or directory: %s" % root)
     for root in paths:
         if os.path.isfile(root):
-            yield root
+            yield root, True
             continue
         for current, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for name in sorted(files):
-                if name.endswith(".py"):
-                    yield os.path.join(current, name)
+                path = os.path.join(current, name)
+                # A dangling link is yielded (and reported unreadable); a FIFO or device is not opened.
+                if name.endswith(".py") and (os.path.isfile(path) or not os.path.exists(path)):
+                    yield path, False
 
 
 def scan(paths):
+    """Global RNG seeding is judged per file; a seed elsewhere in the scan is noted, not trusted."""
     findings, notes, seeded, pending, count = [], [], set(), [], 0
-    for path in iter_sources(paths):
+    for path, explicit in iter_sources(paths):
         count += 1
-        f, n, s, p = scan_file(path, path)
+        f, n, s, p = scan_file(path, path, explicit)
         findings += f
         notes += n
         seeded |= s
         pending += p
-    findings += [row for family, row, _ in pending if FAMILY_SEED[family] not in seeded]
+    for family, row in pending:
+        call = FAMILY_SEED[family]
+        row["detail"] = "global %s RNG; no %s(...) in this file; %s" % (
+            family, call, "seeded in another file; confirm entrypoint runs it" if call in seeded
+            else "none in the scanned paths either")
+        findings.append(row)
     findings.sort(key=lambda r: (r["file"], r["line"], r["category"], r["symbol"]))
     return {"schema": SCHEMA, "mode": "scan", "advisory": True, "files_scanned": count,
             "note": "advisory suspects from a static screen, not a verdict on independence",
@@ -295,10 +314,14 @@ def run_once(argv, env, timeout):
 
 
 def verdict(values, kind, tol, warn_ratio):
-    a1, b, a2, c = values
-    a_med = (a1 + a2) / 2.0
+    # Decide on values scaled by an exact power of two when large, so no midpoint,
+    # difference or ratio of finite doubles overflows; report at the original scale.
+    shift = 2 if max(abs(v) for v in values) > 1e150 else 0
+    a1, b, a2, c = [math.ldexp(v, -shift) for v in values]
+    tol = math.ldexp(tol, -shift)
+    a_med = a1 / 2.0 + a2 / 2.0
     same, between = abs(a2 - a1), max(a_med, b, c) - min(a_med, b, c)
-    spread = max(values) - min(values)
+    spread = max(a1, b, a2, c) - min(a1, b, a2, c)
     ratio, note = None, ""
     identical = spread <= tol or (between <= tol and same <= tol)
     if identical and kind == "stochastic":
@@ -321,8 +344,10 @@ def verdict(values, kind, tol, warn_ratio):
             note = "same-seed spread is small next to between-seed spread; a screen, not proof"
     if kind == "timing" and status == "WARN_UNSEEDED_NOISE":
         note += "; timing variance often exceeds seed variance"
-    return {"a_median": a_med, "same_seed_spread": same, "between_seed_spread": between,
-            "all_spread": spread, "ratio": ratio, "status": status, "exit_code": code, "note": note}
+    scale = 2.0 ** shift  # a spread wider than the largest double reports as inf
+    return {"a_median": a_med * scale, "same_seed_spread": same * scale,
+            "between_seed_spread": between * scale, "all_spread": spread * scale, "ratio": ratio,
+            "status": status, "exit_code": code, "note": note}
 
 
 def probe(args):
@@ -426,7 +451,7 @@ def main(argv=None):
         if args.cmd is None:
             raise Refusal("give --cmd for a live probe or --scan-only for a static screen")
         report = probe(args)
-    except Refusal as exc:
+    except (Refusal, OSError) as exc:
         if as_json:
             print(json.dumps({"schema": SCHEMA, "status": "ERROR", "exit_code": 3, "error": str(exc)}))
         print("check_seeding: refused: %s" % exc, file=sys.stderr)

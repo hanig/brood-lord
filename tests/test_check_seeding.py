@@ -55,6 +55,8 @@ FIXTURE = textwrap.dedent("""
         print(json.dumps({"acc": seed / 1000.0, "step": 7}))
     elif mode == "regex":
         print("metric=%d.5 done 7" % seed)
+    elif mode == "huge":
+        print(["1e308", "1e308", "1.1e308", "1.1e308"][n])
 """)
 
 
@@ -195,7 +197,7 @@ class TestStaticScan(Base):
             (4, "unseedable_entropy", "time.time"),
             (5, "unseedable_entropy", "time.time_ns")])
 
-    def test_global_rng_needs_a_seed_anywhere_in_tree(self):
+    def test_global_rng_needs_a_seed_in_the_same_file(self):
         self.write("pkg/use.py", """\
             import random
             import numpy as np
@@ -207,8 +209,65 @@ class TestStaticScan(Base):
         report = self.scan(self.tmp / "pkg")
         self.assertEqual([s for _, _, s in self.cats(report)],
                          ["random.shuffle", "numpy.random.rand", "torch.randn"])
+        self.assertTrue(all("none in the scanned paths" in r["detail"] for r in report["findings"]))
         self.write("pkg/seed.py", "import random\nimport torch\nrandom.seed(s)\ntorch.manual_seed(s)\n")
-        self.assertEqual([s for _, _, s in self.cats(self.scan(self.tmp / "pkg"))], ["numpy.random.rand"])
+        report = self.scan(self.tmp / "pkg")
+        rows = {r["symbol"]: r["detail"] for r in report["findings"]}
+        self.assertEqual(sorted(rows), ["numpy.random.rand", "random.shuffle", "torch.randn"])
+        self.assertIn("seeded in another file; confirm entrypoint runs it", rows["random.shuffle"])
+        self.assertIn("seeded in another file", rows["torch.randn"])
+        self.assertIn("none in the scanned paths", rows["numpy.random.rand"])
+        own = self.write("own.py", "import random\nrandom.seed(s)\nrandom.random()\n")
+        self.assertEqual(self.scan(own)["findings"], [])
+
+    def test_unrelated_seeder_does_not_hide_an_unseeded_file(self):
+        self.write("proj/unused_seeder.py", "import random\nrandom.seed(7)\n")
+        self.write("proj/worker.py", "import random\nx = random.random()\n")
+        report = self.scan(self.tmp / "proj")
+        worker = [r for r in report["findings"] if Path(r["file"]).name == "worker.py"]
+        self.assertEqual([(r["line"], r["category"], r["symbol"]) for r in worker],
+                         [(2, "unseeded_rng", "random.random")])
+        self.assertIn("seeded in another file", worker[0]["detail"])
+
+    def test_dangling_symlink_in_walked_dir_is_reported_not_fatal(self):
+        self.write("tree/train.py", "import os\nos.urandom(1)\n")
+        os.symlink(str(self.tmp / "gone.py"), str(self.tmp / "tree" / ".#train.py"))
+        report = self.scan(self.tmp / "tree")
+        self.assertEqual(report["files_scanned"], 2)
+        unreadable = [r for r in report["findings"] if r["category"] == "unreadable_file"]
+        self.assertEqual(len(unreadable), 1)
+        self.assertEqual((Path(unreadable[0]["file"]).name, unreadable[0]["line"]), (".#train.py", 0))
+        self.assertTrue(unreadable[0]["detail"])
+        code, out, _ = run_main(["--scan-only", "--scan", str(self.tmp / "tree")])
+        self.assertEqual(code, 0)
+        self.assertIn(".#train.py:0:unreadable_file", out)
+
+    def test_explicit_unreadable_or_dangling_path_exits_3(self):
+        link = self.tmp / "dangling.py"
+        os.symlink(str(self.tmp / "gone.py"), str(link))
+        code, out, err = run_main(["--scan-only", "--json", "--scan", str(link)])
+        self.assertEqual((code, json.loads(out)["status"]), (3, "ERROR"))
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            self.skipTest("permission bits do not bind this user")
+        locked = self.write("locked.py", "import random\n")
+        os.chmod(str(locked), 0)
+        self.addCleanup(os.chmod, str(locked), 0o600)
+        code, out, err = run_main(["--scan-only", "--json", "--scan", str(locked)])
+        self.assertEqual((code, json.loads(out)["status"]), (3, "ERROR"))
+        self.assertIn("cannot read", err)
+        code, _, err = run_main(["--scan-only", "--scan", str(self.tmp)])
+        self.assertEqual(code, 0)  # the same file met by a walk is advisory
+        self.assertEqual(cs.scan([str(self.tmp)])["findings"][0]["category"],
+                         "unreadable_file")
+
+    def test_os_error_in_main_exits_3(self):
+        def boom(paths):
+            raise PermissionError(13, "denied")
+        original, cs.scan = cs.scan, boom
+        self.addCleanup(setattr, cs, "scan", original)
+        code, out, err = run_main(["--scan-only", "--json"])
+        self.assertEqual((code, json.loads(out)["status"]), (3, "ERROR"))
+        self.assertIn("denied", err)
 
     def test_syntax_error_tolerated_and_walk_is_sorted_and_pruned(self):
         self.write("tree/b.py", "import os\nos.urandom(1)\n")
@@ -303,6 +362,23 @@ class TestLiveProbe(Base):
         self.assertEqual(code, 1)
         self.assertIn("ratio inf", out)
         self.assertIn("order [101, 202, 101, 303]", out)
+
+    def test_huge_finite_values_do_not_overflow_to_ok(self):
+        code, report, _ = self.probe("huge")
+        self.assertEqual((code, report["status"]), (1, "WARN_UNSEEDED_NOISE"))
+        self.assertAlmostEqual(report["ratio"], 1.0)
+        self.assertAlmostEqual(report["a_median"] / 1.05e308, 1.0)
+        self.assertAlmostEqual(report["same_seed_spread"] / 1e307, 1.0)
+        out = cs.verdict([1e308, 1e308, 1.1e308, 1.1e308], "stochastic", 1e-12, 0.5)
+        self.assertEqual((out["status"], out["exit_code"]), ("WARN_UNSEEDED_NOISE", 1))
+        out = cs.verdict([-1e308, 1e308, 1e308, -1e308], "stochastic", 1e-12, 0.5)
+        self.assertEqual((out["status"], out["exit_code"], out["ratio"], out["a_median"]),
+                         ("WARN_UNSEEDED_NOISE", 1, 1.0, 0.0))
+        out = cs.verdict([-1e308, 1e308, -1e308, 0.0], "stochastic", 1e-12, 0.5)
+        self.assertEqual((out["status"], out["ratio"], out["a_median"]), ("OK", 0.0, -1e308))
+        mx = sys.float_info.max
+        out = cs.verdict([mx, mx, mx, mx], "stochastic", 0.0, 0.5)
+        self.assertEqual((out["status"], out["a_median"]), ("FAIL_IDENTICAL_ACROSS_SEEDS", mx))
 
     def test_ratio_below_threshold_is_ok_and_threshold_is_configurable(self):
         code, report, _ = self.probe("noisy", "--warn-ratio", "1.5")
