@@ -36,6 +36,7 @@ Output is JSON. Exit 0 ok, 1 verify problems, 2 refused, 3 budget exhausted.
 | `record-meta --text-file F` | Append the scratchpad synthesis. |
 | `request-promotion --node N` | Ask to promote an `ELITE` node. |
 | `record-confirmation --node N --decision keep\|revert --evidence E` | Close a promotion. |
+| `record-knowledge --tag T --text X [--node N] [--corrects S]` | Append one advice-only fact. |
 | `status`, `verify`, `recover` | Summarize; check chain and rebuild; repair a torn tail. |
 
 Mutating commands take `--intent-key K`: the same key and payload return the
@@ -57,6 +58,16 @@ recorded outcome and append nothing; a different payload is refused.
    "note"}`; status is `SCORED`, `BUGGY`, `TIMEOUT`, `EVAL_INFRA_FAILED` or
    `INVALID_EVAL`; `behavior` holds the evaluator-reported descriptors.
 6. `migrate` when `plan-next` reports `migration_due`.
+
+## Knowledge
+
+`record-knowledge` appends a one-line fact (printable, at most 240 characters)
+to the same ledger. `--tag` is `machine`, `harness`, `closed`, `bug` or
+`code:<subsystem>` (`[a-z0-9][a-z0-9_-]{0,47}`); `--node` is `base` (default)
+or an existing node id, the entry's root. `--corrects S` strikes the one active
+entry whose text contains `S` literally; zero or several matches refuse. Ids run
+`k0001`, `k0002`, ... Knowledge never changes nodes, budgets, arms, the archive
+or promotions; `status` reports `active_knowledge` and `total_knowledge`.
 
 ## The config
 
@@ -104,16 +115,22 @@ unit's agent and the `--author` identity.
 
 | Command | Does |
 |---|---|
-| `emit-mutate-plan --repo R --target-branch B --out P` | Stage A: one `kind: code` unit per open slot, scoped to `editable`. |
+| `emit-mutate-plan --repo R --target-branch B --out P [--max-knowledge-chars N]` | Stage A: one `kind: code` unit per open slot, scoped to `editable`. |
 | `ingest-code --slot G --repo R --swarm-state-dir D` | File the `READY_FOR_PR` attempt's produced head from Git. |
-| `emit-eval-plan --scorer CMD --out P [--sbatch=F]...` | Stage B: one `kind: slurm` unit per `QUEUED_EVAL` node. |
+| `emit-eval-plan --scorer CMD --out P [--sbatch=F]... [--no-isolate-jit-cache]` | Stage B: one `kind: slurm` unit per `QUEUED_EVAL` node. |
 | `ingest-eval --node N --swarm-state-dir D` | Check `eval_receipt.json`; file it with `record-eval`. |
 | `emit-promotion --node N... --rapid-state-dir RS ...` | Seal finalists with `rapid.py seal`; request promotion. |
 | `ingest-confirmation --node N --out F` | Read the confirmation; on keep write the review argv. |
 
 Stage B has no `needs` edge to Stage A: a code unit stops at `READY_FOR_PR`
 until its PR merges, so evaluation runs on the unmerged commit in its own plan.
-Run both plans through `swarm.py validate`. Receipt checks, bindings and
+Run both plans through `swarm.py validate`. Stage A prompts carry the active
+knowledge as untrusted advice, `[closed]` dead ends first, within
+`--max-knowledge-chars` (default 2400). Stage B gives each attempt and commit
+its own Numba, Triton and TorchInductor caches under
+`$SWARM_UNIT_DIR/cache/<commit[:12]>` unless `--no-isolate-jit-cache`; the
+wrapper is shell, so a unit with an `isolation` profile needs the opt-out.
+Receipt checks, bindings and
 the promotion rules are in the protocol reference's Dispatch section.
 
 ## Limits
