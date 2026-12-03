@@ -592,5 +592,402 @@ class TestConfirmation(Base):
         self.assertEqual(len(self.begun()), 1)
 
 
+class GroupBase(Base):
+    CHECK = dict({q: "evidence" for q in QS}, errors=0)
+
+    def manifest(self, name, pairs, sep="\t", cols=("row_id", "group_id")):
+        path = self.tmp / name
+        if name.endswith(".jsonl"):
+            path.write_text("".join(json.dumps(dict(zip(cols, p))) + "\n" for p in pairs))
+        else:
+            path.write_text(sep.join(cols) + "\n" + "".join(sep.join(p) + "\n" for p in pairs))
+        return str(path)
+
+    def seal(self, batch, ids, *extra, holdout=None, holdout_id=None, **fields):
+        finalists = self.write("f-%s.json" % batch, [dict(id=i, commit="c" + i, baseline_commit="base", hypothesis="h " + i,
+                                                          expected_limiter="memory", **fields) for i in ids])
+        return self.cli("seal", "--batch-id", batch, "--finalists-json", finalists, "--holdout-id", holdout_id or "ho-" + batch,
+                        "--holdout-sha256", holdout or rapid.sha(batch.encode()), *extra)
+
+    def confirm(self, batch, ident, *extra, hstate=None):
+        return self.cli("confirm-promote", "--batch-id", batch, "--finalist-id", ident, "--hillclimb-state-dir",
+                        hstate or self.hstate, "--checklist-json", self.write("check.json", self.CHECK), *extra)
+
+    def events(self, kind):
+        return [e["record"] for e in map(json.loads, self.ledger().splitlines()) if e["kind"] == kind]
+
+    def lock(self):
+        return json.loads((Path(self.state) / "campaign.lock.json").read_text())
+
+
+def pairs_for(groups, per=2):
+    return [("row-%s-%d" % (g, i), g) for g in groups for i in range(per)]
+
+
+class TestGroupSeal(GroupBase):
+    def test_a_renamed_reordered_or_partial_copy_of_a_revealed_holdout_is_refused(self):
+        self.assertEqual(self.init(), 0)
+        original = pairs_for(["D1", "D2", "D3"])
+        self.assertEqual(self.seal("b1", ["f1", "f2"], "--manifest", self.manifest("h1.tsv", original)), 0)
+        self.assertEqual(self.confirm("b1", "f1", "--runs-json", self.write("r.json", alt(A, B))), 0)
+        self.assertEqual(self.confirm("b1", "f2", "--runs-json", self.write("r.json", alt(A, B))), 0)  # same batch shares it
+        copy = self.manifest("renamed.csv", list(reversed(original)), sep=",")
+        subset = self.manifest("subset.jsonl", [p for p in original if p[1] == "D2"])
+        partial = self.manifest("partial.tsv", pairs_for(["D3", "D9", "D10"]))
+        for path, why in ((copy, "same members as batch b1"), (subset, "1 group(s) overlap"), (partial, "1 group(s) overlap")):
+            with self.subTest(manifest=path):
+                self.assertEqual(self.seal("b2", ["g"], "--manifest", path), 2)
+                self.assertIn("holdout already revealed", self.out[-1])
+                self.assertIn(why, self.out[-1])
+        self.assertEqual(self.seal("b2", ["g"], "--manifest", self.manifest("fresh.tsv", pairs_for(["D7", "D8"]))), 0)
+        record = self.last()["event"]["record"]["holdout_groups"]
+        self.assertEqual((record["group_count"], record["row_count"]), (2, 4))
+        self.assertEqual((self.seal("b3", ["x"]), "every later seal needs --manifest" in self.out[-1]), (2, True))
+
+    def test_a_seal_from_before_the_first_manifest_still_replays(self):
+        self.assertEqual((self.init(), self.seal("b0", ["f0"])), (0, 0))
+        self.assertEqual(self.seal("b1", ["f1"], "--manifest", self.manifest("h.tsv", pairs_for(["D1"]))), 0)
+        self.assertEqual((self.seal("b0", ["f0"]), self.last()["replayed"]), (0, True))
+        self.assertEqual((self.seal("b2", ["f2"]), "every later seal needs --manifest" in self.out[-1]), (2, True))
+
+    def test_reordering_and_whitespace_do_not_change_the_canonical_digest(self):
+        salt = "ab" * 16
+        one = rapid.groups.fingerprint(rapid.groups.read_manifest(self.manifest("a.tsv", pairs_for(["D1", "D2"]))), salt)
+        two = rapid.groups.fingerprint(rapid.groups.read_manifest(self.manifest(
+            "b.csv", [(" %s " % r, g) for r, g in reversed(pairs_for(["D1", "D2"]))], sep=",")), salt)
+        self.assertEqual(one, two)
+        self.assertNotEqual(one, rapid.groups.fingerprint(rapid.groups.read_manifest(self.manifest("a.tsv", pairs_for(["D1", "D2"]))),
+                                                          "cd" * 16))
+        self.assertEqual(one["group_hashes"], sorted(rapid.groups.salted(salt, g) for g in ("D1", "D2")))
+
+    def test_train_or_dev_group_overlap_is_refused(self):
+        self.assertEqual(self.init(), 0)
+        holdout = self.manifest("h.tsv", pairs_for(["P1", "P2"]))
+        dev = self.manifest("dev.tsv", pairs_for(["P5"]))
+        train = self.manifest("train.csv", [("t-%d" % i, g) for i, g in enumerate(["P3", "P4", "P2"])], sep=",")
+        self.assertEqual(self.seal("b", ["f"], "--manifest", holdout, "--exclude-manifest", dev, "--exclude-manifest", train), 2)
+        self.assertIn("1 holdout group(s) also appear in --exclude-manifest " + train, self.out[-1])
+        self.assertEqual(self.events("seal"), [])
+        self.assertEqual((self.seal("b", ["f"], "--exclude-manifest", dev), "needs --manifest" in self.out[-1]), (2, True))
+        self.assertEqual(self.seal("b", ["f"], "--manifest", holdout, "--exclude-manifest", dev), 0)
+        self.assertEqual([e["group_count"] for e in self.last()["event"]["record"]["holdout_groups"]["exclude_manifests"]], [1])
+
+    def test_malformed_manifests_are_refused_before_any_seal(self):
+        self.assertEqual(self.init(), 0)
+        cases = (("dupe.tsv", "r1\tD1\nr1\tD2\n", "repeats row id"), ("blank.tsv", "r1\t \n", "blank group_id"),
+                 ("cols.tsv", None, "lacks column 'group_id'"), ("empty.tsv", "", "no rows"),
+                 ("rows.txt", "r1\tD1\n", "must end in"), ("bad.jsonl", None, "not a JSON object"))
+        for name, body, why in cases:
+            with self.subTest(manifest=name):
+                path = self.tmp / name
+                if name == "cols.tsv":
+                    path.write_text("row_id\tdonor\nr1\tD1\n")
+                elif name == "bad.jsonl":
+                    path.write_text('{"row_id": "r1", "group_id": "D1"}\n[1]\n')
+                else:
+                    path.write_text("row_id\tgroup_id\n" + body)
+                self.assertEqual(self.seal("b", ["f"], "--manifest", str(path)), 2)
+                self.assertIn(why, self.out[-1])
+        self.assertEqual(self.events("seal"), [])
+        donor = self.manifest("donor.tsv", pairs_for(["D1"]), cols=("cell", "donor"))
+        self.assertEqual(self.seal("b", ["f"], "--manifest", donor, "--row-col", "cell", "--group-col", "donor"), 0)
+
+    def test_raw_group_and_row_ids_never_reach_the_ledger(self):
+        self.assertEqual(self.init("--group-salt-hex", "5a" * 16), 0)
+        raw = [("cell-ZX81", "PATIENT-7731"), ("cell-ZX82", "PATIENT-7731"), ("cell-QQ01", "DONOR-0042")]
+        self.assertEqual(self.seal("b", ["f"], "--manifest", self.manifest("h.tsv", raw)), 0)
+        self.assertEqual(self.confirm("b", "f", "--runs-json", self.write("r.json", alt(A, B))), 0)
+        self.assertEqual(self.cli("summary", "--json"), 0)
+        text = self.ledger().decode() + "".join(self.out)
+        for token in ("PATIENT-7731", "DONOR-0042", "cell-ZX81", "cell-QQ01", "7731", "ZX8"):
+            self.assertNotIn(token, text)
+        sealed = self.events("seal")[0]["holdout_groups"]
+        self.assertEqual(sealed["group_hashes"], sorted(rapid.groups.salted("5a" * 16, g) for g in ("PATIENT-7731", "DONOR-0042")))
+        self.assertEqual(self.lock()["group_salt"], "5a" * 16)
+        self.assertEqual((self.init("--group-salt-hex", "6b" * 16), "group_salt" in self.out[-1]), (2, True))
+        self.assertEqual((self.init(), self.last()["noop"]), (0, True))
+
+    def test_a_lock_without_a_salt_cannot_seal_a_manifest(self):
+        self.assertEqual(self.init(), 0)
+        path = Path(self.state) / "campaign.lock.json"
+        lock = self.lock()
+        del lock["group_salt"], lock["require_receipts"]  # a campaign frozen before group sealing
+        path.write_text(json.dumps(lock, sort_keys=True, indent=1))
+        self.assertEqual((self.init(), self.last()["noop"]), (0, True))
+        self.assertEqual(self.seal("b", ["f"], "--manifest", self.manifest("h.tsv", pairs_for(["D1"]))), 2)
+        self.assertIn("predates group sealing", self.out[-1])
+        self.assertEqual(self.seal("b", ["f"]), 0)
+
+    def test_reserve_confirm_spends_the_slot_and_locks_the_holdout_before_scoring(self):
+        self.assertEqual(self.init(), 0)
+        self.assertEqual(self.seal("b1", ["f1", "f2"], "--manifest", self.manifest("h.tsv", pairs_for(["D1", "D2"]))), 0)
+        overlap = self.manifest("o.tsv", pairs_for(["D2", "D5"]))
+        self.assertEqual(self.seal("b0", ["u"], "--manifest", overlap), 0)  # unrevealed: sealing alongside is allowed
+        self.assertEqual(self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "f1", "--intent-key", "r1"), 0)
+        reveal = self.last()["receipt"]
+        self.assertEqual((reveal["holdout_id"], reveal["commit"]), ("ho-b1", {"A": "base", "B": "cf1"}))
+        self.assertEqual([(b["slot"], b["reserved"]) for b in self.events("confirm_begin")], [(1, True)])
+        before = self.ledger()
+        self.assertEqual((self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "f1", "--intent-key", "r1"),
+                          self.ledger()), (0, before))
+        self.assertEqual(self.seal("b2", ["g"], "--manifest", overlap), 2)  # no result exists yet; the holdout is out
+        self.assertIn("1 group(s) overlap the holdout of batch b1", self.out[-1])
+        self.assertEqual(self.confirm("b1", "f1", "--runs-json", self.write("r.json", alt(A, B))), 0)
+        record = self.last()["event"]["record"]
+        self.assertEqual((record["outcome"], record["reserved_slot"]), ("confirmed_keep", True))
+        self.assertEqual(len(self.events("confirm_begin")), 1)
+        self.assertEqual((self.confirm("b1", "f1", "--runs-json", self.write("r.json", alt(A, B)), "--intent-key", "again"),
+                          "already spent" in self.out[-1]), (2, True))
+        self.assertEqual((self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "f1"), "already spent" in self.out[-1]),
+                         (2, True))
+        self.assertEqual((self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "nope"),
+                          "not in a sealed batch" in self.out[-1]), (2, True))
+        self.assertEqual(self.cli("summary", "--json"), 0)
+        self.assertEqual(self.last()["confirm_slots"]["spent"], 1)
+        self.assertEqual(self.cli("verify"), 0)
+
+    def test_overlapping_batches_sealed_unrevealed_cannot_both_be_revealed(self):
+        self.assertEqual(self.init(), 0)
+        self.assertEqual(self.seal("b1", ["f1"], "--manifest", self.manifest("h1.tsv", pairs_for(["D1", "D2"]))), 0)
+        self.assertEqual(self.seal("b2", ["g"], "--manifest", self.manifest("h2.tsv", pairs_for(["D2", "D5"]))), 0)
+        self.assertEqual(self.seal("b3", ["x"], "--manifest", self.manifest("h3.tsv", pairs_for(["D8"])),
+                                   holdout=rapid.sha(b"b1")), 0)  # disjoint groups, the same holdout digest
+        self.assertEqual(self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "f1"), 0)
+        for name, call in (("reserve", lambda: self.cli("reserve-confirm", "--batch-id", "b2", "--finalist-id", "g")),
+                           ("confirm", lambda: self.confirm("b2", "g", "--runs-json", self.write("r.json", alt(A, B))))):
+            with self.subTest(command=name):
+                self.assertEqual(call(), 2)
+                self.assertIn("1 group(s) overlap the holdout of batch b1", self.out[-1])
+        self.assertEqual((self.confirm("b3", "x", "--runs-json", self.write("r.json", alt(A, B))),
+                          "holdout already revealed" in self.out[-1]), (2, True))
+        self.assertEqual([(b["batch_id"], b["slot"]) for b in self.events("confirm_begin")], [("b1", 1)])
+        self.assertEqual(self.confirm("b1", "f1", "--runs-json", self.write("r.json", alt(A, B))), 0)
+
+    def test_a_revealed_holdout_without_a_manifest_blocks_group_sealing(self):
+        self.assertEqual((self.init(), self.seal("b0", ["f0"])), (0, 0))
+        self.assertEqual(self.confirm("b0", "f0", "--runs-json", self.write("r.json", alt(A, B))), 0)
+        self.assertEqual(self.seal("b1", ["f1"], "--manifest", self.manifest("h.tsv", pairs_for(["D1"]))), 2)
+        self.assertIn("disjointness cannot be established: batch b0 was revealed without a group manifest", self.out[-1])
+        self.assertEqual(len(self.events("seal")), 1)
+        self.state = str(self.tmp / "unrevealed-first")  # sealed before either reveal, refused at the second reveal
+        self.assertEqual((self.init(), self.seal("b0", ["f0"])), (0, 0))
+        self.assertEqual(self.seal("b1", ["f1"], "--manifest", self.manifest("h.tsv", pairs_for(["D1"]))), 0)
+        self.assertEqual(self.cli("reserve-confirm", "--batch-id", "b0", "--finalist-id", "f0"), 0)
+        self.assertEqual((self.cli("reserve-confirm", "--batch-id", "b1", "--finalist-id", "f1"),
+                          "cannot be established" in self.out[-1]), (2, True))
+
+
+class TestScorerReceipts(GroupBase):
+    def setUp(self):
+        super().setUp()
+        self.attempts = itertools.count(1)
+
+    def receipts(self, batch, fid, a=A, b=B, units=None, **override):
+        lock, out = self.lock(), []
+        seal = next(s for s in self.events("seal") if s["batch_id"] == batch)
+        for i, (va, vb) in enumerate(zip(a, b)):
+            for arm, value, commit in (("A", va, "base"), ("B", vb, "c" + fid)):
+                r = {"schema": "brood_scorer_receipt.v1", "attempt_id": "att-%d" % next(self.attempts), "batch_id": batch,
+                     "finalist_id": fid, "arm": arm, "replicate_id": i, "commit": commit,
+                     "harness_sha256": rapid.harness_sha256(lock), "holdout_id": seal["holdout_id"],
+                     "holdout_sha256": seal["holdout_sha256"], "value": value, "errors": 0}
+                if units:
+                    r["unit_scores"] = units(arm, i)
+                out.append(dict(r, **override))
+        return out
+
+    def by_receipts(self, batch, fid, receipts, *extra):
+        return self.confirm(batch, fid, "--receipts-json", self.write("rec-%s.json" % fid, receipts), *extra)
+
+    def test_require_receipts_refuses_raw_runs(self):
+        self.assertEqual(self.init("--require-receipts"), 0)
+        self.assertEqual(self.seal("b", ["f"]), 0)
+        self.assertEqual(self.confirm("b", "f", "--runs-json", self.write("r.json", alt(A, B))), 2)
+        self.assertIn("--require-receipts", self.out[-1])
+        self.assertEqual((self.confirm("b", "f"), "exactly one of" in self.out[-1]), (2, True))
+        self.assertEqual(self.events("confirm_begin"), [])
+        self.assertEqual(self.by_receipts("b", "f", self.receipts("b", "f")), 0)
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+
+    def test_receipts_derive_runs_and_group_joined_deltas_into_untouched_v1(self):
+        self.assertEqual(self.init("--require-receipts", "--group-salt-hex", "0f" * 16), 0)
+        donors = ["D%02d" % i for i in range(10)]
+        manifest = self.manifest("h.tsv", pairs_for(donors))
+        self.assertEqual(self.seal("b", ["grp", "row", "dir"], "--manifest", manifest, claim_scope="population"), 0)
+        by_group = lambda arm, i: {d: 1.0 + j + (0.5 if arm == "B" else 0) + 0.01 * i for j, d in enumerate(donors)}  # noqa: E731
+        receipts = self.receipts("b", "grp", units=by_group)
+        self.assertEqual(self.by_receipts("b", "grp", receipts), 0)
+        record = self.last()["event"]["record"]
+        self.assertEqual((record["outcome"], record["paired_unit_p_exact"]), ("confirmed_keep", {"numerator": 1, "denominator": 512}))
+        self.assertEqual(record["receipt_attempts"], [r["attempt_id"] for r in receipts])
+        decision = [r for kind, r in hc.read_log(self.hstate)[2] if kind == "decision"][-1]
+        self.assertEqual((decision["verdict"], decision["runs"]),
+                         ("keep", [{"arm": r["arm"], "value": r["value"], "errors": 0} for r in receipts]))
+        self.assertEqual((Path(self.hstate) / "decision.tsv").read_bytes()[:len(hc.HEADER)], hc.HEADER)
+        by_row = lambda arm, i: {r: (1.0 if arm == "A" else 2.0) + int(r[-1]) for r, _g in pairs_for(donors)}  # noqa: E731
+        hrow = str(self.tmp / "h-row")
+        self.assertEqual(self.by_receipts("b", "row", self.receipts("b", "row", units=by_row)), 2)
+        self.assertIn("not exactly the sealed holdout groups", self.out[-1])
+        self.assertEqual(self.confirm("b", "row", "--receipts-json", self.write("rr.json", self.receipts("b", "row", units=by_row)),
+                                      "--manifest", manifest, hstate=hrow), 0)
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+        rdir = self.tmp / "receipts"
+        rdir.mkdir()
+        for i, r in enumerate(self.receipts("b", "dir", units=by_group)):
+            (rdir / ("%03d.json" % i)).write_text(json.dumps(r))
+        self.assertEqual(self.confirm("b", "dir", "--receipt-dir", str(rdir), hstate=str(self.tmp / "h-dir")), 0)
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+        self.assertEqual(self.cli("verify"), 0)
+
+    def test_mismatched_or_replayed_receipts_are_refused_before_the_slot_is_spent(self):
+        self.assertEqual(self.init(), 0)
+        self.assertEqual(self.seal("b", ["f", "g"], "--scorer-sha256", "e" * 64), 0)
+        good = self.receipts("b", "f", scorer_sha256="e" * 64)
+        swap = lambda i, **kv: [dict(r, **kv) if j == i else r for j, r in enumerate(good)]  # noqa: E731
+        cases = (("commit", swap(1, commit="cg"), "is not arm B's sealed commit"),
+                 ("baseline", swap(0, commit="cf"), "is not arm A's sealed commit"),
+                 ("harness", swap(2, harness_sha256="1" * 64), "harness_sha256"),
+                 ("holdout", swap(3, holdout_sha256="2" * 64), "holdout_sha256"),
+                 ("holdout id", swap(3, holdout_id="other"), "holdout_id"),
+                 ("batch", swap(0, finalist_id="g"), "finalist_id"),
+                 ("schema", swap(0, schema="v0"), "brood_scorer_receipt.v1"),
+                 ("scorer", swap(4, scorer_sha256="d" * 64), "scorer_sha256"),
+                 ("duplicate attempt", swap(5, attempt_id=good[0]["attempt_id"]), "already used"),
+                 ("duplicate replicate", swap(2, replicate_id=0), "repeats on arm A"),
+                 ("errors", swap(2, errors=-1), "non-negative"),
+                 ("value", swap(2, value="12"), "value"),
+                 ("alternation", [good[1], good[0]] + good[2:], "alternate"),
+                 ("too few", good[:8], "requires 5"))
+        for name, receipts, why in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self.by_receipts("b", "f", receipts), 2)
+                self.assertIn(why, self.out[-1])
+        self.assertEqual((self.by_receipts("b", "f", good, "--scorer-sha256", "d" * 64), "differs" in self.out[-1]), (2, True))
+        self.assertEqual((self.by_receipts("b", "f", good, "--paired-deltas-json", self.write("d.json", [1.0])),
+                          "--paired-deltas-json is refused" in self.out[-1]), (2, True))
+        self.assertEqual(self.events("confirm_begin"), [])
+        self.assertEqual(self.by_receipts("b", "f", good), 0)
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+        self.assertEqual((self.by_receipts("b", "f", good), self.last()["replayed"]), (0, True))
+        replayed = self.receipts("b", "g", scorer_sha256="e" * 64)
+        replayed[4] = dict(replayed[4], attempt_id=good[4]["attempt_id"])  # a receipt from f's confirmation
+        self.assertEqual(self.by_receipts("b", "g", replayed, "--scorer-sha256", "e" * 64), 2)
+        self.assertIn("already used", self.out[-1])
+        self.assertEqual(len(self.events("confirm_begin")), 1)
+
+    def test_unit_scores_must_join_completely(self):
+        self.assertEqual(self.init(), 0)
+        self.assertEqual(self.seal("b", ["f"], claim_scope="population"), 0)
+        units = lambda arm, i: {"u%d" % j: float(j + (arm == "B")) for j in range(10)}  # noqa: E731
+        ragged = self.receipts("b", "f", units=units)
+        ragged[3]["unit_scores"] = dict(ragged[3]["unit_scores"], extra=1.0)
+        self.assertEqual((self.by_receipts("b", "f", ragged), "same units" in self.out[-1]), (2, True))
+        partial = self.receipts("b", "f", units=units)
+        del partial[0]["unit_scores"]
+        self.assertEqual((self.by_receipts("b", "f", partial), "on every receipt or on none" in self.out[-1]), (2, True))
+        self.assertEqual((self.by_receipts("b", "f", self.receipts("b", "f")), "unit_scores on every receipt" in self.out[-1]),
+                         (2, True))
+        self.assertEqual(self.by_receipts("b", "f", self.receipts("b", "f", units=units)), 0)
+        self.assertEqual(self.last()["event"]["record"]["paired_unit_p_exact"], {"numerator": 1, "denominator": 512})
+
+    def test_reserved_slot_settles_from_receipts(self):
+        self.assertEqual(self.init("--require-receipts"), 0)
+        self.assertEqual(self.seal("b", ["f"], "--manifest", self.manifest("h.tsv", pairs_for(["D1", "D2"]))), 0)
+        self.assertEqual(self.cli("reserve-confirm", "--batch-id", "b", "--finalist-id", "f", "--intent-key", "k"), 0)
+        self.assertEqual(self.last()["receipt"]["harness_sha256"], rapid.harness_sha256(self.lock()))
+        self.assertEqual(self.by_receipts("b", "f", self.receipts("b", "f"), "--intent-key", "k"), 0)
+        record = self.last()["event"]["record"]
+        self.assertEqual((record["outcome"], record["reserved_slot"]), ("confirmed_keep", True))
+        self.assertEqual([b.get("reserved") for b in self.events("confirm_begin")], [True])
+
+    def test_a_relative_receipt_dir_is_joined_once(self):
+        self.assertEqual(self.init("--require-receipts"), 0)
+        self.assertEqual(self.seal("b", ["f"]), 0)
+        (self.tmp / "receipts").mkdir()
+        for i, r in enumerate(self.receipts("b", "f")):
+            (self.tmp / "receipts" / ("%03d.json" % i)).write_text(json.dumps(r))
+        cwd = os.getcwd()
+        os.chdir(str(self.tmp))
+        self.addCleanup(os.chdir, cwd)
+        self.assertEqual(self.confirm("b", "f", "--receipt-dir", "receipts"), 0, self.out[-1])
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+
+    def test_an_interrupted_reserved_settlement_stays_bound_to_its_receipts(self):
+        self.assertEqual(self.init("--require-receipts"), 0)
+        self.assertEqual(self.seal("b", ["f", "g"]), 0)
+        self.assertEqual(self.cli("reserve-confirm", "--batch-id", "b", "--finalist-id", "f"), 0)
+        r1 = self.receipts("b", "f")
+        real = rapid.Campaign.append
+
+        def interrupted(campaign, kind, record):
+            if kind == "confirm":
+                raise OSError("interrupted after hillclimb.py returned")
+            return real(campaign, kind, record)
+        with unittest.mock.patch.object(rapid.Campaign, "append", interrupted):
+            self.assertEqual(self.by_receipts("b", "f", r1), 2)
+        (bind,) = self.events("confirm_bind")
+        self.assertEqual((bind["receipt_attempts"], bind["hillclimb_state_dir"], self.events("confirm")),
+                         ([r["attempt_id"] for r in r1], self.hstate, []))
+        self.assertEqual(bind["receipt_digest"], rapid.sha(rapid.canonical({
+            "receipt_attempts": bind["receipt_attempts"], "receipts_sha256": bind["receipts_sha256"],
+            "harness_sha256": rapid.harness_sha256(self.lock())}).encode()))
+        r2 = self.receipts("b", "f")  # same values, fresh attempt ids: hillclimb.py would adopt its decision
+        self.assertEqual(self.by_receipts("b", "f", r2), 2)
+        self.assertIn("bound to other inputs (receipt_digest", self.out[-1])
+        self.assertEqual(self.confirm("b", "f", "--receipts-json", self.write("r1.json", r1),
+                                      hstate=str(self.tmp / "h2")), 2)
+        self.assertIn("hillclimb_state_dir", self.out[-1])
+        lent = [dict(r, finalist_id="g", commit="cg" if r["arm"] == "B" else r["commit"]) for r in r1]
+        self.assertEqual(self.by_receipts("b", "g", lent), 2)
+        self.assertIn("already used", self.out[-1])
+        self.assertEqual(self.by_receipts("b", "f", r1), 0)
+        self.assertEqual(self.last()["event"]["record"]["outcome"], "confirmed_keep")
+        self.assertEqual((len(self.events("confirm_bind")), len(self.events("confirm_begin"))), (1, 1))
+        self.assertEqual(self.cli("verify"), 0)
+
+
+class TestPowerCheck(unittest.TestCase):
+    def run_check(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                code = guarded_main(lambda: rapid.main(["power-check"] + list(argv)))
+            except SystemExit as exc:  # argparse rejects a malformed value itself
+                code = exc.code
+        return code, buf.getvalue()
+
+    def test_seeded_output_is_deterministic_json_and_n_min_beats_wider_n(self):
+        argv = ("--runs-per-arm", "15", "--effect-sigma", "2.0", "--trials", "200", "--json")
+        (code, out), again = self.run_check(*argv), self.run_check(*argv)
+        self.assertEqual((code, out), again)
+        report = json.loads(out)
+        self.assertEqual((report["K"], report["alpha"], report["n_min"], report["advisory"]),
+                         (5, {"numerator": 1, "denominator": 100}, 5, True))
+        (row,) = report["results"]
+        self.assertGreater(row["keep_rate_at_n_min"], row["keep_rate"])
+        self.assertTrue(any("baseline-range guard" in n for n in report["notes"]))
+        self.assertNotIn("significant", out.lower())
+        self.assertNotEqual(json.loads(self.run_check(*argv[:-1], "--seed", "7", "--json")[1])["results"], report["results"])
+
+    def test_keep_rate_matches_hillclimb_screen_and_grows_with_effect(self):
+        code, out = self.run_check("--effect-sigma", "1.5", "--effect-sigma", "2,3", "--trials", "300", "--json")
+        rates = [r["keep_rate"] for r in json.loads(out)["results"]]
+        self.assertEqual((code, len(rates), rates, json.loads(out)["notes"]), (0, 3, sorted(rates), []))
+        rng, kept = random.Random(42), 0
+        for _ in range(300):
+            a, b = [rng.gauss(0, 1) for _ in range(5)], [rng.gauss(3.0, 1) for _ in range(5)]
+            kept += hc.screen(alt(a, b), "higher", 0.0, [{"name": "bonferroni_rank_sum_p", "op": "<", "threshold": 0.01}],
+                              {"bonferroni_rank_sum_p": float(hc.rank_sum_p(a, b))}, 0)[0] == "keep"
+        self.assertEqual(rates[2], kept / 300)
+        self.assertEqual(self.run_check("--trials", "50")[0], 0)
+        self.assertNotIn("significant", self.run_check("--trials", "50")[1].lower())
+
+    def test_invalid_arguments_exit_2(self):
+        for argv in (("--runs-per-arm", "4"), ("--runs-per-arm", "31"), ("--trials", "20001"),
+                     ("--effect-sigma", "-1"), ("--effect-sigma", "x"), ("--trials", "0")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_check(*argv)[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

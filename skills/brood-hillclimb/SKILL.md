@@ -63,4 +63,13 @@ To promote, `seal` the finalists before any reveal, then `confirm-promote` each 
 it spends a slot and runs `hillclimb.py` with the guardrail rank-sum `p < 1/(20K)`
 and at least `n_min(K)` runs per arm, so a failing slot cannot record `keep`.
 `summary --json`, `verify` and `recover` (torn last line only) inspect the ledger.
+
+`seal --manifest` (TSV, CSV or JSONL row -> group map) records only salted group
+digests and refuses any group shared with `--exclude-manifest` (train/dev) or with an
+already revealed holdout, whatever its id, file name, row order or subset.
+`reserve-confirm` spends the slot before the scorer sees the holdout; with
+`init --require-receipts`, `confirm-promote` derives runs and per-group deltas from
+`brood_scorer_receipt.v1` receipts (commit, harness, holdout and spent-once attempt
+checks) instead of trusting `--runs-json`. `power-check` is an advisory, seeded
+estimate of the confirm keep-rate per effect size; it writes nothing.
 Protocol, flags and limits: `references/rapid-loop.md`.

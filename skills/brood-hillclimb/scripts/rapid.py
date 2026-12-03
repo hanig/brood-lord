@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import statistics
 import subprocess
@@ -25,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import hillclimb as hc  # noqa: E402
+import holdout_groups as groups  # noqa: E402
 import screen_fence as fence  # noqa: E402
 
 SCHEMA = "brood_hillclimb_rapid.v1"
@@ -37,6 +39,10 @@ RESERVED = ("bonferroni_rank_sum_p", "runs_per_arm_min", "paired_unit_p")
 MEASURED = ("advance", "flat", "regress", "timeout")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
+SALT_HEX = re.compile(r"^[0-9a-f]{32,128}$")
+RECEIPT_SCHEMA = "brood_scorer_receipt.v1"
+LOCK_DEFAULTS = {"require_receipts": False}  # fields newer than a lock compare at their default
+POWER_TRIALS_MAX = 20000
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # batch and finalist ids name files and hillclimb ids
 J = os.path.join
 
@@ -296,6 +302,8 @@ def config_from(args):
     for g in args.guardrail:
         if g["name"] in RESERVED:
             raise Refusal("guardrail name %s is reserved for the confirmation tier" % g["name"])
+    if args.group_salt_hex is not None and not SALT_HEX.match(args.group_salt_hex):
+        raise Refusal("--group-salt-hex must be 32 to 128 lowercase hex digits")
     return {"schema": SCHEMA, "campaign_id": os.urandom(8).hex(), "files": files, "editable": list(editable), "metric": args.metric,
             "direction": args.direction, "min_effect": args.min_effect, "budget_seconds": args.budget_seconds,
             "budget_grace": BUDGET_GRACE, "max_attempts": args.max_attempts,
@@ -305,7 +313,13 @@ def config_from(args):
             "claim_scope": args.claim_scope, "scorer_mode": args.scorer_mode, "scorer_boundary": args.scorer_boundary,
             "guardrails": args.guardrail,
             "base_commit": resolve_commit(args.base_commit, args.repo_dir) if args.base_commit else None,
-            "noise_band": {"mad_scale": MAD_SCALE, "width": NOISE_WIDTH}}
+            "noise_band": {"mad_scale": MAD_SCALE, "width": NOISE_WIDTH},
+            "group_salt": args.group_salt_hex or os.urandom(16).hex(), "require_receipts": args.require_receipts}
+
+
+def harness_sha256(lock):
+    """The campaign's frozen harness digest: SHA-256 of the canonical {path: sha256} map."""
+    return sha(canonical(lock["files"]).encode())
 
 
 def cmd_init(args, state):
@@ -323,13 +337,17 @@ def cmd_init(args, state):
         os.link(J(state, LOCK + ".tmp"), J(state, LOCK))  # fails if another init won
         os.unlink(J(state, LOCK + ".tmp"))
         _fsync_dir(state)
-        emit({"initialized": state, "K": config["confirm_slots"], "runs_per_arm": config["runs_per_arm"]})
+        emit({"initialized": state, "K": config["confirm_slots"], "runs_per_arm": config["runs_per_arm"],
+              "harness_sha256": harness_sha256(config)})
         return 0
     campaign = Campaign(state)
     lock, events = campaign.lock, campaign.events()
     facts = derived(lock, events)
-    scaled = ("campaign_id", "confirm_slots", "runs_per_arm", "runs_per_arm_explicit")
-    differ = sorted(k for k in set(lock) | set(config) if k not in scaled and lock.get(k) != config.get(k))
+    scaled = ("campaign_id", "confirm_slots", "runs_per_arm", "runs_per_arm_explicit", "group_salt")
+    differ = sorted(k for k in set(lock) | set(config) if k not in scaled
+                    and lock.get(k, LOCK_DEFAULTS.get(k)) != config.get(k, LOCK_DEFAULTS.get(k)))
+    if args.group_salt_hex is not None and args.group_salt_hex != lock.get("group_salt"):
+        differ.append("group_salt")
     if differ:
         raise Refusal("campaign.lock.json is write-once; differing fields: " + ", ".join(differ))
     if config["confirm_slots"] < facts["K"]:
@@ -497,6 +515,77 @@ def finalist_list(raw, lock):
     return out
 
 
+def sealed_groups(args, lock, facts):
+    """Salted fingerprints of --manifest and each --exclude-manifest, or None without --manifest."""
+    if not args.manifest:
+        if args.exclude_manifest:
+            raise Refusal("--exclude-manifest needs --manifest")
+        return None
+    salt = lock.get("group_salt")
+    if not salt:
+        raise Refusal("this campaign.lock.json predates group sealing; start a fresh campaign to seal a manifest")
+    try:
+        read = lambda path: groups.fingerprint(groups.read_manifest(path, args.row_col, args.group_col), salt)  # noqa: E731
+        holdout, excluded = read(args.manifest), [(path, read(path)) for path in args.exclude_manifest]
+    except groups.GroupError as exc:
+        raise Refusal(str(exc))
+    for path, other in excluded:
+        shared = set(holdout["group_hashes"]) & set(other["group_hashes"])
+        if shared:
+            raise Refusal("%d holdout group(s) also appear in --exclude-manifest %s; train/dev and holdout groups "
+                          "must be disjoint" % (len(shared), path))
+    return dict(holdout, row_col=args.row_col, group_col=args.group_col, salt_sha256=sha(salt.encode()),
+                exclude_manifests=[{k: e[k] for k in ("canonical_manifest_sha256", "group_count", "row_count")}
+                                   for _path, e in excluded])
+
+
+def revealed_batches(facts):
+    """Batches with a confirm_begin or confirm event: a begun slot may already have seen the holdout."""
+    return {b for (b, _f) in list(facts["begun"]) + list(facts["done"])}
+
+
+def check_group_disjoint(grouped, facts, revealed, holdout_id):
+    """Refuse a holdout sharing any group with a revealed batch, whatever its id, file, order or subset.
+
+    A revealed batch on the other side of the manifest line leaves disjointness unestablished, so it refuses too."""
+    mine = set(grouped["group_hashes"]) if grouped else set()
+    for s in facts["seals"]:
+        theirs = s.get("holdout_groups")
+        if grouped and theirs and s["holdout_id"] == holdout_id \
+                and theirs["canonical_manifest_sha256"] != grouped["canonical_manifest_sha256"]:
+            raise Refusal("holdout %s membership changed since batch %s sealed it" % (holdout_id, s["batch_id"]))
+        if s["batch_id"] not in revealed:
+            continue
+        if bool(theirs) != bool(grouped):
+            raise Refusal("holdout disjointness cannot be established: batch %s was revealed %s a group manifest" % (
+                s["batch_id"], "without" if grouped else "with"))
+        if not grouped:
+            continue
+        if theirs["canonical_manifest_sha256"] == grouped["canonical_manifest_sha256"]:
+            raise Refusal("holdout already revealed: this manifest has the same members as batch %s" % s["batch_id"])
+        shared = mine & set(theirs["group_hashes"])
+        if shared:
+            raise Refusal("holdout already revealed: %d group(s) overlap the holdout of batch %s; use a fresh "
+                          "disjoint holdout" % (len(shared), s["batch_id"]))
+
+
+def check_holdout_unrevealed(facts, holdout_id, holdout_sha256, grouped, revealed):
+    """Refuse a holdout another revealed batch already showed, by id, digest or group."""
+    for s in facts["seals"]:
+        if s["batch_id"] in revealed and (holdout_id == s["holdout_id"] or holdout_sha256 == s["holdout_sha256"]):
+            raise Refusal("holdout already revealed; use a fresh disjoint holdout (batch %s confirmed on holdout %s, "
+                          "sha256 %s)" % (s["batch_id"], s["holdout_id"], s["holdout_sha256"]))
+        if s["holdout_id"] == holdout_id and s["holdout_sha256"] != holdout_sha256:
+            raise Refusal("holdout %s changed since batch %s sealed it" % (holdout_id, s["batch_id"]))
+    check_group_disjoint(grouped, facts, revealed, holdout_id)
+
+
+def check_reveal(facts, seal):
+    """Seal checks only batches revealed by then; re-run it against every OTHER revealed batch before a reveal."""
+    check_holdout_unrevealed(facts, seal["holdout_id"], seal["holdout_sha256"], seal.get("holdout_groups"),
+                             revealed_batches(facts) - {seal["batch_id"]})
+
+
 def cmd_seal(args, state):
     """seal finalists before any confirmation reveal; each reserves one of K slots"""
     campaign = Campaign(state)
@@ -512,11 +601,17 @@ def cmd_seal(args, state):
                "holdout_sha256": args.holdout_sha256, "scorer_sha256": args.scorer_sha256}
     key = args.intent_key or "seal:" + args.batch_id
     events = campaign.events()
+    facts = derived(lock, events)
+    grouped = sealed_groups(args, lock, facts)
+    if grouped:  # absent without --manifest, so earlier seals replay unchanged
+        payload["holdout_groups"] = {k: grouped[k] for k in ("canonical_manifest_sha256", "row_col", "group_col")}
+        payload["exclude_manifests"] = [e["canonical_manifest_sha256"] for e in grouped["exclude_manifests"]]
     prior = replay(events, ("seal",), key, payload)
     if prior:
         emit({"replayed": True, "event": prior})
         return 0
-    facts = derived(lock, events)
+    if not grouped and any(s.get("holdout_groups") for s in facts["seals"]):
+        raise Refusal("this campaign has sealed a group manifest; every later seal needs --manifest")
     require_clean_harness(campaign)
     if facts["halt"] == "HALTED_FENCE_VIOLATION":
         raise Refusal("campaign halted on repeat fence violations; nothing from it may be sealed")
@@ -525,13 +620,7 @@ def cmd_seal(args, state):
     remaining = facts["K"] - facts["sealed"]
     if len(finalists) > remaining:
         raise Refusal("batch of %d exceeds the %d remaining of K=%d confirmation slots" % (len(finalists), remaining, facts["K"]))
-    revealed = {b for (b, _f) in list(facts["begun"]) + list(facts["done"])}  # a begun slot may already have seen it
-    for s in facts["seals"]:
-        if s["batch_id"] in revealed and (args.holdout_id == s["holdout_id"] or args.holdout_sha256 == s["holdout_sha256"]):
-            raise Refusal("holdout already revealed; use a fresh disjoint holdout (batch %s confirmed on holdout %s, "
-                          "sha256 %s)" % (s["batch_id"], s["holdout_id"], s["holdout_sha256"]))
-        if s["holdout_id"] == args.holdout_id and s["holdout_sha256"] != args.holdout_sha256:
-            raise Refusal("holdout %s changed since batch %s sealed it" % (args.holdout_id, s["batch_id"]))
+    check_holdout_unrevealed(facts, args.holdout_id, args.holdout_sha256, grouped, revealed_batches(facts))
     k = facts["K"]
     screened = {e["record"]["commit"]: e["record"]["attempt_id"] for e in facts["attempts"]}
     record = {"batch_id": args.batch_id, "finalists": [dict(f, screened_attempt=screened.get(f["commit"])) for f in finalists],
@@ -539,6 +628,8 @@ def cmd_seal(args, state):
               "sampling_unit": lock["sampling_unit"], "claim_scope": lock["claim_scope"],
               "holdout_id": args.holdout_id, "holdout_sha256": args.holdout_sha256, "scorer_sha256": args.scorer_sha256,
               "scorer_mode": lock["scorer_mode"], "harness": lock["files"], "slots_before": facts["sealed"]}
+    if grouped:
+        record["holdout_groups"] = grouped
     events = campaign.append("seal", stamp(record, key, payload))
     emit({"event": events[-1], "remaining_slots": remaining - len(finalists)})
     return 0
@@ -638,6 +729,140 @@ def hillclimb_state_ready(hstate, lock, rails, hid, runs, check, computed):
     return initialized, decided
 
 
+def sealed_finalist(facts, batch_id, finalist_id):
+    seal = next((s for s in facts["seals"] if s["batch_id"] == batch_id), None)
+    finalist = next((f for f in (seal or {}).get("finalists", []) if f["id"] == finalist_id), None)
+    if not finalist:
+        raise Refusal("finalist %s is not in a sealed batch %s" % (finalist_id, batch_id))
+    return seal, finalist
+
+
+def receipt_list(args):
+    """[(where, receipt)] in run order: --receipts-json lists paths or objects; --receipt-dir sorts *.json by name."""
+    if args.receipt_dir:
+        try:
+            items = [n for n in sorted(os.listdir(args.receipt_dir)) if n.endswith(".json")]  # names, joined once below
+        except OSError as exc:
+            raise Refusal("cannot list --receipt-dir %s: %s" % (args.receipt_dir, exc))
+        base = os.path.abspath(args.receipt_dir)
+    else:
+        items, base = load_input(args.receipts_json, "receipts"), os.path.dirname(os.path.abspath(args.receipts_json))
+        if not isinstance(items, list):
+            raise Refusal("--receipts-json must hold a JSON list of receipt paths or objects")
+    out = []
+    for i, item in enumerate(items, 1):
+        if isinstance(item, str):
+            path = J(base, item)
+            out.append((path, load_input(path, "receipt")))
+        elif isinstance(item, dict):
+            out.append(("receipt %d" % i, item))
+        else:
+            raise Refusal("receipt %d is neither a path nor a JSON object" % i)
+    if not out:
+        raise Refusal("no scorer receipts given")
+    return out
+
+
+def prior_receipt_attempts(events, batch_id, finalist_id):
+    return {a for e in events if e["kind"] in ("confirm_begin", "confirm_bind", "confirm")
+            and (e["record"]["batch_id"], e["record"]["finalist_id"]) != (batch_id, finalist_id)
+            for a in e["record"].get("receipt_attempts") or []}
+
+
+def runs_from_receipts(receipts, lock, seal, finalist, used, scorer):
+    """Verify every receipt against the sealed batch and derive the runs; never trusts a caller's run array."""
+    want = {"batch_id": seal["batch_id"], "finalist_id": finalist["id"], "harness_sha256": harness_sha256(lock),
+            "holdout_id": seal["holdout_id"], "holdout_sha256": seal["holdout_sha256"]}
+    commits = {"A": finalist["baseline_commit"], "B": finalist["commit"]}
+    runs, attempts, replicates, scorers = [], [], set(), set()
+    for where, r in receipts:
+        if not isinstance(r, dict) or r.get("schema") != RECEIPT_SCHEMA:
+            raise Refusal("%s is not a %s object" % (where, RECEIPT_SCHEMA))
+        for field, value in want.items():
+            if r.get(field) != value:
+                raise Refusal("%s: %s %r does not match the sealed %r" % (where, field, r.get(field), value))
+        arm, attempt, replicate = r.get("arm"), r.get("attempt_id"), r.get("replicate_id")
+        if arm not in commits:
+            raise Refusal("%s: arm must be \"A\" or \"B\", got %r" % (where, arm))
+        if r.get("commit") != commits[arm]:
+            raise Refusal("%s: commit %r is not arm %s's sealed commit %r" % (where, r.get("commit"), arm, commits[arm]))
+        if not isinstance(attempt, str) or not attempt.strip():
+            raise Refusal("%s: attempt_id must be a non-empty string" % where)
+        if attempt in attempts or attempt in used:
+            raise Refusal("%s: attempt_id %r was already used; a receipt is spent once" % (where, attempt))
+        if isinstance(replicate, bool) or not isinstance(replicate, (str, int)) or replicate == "":
+            raise Refusal("%s: replicate_id must be a non-empty string or integer" % where)
+        if (arm, canonical(replicate)) in replicates:
+            raise Refusal("%s: replicate_id %r repeats on arm %s" % (where, replicate, arm))
+        errors = r.get("errors")
+        if isinstance(errors, bool) or not isinstance(errors, int) or errors < 0:
+            raise Refusal("%s: errors must be a non-negative integer" % where)
+        if scorer is not None and r.get("scorer_sha256") != scorer:
+            raise Refusal("%s: scorer_sha256 %r is not %s" % (where, r.get("scorer_sha256"), scorer))
+        attempts.append(attempt)
+        replicates.add((arm, canonical(replicate)))
+        scorers.add(r.get("scorer_sha256"))
+        runs.append({"arm": arm, "value": finite(r.get("value"), where + " value"), "errors": errors})
+    arms = [r["arm"] for r in runs]
+    if any(x == y for x, y in zip(arms, arms[1:])):
+        raise Refusal("receipts do not strictly alternate A/B in order")
+    if len(scorers) > 1:
+        raise Refusal("receipts name more than one scorer_sha256")
+    if min(arms.count("A"), arms.count("B")) < seal["runs_required"]:
+        raise Refusal("receipts give %d runs per arm; the seal requires %d" % (
+            min(arms.count("A"), arms.count("B")), seal["runs_required"]))
+    return runs, attempts
+
+
+def unit_key(text, where):
+    try:
+        return groups.normalize_id(text, "unit id", where)
+    except groups.GroupError as exc:
+        raise Refusal(str(exc))
+
+
+def deltas_from_receipts(receipts, runs, lock, seal, manifest):
+    """Per-unit B - A deltas joining both arms on unit id (mean over replicates); None without unit_scores."""
+    scores = [r.get("unit_scores") for _w, r in receipts]
+    if all(u is None for u in scores):
+        return None
+    tables = []
+    for (where, _r), u in zip(receipts, scores):
+        if not isinstance(u, dict) or not u:
+            raise Refusal("%s: unit_scores must be a non-empty object on every receipt or on none" % where)
+        table = {unit_key(k, where): finite(v, where + " unit score") for k, v in u.items()}
+        if len(table) != len(u):
+            raise Refusal("%s: unit_scores repeats a unit id after whitespace/NFC normalization" % where)
+        tables.append(table)
+    if any(set(t) != set(tables[0]) for t in tables):
+        raise Refusal("every receipt must score the same units; the A/B join would drop some")
+    sealed = seal.get("holdout_groups")
+    if manifest:  # row-keyed scores fold into their groups by the manifest the seal pinned
+        if not sealed:
+            raise Refusal("--manifest needs a batch sealed with --manifest")
+        try:
+            pairs = groups.read_manifest(manifest, sealed["row_col"], sealed["group_col"])
+        except groups.GroupError as exc:
+            raise Refusal(str(exc))
+        if groups.fingerprint(pairs, lock["group_salt"])["canonical_manifest_sha256"] != sealed["canonical_manifest_sha256"]:
+            raise Refusal("--manifest is not the manifest batch %s sealed" % seal["batch_id"])
+        rows = dict(pairs)
+        if set(tables[0]) != set(rows):
+            raise Refusal("row-keyed unit_scores must cover exactly the sealed manifest's rows")
+        folded = []
+        for t in tables:
+            by_group = {}
+            for row, value in t.items():
+                by_group.setdefault(rows[row], []).append(value)
+            folded.append({g: statistics.mean(v) for g, v in by_group.items()})
+        tables = folded
+    if sealed and {groups.salted(lock["group_salt"], g) for g in tables[0]} != set(sealed["group_hashes"]):
+        raise Refusal("unit_scores units are not exactly the sealed holdout groups (pass --manifest for row-keyed scores)")
+    arm = [r["arm"] for r in runs]
+    mean = lambda side, unit: statistics.mean(t[unit] for t, x in zip(tables, arm) if x == side)  # noqa: E731
+    return [mean("B", unit) - mean("A", unit) for unit in sorted(tables[0])]
+
+
 def cmd_confirm_promote(args, state):
     """confirm one sealed finalist through hillclimb.py; spends one slot whatever the outcome"""
     campaign = Campaign(state)
@@ -645,36 +870,70 @@ def cmd_confirm_promote(args, state):
     hstate = os.path.abspath(args.hillclimb_state_dir)
     if os.path.realpath(hstate) == os.path.realpath(state):
         raise Refusal("the hillclimb state dir must differ from the rapid state dir")
-    runs = load_input(args.runs_json, "runs")
+    sources = [x for x in (args.runs_json, args.receipts_json, args.receipt_dir) if x is not None]
+    if len(sources) != 1:
+        raise Refusal("pass exactly one of --runs-json, --receipts-json or --receipt-dir")
+    by_receipt = args.runs_json is None
+    if not by_receipt and lock.get("require_receipts"):
+        raise Refusal("this campaign was initialized with --require-receipts; pass --receipts-json or --receipt-dir")
+    if not by_receipt and (args.manifest or args.scorer_sha256):
+        raise Refusal("--manifest and --scorer-sha256 apply to scorer receipts only")
+    if by_receipt and args.paired_deltas_json:
+        raise Refusal("with receipts, paired deltas derive from their unit_scores; --paired-deltas-json is refused")
     check = load_input(args.checklist_json, "checklist")
     seen = load_input(args.guardrails_json, "guardrails") if args.guardrails_json else {}
-    deltas = load_input(args.paired_deltas_json, "paired deltas") if args.paired_deltas_json else None
+    events = campaign.events()
+    facts = derived(lock, events)
+    seal, finalist = sealed_finalist(facts, args.batch_id, args.finalist_id)
+    attempts = digests = None
+    if by_receipt:
+        scorer = seal.get("scorer_sha256")
+        if args.scorer_sha256 is not None and scorer is not None and args.scorer_sha256 != scorer:
+            raise Refusal("--scorer-sha256 differs from the scorer batch %s sealed" % args.batch_id)
+        receipts = receipt_list(args)
+        runs, attempts = runs_from_receipts(receipts, lock, seal, finalist, prior_receipt_attempts(
+            events, args.batch_id, args.finalist_id), scorer or args.scorer_sha256)
+        deltas = deltas_from_receipts(receipts, runs, lock, seal, args.manifest)
+        digests = [sha(canonical(r).encode()) for _w, r in receipts]
+    else:
+        runs = load_input(args.runs_json, "runs")
+        deltas = load_input(args.paired_deltas_json, "paired deltas") if args.paired_deltas_json else None
     a, b, deltas = record_inputs(runs, check, seen, deltas)
     payload = {"batch_id": args.batch_id, "finalist_id": args.finalist_id, "hillclimb_state_dir": hstate,
                "runs": runs, "checklist": check, "guardrails": seen, "paired_deltas": deltas}
+    if by_receipt:  # absent for --runs-json, so earlier confirmations replay unchanged
+        payload["receipts_sha256"] = digests
     key = args.intent_key or "confirm:%s/%s" % (args.batch_id, args.finalist_id)
-    events = campaign.events()
-    seal = next((s for s in derived(lock, events)["seals"] if s["batch_id"] == args.batch_id), None)
-    finalist = next((f for f in (seal or {}).get("finalists", []) if f["id"] == args.finalist_id), None)
-    if not finalist:
-        raise Refusal("finalist %s is not in a sealed batch %s" % (args.finalist_id, args.batch_id))
     hid = "%s/%s/%s" % (lock["campaign_id"], args.batch_id, args.finalist_id)  # campaign-bound hillclimb id
     done = replay(events, ("confirm",), key, payload)
     if done:
         emit({"replayed": True, "event": done})
         return 0
-    begun = replay(events, ("confirm_begin",), key, payload)
-    facts = derived(lock, events)
-    if not begun and (args.batch_id, args.finalist_id) in facts["begun"]:
+    begun = replay([e for e in events if not e["record"].get("reserved")], ("confirm_begin",), key, payload)
+    slot = facts["begun"].get((args.batch_id, args.finalist_id))
+    reserved = bool(slot and slot.get("reserved"))
+    if not begun and slot and (not reserved or (args.batch_id, args.finalist_id) in facts["done"]):
         raise Refusal("slot for %s is already spent" % hid)
-    if not begun and len(facts["begun"]) >= facts["K"]:
+    if not begun and not slot and len(facts["begun"]) >= facts["K"]:
         raise Refusal("all K=%d confirmation slots are spent" % facts["K"])
+    if not slot:
+        check_reveal(facts, seal)
+    receipt_facts = {} if not by_receipt else {"receipt_attempts": attempts, "receipts_sha256": digests,
+                                                   "harness_sha256": harness_sha256(lock)}
+    bind = {"receipt_digest": sha(canonical(receipt_facts).encode()) if by_receipt else None,
+            "hillclimb_state_dir": hstate, "payload_sha256": sha(canonical(payload).encode())}
+    prior_bind = next((e["record"] for e in events if e["kind"] == "confirm_bind"
+                  and (e["record"]["batch_id"], e["record"]["finalist_id"]) == (args.batch_id, args.finalist_id)), None)
+    if prior_bind and any(prior_bind.get(k) != v for k, v in bind.items()):
+        raise Refusal("reserved slot for %s is bound to other inputs (%s); an interrupted settlement resumes only with "
+                      "them" % (hid, ", ".join(k for k, v in bind.items() if prior_bind.get(k) != v)))
     require_clean_harness(campaign)
     k = seal["K"]
     bound = Fraction(seal["alpha"]["numerator"], seal["alpha"]["denominator"])
     paired = deltas is not None or finalist["claim_scope"] != "fixed_workload"
     if paired and deltas is None:
-        raise Refusal("claim scope %s needs --paired-deltas-json (paired-unit check)" % finalist["claim_scope"])
+        raise Refusal("claim scope %s needs %s (paired-unit check)" % (
+            finalist["claim_scope"], "unit_scores on every receipt" if by_receipt else "--paired-deltas-json"))
     rails = hillclimb_guardrails(lock, seal, paired)
     p = hc.rank_sum_p(a, b)
     n = min(len(a), len(b))
@@ -689,10 +948,14 @@ def cmd_confirm_promote(args, state):
     for name, data in (("runs", runs), ("checklist", check), ("guardrails", computed)):
         files[name] = J(work, "%s.%s.%s.json" % (args.batch_id, args.finalist_id, name))
         durable_save(files[name], data)
-    if not begun:
-        events = campaign.append("confirm_begin", stamp({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
-                                                          "hillclimb_id": hid, "hillclimb_state_dir": hstate,
-                                                          "slot": len(facts["begun"]) + 1, "K": k}, key, payload))
+    if reserved and not prior_bind:  # bind before hillclimb.py runs, so an interruption cannot rebind or lend receipts
+        events = campaign.append("confirm_bind", stamp(dict({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
+                                                             "hillclimb_id": hid}, **bind, **receipt_facts), key, payload))
+    if not begun and not slot:
+        events = campaign.append("confirm_begin", stamp(dict({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
+                                                               "hillclimb_id": hid, "hillclimb_state_dir": hstate,
+                                                               "slot": len(facts["begun"]) + 1, "K": k}, **receipt_facts),
+                                                          key, payload))
     if not initialized:  # NAME=value forms keep a leading '-' in free text from reading as a flag
         hillclimb("init", "--state-dir", hstate, "--harness", *sorted(lock["files"]), "--metric=" + lock["metric"],
                   "--direction", lock["direction"], "--min-effect", repr(lock["min_effect"]),
@@ -718,10 +981,85 @@ def cmd_confirm_promote(args, state):
                     "independent_check": independent, "rank_sum_p_exact": frac(p), "alpha": seal["alpha"], "K": k,
                     "runs_per_arm": n, "runs_required": seal["runs_required"],
                     "paired_unit_p_exact": frac(pp) if paired else None, "paired_method": method,
-                    "commit": finalist["commit"], "baseline_commit": finalist["baseline_commit"]}, key, payload)
+                    "commit": finalist["commit"], "baseline_commit": finalist["baseline_commit"],
+                    "reserved_slot": reserved, **receipt_facts}, key, payload)
     events = campaign.append("confirm", record)
     emit({"event": events[-1]})
     return 2 if verdict == "keep" and not independent else 0
+
+
+def cmd_reserve_confirm(args, state):
+    """spend a confirmation slot (confirm_begin) before the scorer may see the holdout"""
+    campaign = Campaign(state)
+    lock = campaign.lock
+    payload = {"batch_id": args.batch_id, "finalist_id": args.finalist_id}
+    key = args.intent_key or "reserve:%s/%s" % (args.batch_id, args.finalist_id)
+    events = campaign.events()
+    facts = derived(lock, events)
+    seal, finalist = sealed_finalist(facts, args.batch_id, args.finalist_id)
+    prior = replay([e for e in events if e["record"].get("reserved")], ("confirm_begin",), key, payload)
+    if not prior:
+        hid = "%s/%s/%s" % (lock["campaign_id"], args.batch_id, args.finalist_id)
+        if (args.batch_id, args.finalist_id) in facts["begun"]:
+            raise Refusal("slot for %s is already spent" % hid)
+        if len(facts["begun"]) >= facts["K"]:
+            raise Refusal("all K=%d confirmation slots are spent" % facts["K"])
+        check_reveal(facts, seal)
+        require_clean_harness(campaign)
+        prior = campaign.append("confirm_begin", stamp({
+            "batch_id": args.batch_id, "finalist_id": args.finalist_id, "hillclimb_id": hid, "hillclimb_state_dir": None,
+            "slot": len(facts["begun"]) + 1, "K": seal["K"], "reserved": True}, key, payload))[-1]
+    emit({"event": prior, "receipt": {"schema": RECEIPT_SCHEMA, "batch_id": args.batch_id, "finalist_id": args.finalist_id,
+                                      "harness_sha256": harness_sha256(lock), "holdout_id": seal["holdout_id"],
+                                      "holdout_sha256": seal["holdout_sha256"], "scorer_sha256": seal["scorer_sha256"],
+                                      "commit": {"A": finalist["baseline_commit"], "B": finalist["commit"]}}})
+    return 0
+
+
+def keep_rate(n, k, effect, trials, seed, min_effect):
+    """Share of seeded Gaussian trials (unit sigma) where hillclimb.screen keeps and p < 1/(20K)."""
+    rng, bound, kept = random.Random(seed), float(alpha(k)), 0
+    for _ in range(trials):
+        a, b = [rng.gauss(0, 1) for _ in range(n)], [rng.gauss(effect, 1) for _ in range(n)]
+        runs = [{"arm": arm, "value": v} for pair in zip(a, b) for arm, v in zip("AB", pair)]
+        verdict, _why, stats = hc.screen(runs, "higher", min_effect, [], {}, 0)
+        kept += verdict == "keep" and stats["rank_sum_p"] < bound and n >= n_min(k)  # the reserved rails
+    return kept / trials
+
+
+def cmd_power_check(args):
+    """advisory: estimated confirm keep-rate per effect size under the untouched screen rule"""
+    k, needed = args.confirm_slots, n_min(args.confirm_slots)
+    n = needed if args.runs_per_arm is None else args.runs_per_arm
+    if not needed <= n <= hc.EXACT_MAX_N // 2:
+        raise Refusal("--runs-per-arm must lie in n_min(K=%d) = %d .. %d" % (k, needed, hc.EXACT_MAX_N // 2))
+    if args.trials > POWER_TRIALS_MAX:
+        raise Refusal("--trials is capped at %d" % POWER_TRIALS_MAX)
+    try:
+        effects = [positive_float(x) for text in args.effect_sigma or ["1.5,2.0,3.0"] for x in text.split(",")]
+    except ValueError:
+        raise Refusal("--effect-sigma takes positive numbers, repeatable or comma-separated")
+    rows, notes = [], []
+    for d in effects:
+        row = {"effect_sigma": d, "keep_rate": keep_rate(n, k, d, args.trials, args.seed, args.min_effect_sigma)}
+        if n > needed:
+            row["keep_rate_at_n_min"] = keep_rate(needed, k, d, args.trials, args.seed, args.min_effect_sigma)
+            if row["keep_rate"] < row["keep_rate_at_n_min"]:
+                notes.append("at %g sigma, %d runs per arm keep less often than n_min(K) = %d: the baseline-range guard "
+                             "gain > max(A) - min(A) widens with n" % (d, n, needed))
+        rows.append(row)
+    report = {"advisory": True, "K": k, "alpha": frac(alpha(k)), "n_min": needed, "runs_per_arm": n,
+              "trials": args.trials, "seed": args.seed, "min_effect_sigma": args.min_effect_sigma, "results": rows,
+              "notes": notes, "rule": "hillclimb.screen keep (median gain >= min_effect and > max(A) - min(A), "
+                                      "rank-sum p < 0.05, no errors) and rank-sum p < 1/(20K)"}
+    if args.json:
+        emit(report)
+    else:
+        print("\n".join(["advisory power pre-flight: K=%d alpha=1/%d n_min=%d runs_per_arm=%d trials=%d seed=%d" % (
+            k, 20 * k, needed, n, args.trials, args.seed)] + ["  %g sigma: keep-rate %.3f%s" % (
+                r["effect_sigma"], r["keep_rate"], " (%.3f at n_min)" % r["keep_rate_at_n_min"]
+                if "keep_rate_at_n_min" in r else "") for r in rows] + ["  note: " + x for x in notes]))
+    return 0
 
 
 def summary_of(campaign):
@@ -740,6 +1078,7 @@ def summary_of(campaign):
                       "best_so_far": r.get("best_so_far"), "status": status})
     counts = {s: sum(c["status"] == s for c in curve) for s in MEASURED + ("fence_violation", "crash")}
     return {"schema": SCHEMA, "problems": problems + campaign.drift(), "metric": lock["metric"],
+            "harness_sha256": harness_sha256(lock), "require_receipts": bool(lock.get("require_receipts")),
             "direction": lock["direction"], "attempts": len(facts["attempts"]), "counts": counts,
             "halt": facts["halt"], "crash_streak": facts["streak"], "best_candidate": best, "progress": curve,
             "remaining_attempts": lock["max_attempts"] - len(facts["attempts"]),
@@ -806,7 +1145,8 @@ def main(argv=None):
          ("--scorer-mode", dict(default="two_process_frozen", choices=("two_process_frozen",))),
          ("--scorer-boundary", dict(default="same_uid_boundary", choices=("same_uid_boundary", "container_ro"))),
          ("--guardrail", dict(type=hc.guardrail, action="append", default=[], help="NAME:op:threshold")),
-         ("--repo-dir", {}), ("--base-commit", {}), key),
+         ("--repo-dir", {}), ("--base-commit", {}), ("--group-salt-hex", {"help": "salt for group digests (default random)"}),
+         ("--require-receipts", dict(action="store_true", help="confirm-promote refuses --runs-json")), key),
         (cmd_check_fence, "check-fence", ("--repo-dir", req), ("--base-commit", {})),
         (cmd_record_screen, "record-screen", ("--attempt-id", req), ("--commit", req), ("--value", dict(req, type=float)),
          ("--duration-s", dict(req, type=float)), ("--repo-dir", {}), ("--base-commit", {}),
@@ -814,10 +1154,14 @@ def main(argv=None):
         (cmd_record_crash, "record-crash", ("--attempt-id", req), ("--commit", req), ("--reason", req),
          ("--traceback-summary", {}), key),
         (cmd_seal, "seal", ("--batch-id", req), ("--finalists-json", req), ("--holdout-id", req),
-         ("--holdout-sha256", req), ("--scorer-sha256", {}), key),
+         ("--holdout-sha256", req), ("--scorer-sha256", {}), ("--manifest", {"help": "TSV, CSV or JSONL row -> group map"}),
+         ("--row-col", dict(default="row_id")), ("--group-col", dict(default="group_id")),
+         ("--exclude-manifest", dict(action="append", default=[], help="train/dev manifest; groups must be disjoint")), key),
+        (cmd_reserve_confirm, "reserve-confirm", ("--batch-id", req), ("--finalist-id", req), key),
         (cmd_confirm_promote, "confirm-promote", ("--batch-id", req), ("--finalist-id", req),
-         ("--hillclimb-state-dir", req), ("--runs-json", req), ("--checklist-json", req), ("--guardrails-json", {}),
-         ("--paired-deltas-json", {}), key),
+         ("--hillclimb-state-dir", req), ("--runs-json", {}), ("--receipts-json", {}), ("--receipt-dir", {}),
+         ("--scorer-sha256", {}), ("--manifest", {"help": "fold row-keyed unit_scores into the sealed groups"}),
+         ("--checklist-json", req), ("--guardrails-json", {}), ("--paired-deltas-json", {}), key),
         (cmd_summary, "summary", ("--json", dict(action="store_true"))),
         (cmd_verify, "verify"), (cmd_recover, "recover"))
     for func, name, *options in commands:
@@ -825,7 +1169,20 @@ def main(argv=None):
         command.set_defaults(func=func)
         for flag, kwargs in [("--state-dir", req)] + list(options):
             command.add_argument(flag, **kwargs)
+    power = sub.add_parser("power-check", help=cmd_power_check.__doc__)
+    power.set_defaults(func=cmd_power_check)
+    for flag, kwargs in (("--confirm-slots", dict(type=positive_int, default=5)), ("--runs-per-arm", dict(type=positive_int)),
+                         ("--effect-sigma", dict(action="append", help="repeatable or comma-separated; default 1.5,2.0,3.0")),
+                         ("--trials", dict(type=positive_int, default=1000)), ("--seed", dict(type=int, default=42)),
+                         ("--min-effect-sigma", dict(type=hc.effect, default=0.0)), ("--json", dict(action="store_true"))):
+        power.add_argument(flag, **kwargs)
     args = parser.parse_args(argv)
+    try:
+        if args.func is cmd_power_check:
+            return cmd_power_check(args)
+    except Refusal as exc:
+        print("refused: %s" % exc, file=sys.stderr)
+        return 2
     state, init = args.state_dir, args.func is cmd_init
     try:
         if hc.worktree_of(state):

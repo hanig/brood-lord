@@ -8,7 +8,7 @@ confirmation results never feed back into screen state.
 
 | File | Written | Holds |
 | --- | --- | --- |
-| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit as a 40-hex SHA |
+| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit as a 40-hex SHA, `group_salt`, `require_receipts` |
 | `screen.jsonl` | append-only | one event per line: `screen`, `crash`, `halt`, `seal`, `confirm_begin`, `confirm`, `slots_raised` |
 | `screen.state.json` | after each append | `[size, sha256]` of `screen.jsonl` |
 | `decision.tsv` (hillclimb state dir) | by `hillclimb.py` only | v1 rows, written during `confirm-promote` |
@@ -29,7 +29,7 @@ path) and one `flock` on `.lock` serializes writers.
 ## Idempotent transitions
 
 Every mutating command takes `--intent-key` (defaults: `screen:<attempt>`,
-`crash:<attempt>`, `seal:<batch>`, `confirm:<batch>/<finalist>`). The event stores the
+`crash:<attempt>`, `seal:<batch>`, `reserve:<batch>/<finalist>`, `confirm:<batch>/<finalist>`). The event stores the
 key and the SHA-256 of the canonical inputs. Replaying the same key and inputs prints
 the stored event and changes nothing; the same key with other inputs exits 2.
 
@@ -88,6 +88,64 @@ different digest, and once a confirmation has begun on any batch sealed with tha
 holdout id or digest: the result may be revealed, so a new batch needs a fresh disjoint
 holdout.
 
+## Group-aware holdouts
+
+A holdout id and file digest say nothing about members: a renamed, reordered or
+subset copy of a revealed holdout has a new digest. `seal --manifest PATH` reads the
+manifest itself (`.tsv`, `.csv` or `.jsonl`; columns `--row-col`, default `row_id`,
+and `--group-col`, default `group_id`, naming the independent unit: donor, patient,
+cohort, cluster). It refuses an empty manifest, a missing column, a blank id or a
+repeated row id. Ids are compared after stripping surrounding whitespace and Unicode
+NFC, which can only match more. Each group id is stored as
+`sha256(group_salt + "\0" + group_id)` with `group_salt` frozen in
+`campaign.lock.json` at `init` (random, or `--group-salt-hex`), next to a salted,
+order-independent `canonical_manifest_sha256` over the sorted `(row_id, group_id)`
+pairs, `group_count` and `row_count`; raw ids never reach `screen.jsonl`. The salt
+sits in the lock, so this is pseudonymization against a ledger reader, not
+anonymization.
+
+The seal refuses when any group also appears in a `--exclude-manifest` (repeatable;
+train/dev) or in the holdout of any batch with a `confirm_begin` or `confirm` event, or
+when its canonical digest matches one, and a manifest seal refuses once a batch
+without one is revealed (disjointness cannot be established). Finalists of one batch
+share its holdout, and an unrevealed batch may share groups with another, but
+`reserve-confirm` and `confirm-promote` re-run these holdout checks against every other
+revealed batch before spending a slot, so only one of them can ever be revealed.
+Once one seal carries a manifest, every later seal must; a lock written before group
+sealing has no salt and refuses `--manifest`. Non-claim: a manifest that relabels the same subjects under new group
+ids is not detected; group ids must be stable identifiers.
+
+## Reservation and scorer receipts
+
+`reserve-confirm --batch-id B --finalist-id F` appends a `confirm_begin` marked
+`reserved` (the slot is spent and the holdout counts as revealed from here) before any
+private holdout input goes to the scorer, and prints the fields a receipt must carry.
+`confirm-promote` then settles that slot under any intent key, first appending a
+`confirm_bind` (receipt digest, attempt ids, hillclimb state dir, input digest) before
+`hillclimb.py` runs: an interrupted settlement resumes only with identical inputs, and
+the bound attempt ids count as spent. Without a reservation it reserves and settles in
+one call as before.
+
+`init --require-receipts` makes `confirm-promote` refuse `--runs-json`. Either way,
+`--receipts-json PATH` (a JSON list of receipt objects or paths relative to the list)
+or `--receipt-dir DIR` (`*.json` sorted by name) replaces it. Each receipt is an object
+with `schema: "brood_scorer_receipt.v1"`, `attempt_id`, `batch_id`, `finalist_id`,
+`arm` (`A` or `B`), `replicate_id` (unique per arm), `commit` (the finalist's
+`baseline_commit` for A, `commit` for B), `harness_sha256` (SHA-256 of the canonical
+`files` map in the lock; `init`, `summary` and `reserve-confirm` print it),
+`holdout_id`, `holdout_sha256`, finite `value`, integer `errors >= 0`, optional
+`scorer_sha256` (required to match the sealed one or `--scorer-sha256`) and optional
+`unit_scores` (`{unit_id: number}`). Before any slot is spent the receipts must match
+the sealed batch on every field, alternate A/B in order, give at least the runs the
+seal requires per arm and use attempt ids never used by another confirmation. `runs`
+are derived from them; `--paired-deltas-json` is refused. When every receipt carries
+`unit_scores` over the same units, each unit's delta is the mean B score minus the mean
+A score over replicates. For a batch sealed with a manifest, the units must be exactly
+the sealed groups; row-keyed scores need `--manifest` (the sealed one, checked by
+digest) and fold into group means first, so the paired unit is the group, not the row.
+Non-claim: receipts bind identity, not first use; a same-UID caller can score
+repeatedly and submit one receipt set.
+
 Batch and finalist ids match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `confirm-promote`
 runs one sealed finalist. It first refuses anything `hillclimb.py` would refuse later:
 malformed inputs, a hillclimb state dir inside a Git worktree or not creatable and
@@ -130,6 +188,18 @@ models or tasks) needs `--paired-deltas-json`: one baseline-to-candidate delta p
 paired unit. The paired-unit p is an exact sign-flip permutation for up to 16 nonzero
 deltas and an exact sign test above; zero deltas are dropped. Eight or more units all
 in one direction are needed to reach `1/(20K)` at `K = 5`.
+
+## Power pre-flight
+
+`power-check [--confirm-slots K] [--runs-per-arm N] [--effect-sigma D,...] [--trials T]
+[--seed S] [--min-effect-sigma E] [--json]` needs no state dir and writes nothing. For
+each effect size it draws `T` (default 1000, at most 20000) trials of `N` unit-sigma
+Gaussian runs per arm from `random.Random(S)`, applies the untouched `hillclimb.screen`
+(gain `>= E` and `> max(A) - min(A)`, rank-sum `p < 0.05`) plus `p < 1/(20K)`, and
+reports the keep-rate. `N` defaults to `n_min(K)` and must lie in `n_min(K)..30`. Above
+`n_min(K)` it also reports the rate at `n_min(K)` and adds a note when more runs keep
+less often: the baseline-range guard widens with `N`. It is an estimate under a
+Gaussian model, not a guarantee.
 
 ## Before the first screen
 
