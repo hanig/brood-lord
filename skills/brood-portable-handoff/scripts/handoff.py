@@ -545,7 +545,9 @@ def load_capture_manifests(paths):
 def attach_digests(ptr, index, hash_artifacts, limit_bytes, cache):
     """Record digests on one pointer: from a manifest (stat only, no payload
     read) or, with --hash-artifacts, by hashing files up to limit_bytes.
-    Raises ValueError when a manifest describes bytes other than these."""
+    Raises ValueError when a manifest describes bytes other than these, or
+    covers only some of a directory's files: digests of A say nothing about
+    B, so a partial manifest could never honestly verify the directory."""
     if not ptr.get("exists") or not ptr.get("path"):
         return
     path = ptr["path"]
@@ -557,11 +559,21 @@ def attach_digests(ptr, index, hash_artifacts, limit_bytes, cache):
             try:
                 size = os.stat(e["path"]).st_size
             except OSError as err:
-                raise ValueError(f"{e['path']} is in the manifest but not "
-                                 f"here ({err})")
+                raise ValueError(f"MANIFEST_STALE: {e['path']} is in the "
+                                 f"manifest but not here ({err})")
             if size != e["size"]:
-                raise ValueError(f"{e['path']} is {size} bytes, the manifest "
-                                 f"says {e['size']}")
+                raise ValueError(f"MANIFEST_STALE: {e['path']} is {size} "
+                                 f"bytes, the manifest says {e['size']}")
+        try:
+            uncovered = sorted(set(walk_files(path))
+                               - {e["path"] for e in covered})
+        except (OSError, ValueError) as err:
+            raise ValueError(f"MANIFEST_INCOMPLETE: cannot list {path} to "
+                             f"check the manifest covers it ({err})")
+        if uncovered:
+            raise ValueError(f"MANIFEST_INCOMPLETE: {path}: {len(uncovered)} "
+                             f"file(s) are in no --manifest, e.g. "
+                             f"{uncovered[0]}")
         entries, source = covered, "manifest"
     elif hash_artifacts:
         try:
@@ -642,6 +654,16 @@ def verify_artifact(rd, ptr, path, size_drifted, args, drift, elsewhere,
         rec["status"] = "digest_recorded_unverified"
         return rec
     changed, unreadable = [], []
+    # Every file the artifact holds now must be one whose bytes were recorded:
+    # a file the digests do not cover is unverified content, never clean.
+    # Compared relative to the directory, so --base re-rooting cannot skew it.
+    if os.path.isdir(path):
+        recorded = {os.path.relpath(d["path"], ptr["path"]) for d in digests}
+        try:
+            changed += [f"{f} has no recorded digest" for f in walk_files(path)
+                        if os.path.relpath(f, path) not in recorded]
+        except (OSError, ValueError) as e:
+            unreadable.append(f"{path}: cannot list it: {e}")
     for d in digests:
         here = rebase_path(d["path"], args.base)
         try:
@@ -813,8 +835,8 @@ def cmd_capture(args):
             try:
                 attach_digests(ptr, index, args.hash_artifacts, limit, cache)
             except ValueError as e:
-                usage_error(f"MANIFEST_STALE: {e}. Regenerate it with "
-                            f"`hash-manifest` where the bytes live")
+                usage_error(f"{e}. Regenerate it with `hash-manifest` over "
+                            f"the whole artifact, where the bytes live")
     used = {d["path"] for c in captured for ptr in c["pointers"]
             if ptr.get("digest_source") == "manifest"
             for d in ptr.get("digests") or []}

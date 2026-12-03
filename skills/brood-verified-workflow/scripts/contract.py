@@ -2093,7 +2093,9 @@ def calibrate_predicate(pred, fixture_dir):
     tail = (err or out)[-200:]
     if rc == 0:
         return "pass", f"rc=0 {tail}".rstrip()
-    if rc == 1 and TRACEBACK_MARK not in (err or ""):
+    # A verifier run as `... 2>&1` puts its traceback on stdout, so look in
+    # both streams: a crash must never pass for a clean rejection.
+    if rc == 1 and not any(TRACEBACK_MARK in (s or "") for s in (out, err)):
         return "reject", f"rc=1 {tail}".rstrip()
     why = ("raised a Python traceback" if rc == 1 else
            "killed by a signal" if rc < 0 or rc >= 128 else

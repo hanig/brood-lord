@@ -201,6 +201,15 @@ class TestCrashIsNotRejection(Base):
         bad = self.assert_crash_fails(py_predicate(CRASHER), "wrong")
         self.assertIn("traceback", bad["predicates"][0]["detail"])
 
+    def test_python_traceback_on_stdout_is_a_crash(self):
+        # `2>&1` moves the traceback to stdout and leaves stderr empty; the
+        # exit is still 1, and it is still a crash, not a rejection.
+        pred = py_predicate(CRASHER)
+        pred["run"] += " 2>&1"
+        bad = self.assert_crash_fails(pred, "wrong")
+        self.assertIn("traceback", bad["predicates"][0]["detail"])
+        self.assertIn("rc=1", bad["predicates"][0]["detail"])
+
     def test_python_traceback_on_empty_output_is_a_crash(self):
         self.assert_crash_fails(py_predicate(CRASHER), "empty")
 

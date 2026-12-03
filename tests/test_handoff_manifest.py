@@ -310,5 +310,64 @@ class TestEqualLengthOverwrite(Base):
         self.assertEqual(code, MALFORMED)
 
 
+class TestPartialDirectoryManifest(Base):
+    """A manifest naming A says nothing about B. A directory holding A and B
+    must never verify on A's digest alone."""
+
+    def setUp(self):
+        super().setUp()
+        (self.ckpt / "shard2.bin").unlink()
+        self.a, self.b = self.ckpt / "shard0.bin", self.ckpt / "shard1.bin"
+
+    def test_capture_refuses_a_manifest_missing_a_directory_file(self):
+        self.hash_manifest(self.out, self.a)
+        with payload_reads_forbidden():
+            _, _, err = self.capture("--manifest", self.manifest, expect=USAGE)
+        self.assertIn("MANIFEST_INCOMPLETE", err)
+        self.assertIn(str(self.b.resolve()), err)
+        self.assertFalse(self.hf.exists())
+
+    def test_uncovered_equal_length_overwrite_is_never_verified(self):
+        # A handoff carrying A's digest only, as the previous capture wrote
+        # one: resume must not let it vouch for B.
+        self.hash_manifest()
+        self.capture("--manifest", self.manifest)
+        h = json.loads(self.hf.read_text())
+        for ptr in h["runs"][0]["pointers"]:
+            if ptr.get("is_dir"):
+                ptr["digests"] = [d for d in ptr["digests"]
+                                  if d["path"] == str(self.a.resolve())]
+                ptr["digest_coverage"] = "1/2"
+        self.hf.write_text(json.dumps(h))
+        self.overwrite_same_length(self.b)
+
+        code, report = self.resume("--verify-hashes")
+        self.assertEqual(code, DRIFTED)
+        self.assertNotEqual(report["state"], "HANDOFF_CLEAN")
+        self.assertEqual(self.status(report, self.ckpt), "CONTENT_DRIFT")
+        self.assertTrue(any(str(self.b.resolve()) in m and "no recorded digest"
+                            in m for m in report["mismatches"]))
+        self.assertEqual(self.status(report, self.out), "bytes_verified")
+
+    def test_a_file_added_after_capture_is_content_drift(self):
+        self.capture("--hash-artifacts")
+        (self.ckpt / "extra.bin").write_bytes(b"")   # size unchanged
+        code, report = self.resume()
+        self.assertEqual(code, CLEAN, "size-only resume cannot see this")
+        code, report = self.resume("--verify-hashes")
+        self.assertEqual(code, DRIFTED)
+        self.assertEqual(self.status(report, self.ckpt), "CONTENT_DRIFT")
+
+    def test_directory_check_survives_base_rebasing(self):
+        self.capture("--hash-artifacts")
+        moved = self.tmp / "moved"
+        shutil.move(str(self.work), str(moved / "work"))
+        shutil.move(str(self.run_dir), str(moved / "run"))
+        code, report = self.resume("--verify-hashes", "--base", moved)
+        self.assertEqual(code, CLEAN, json.dumps(report, indent=1))
+        self.assertEqual(
+            {a["status"] for a in report["artifacts"]}, {"bytes_verified"})
+
+
 if __name__ == "__main__":
     unittest.main()

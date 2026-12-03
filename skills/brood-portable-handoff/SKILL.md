@@ -88,8 +88,9 @@ python3 "$H" resume handoff.json --verify-hashes [--json]
 `relpath`, size and SHA-256, plus `manifest_body_sha256` over the sorted
 entries. `capture --manifest` checks that body digest and stats each listed
 file, but never opens a payload; an edited manifest is refused as
-`MANIFEST_INVALID`, and one whose sizes disagree with the disk as
-`MANIFEST_STALE`. `--hash-artifacts` hashes declared artifacts directly,
+`MANIFEST_INVALID`, one whose sizes disagree with the disk as
+`MANIFEST_STALE`, and one that lists only some files of a declared directory
+as `MANIFEST_INCOMPLETE`. `--hash-artifacts` hashes declared artifacts directly,
 skipping files above `--hash-limit-mb` (default 256).
 
 `resume` reports a status per artifact once any digest is in play:
@@ -99,7 +100,7 @@ skipping files above `--hash-limit-mb` (default 256).
 | `size_path_match` | path and size match; no digest recorded |
 | `digest_recorded_unverified` | a digest is recorded; bytes were not re-read |
 | `bytes_verified` | `--verify-hashes` re-read the bytes and they match |
-| `CONTENT_DRIFT` | `--verify-hashes` found different bytes, even at equal size |
+| `CONTENT_DRIFT` | `--verify-hashes` found different bytes, even at equal size, or a directory file with no recorded digest |
 
 `CONTENT_DRIFT` makes the verdict `HANDOFF_DRIFTED`. So does a recorded
 manifest that is reachable but no longer valid or no longer the one captured
