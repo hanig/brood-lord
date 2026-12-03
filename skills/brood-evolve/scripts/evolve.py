@@ -150,6 +150,8 @@ def h_plan(st, cfg, inp):
     enabled = [a for a in cfg["arms"] if a["enabled"]]
     stats = {k: tuple(v) for k, v in st["arms"].items()}
     taken, planned = set(), {}
+    slices = {k: n["slice_scores"] for k, n in nodes.items() if n.get("slice_scores")}
+    direction = cfg["objective"]["direction"]
     for k in range(min(batch, max(room, 0))):
         rng = P.rng_for(cfg["seed"], gen, k)
         island = st["slots_issued"] % len(st["islands"])
@@ -166,23 +168,31 @@ def h_plan(st, cfg, inp):
             isl = st["islands"][island]
             pool = sorted(m for m in isl["members"] if nodes[m]["eligible"] and m not in taken)
             parent, how = P.select_parent(rng, pool, z, offspring,
-                                          sorted(set(isl["cells"].values())), cfg["parent_selector"])
+                                          sorted(set(isl["cells"].values())), cfg["parent_selector"],
+                                          slices, direction)
             action = "improve" if parent else "draft"
-        insp = []
+        insp, pair = [], None
         if action == "improve":
             peers = [m for m in st["islands"][island]["members"]
                      if nodes[m]["eligible"] and m != parent]
             insp = sorted(set(peers), key=lambda m: (-nodes[m]["fitness"], m))[:cfg["inspirations"]]
+            if any(a["style"] == "merge" for a in enabled):
+                pair = P.complementary_pair({m: nodes[m] for m in pool}, direction)
         try:
-            arm = P.select_arm(enabled, stats, planned, cfg["arm_ucb_c"], insp)
+            arm = P.select_arm(enabled, stats, planned, cfg["arm_ucb_c"], insp, bool(pair))
         except ValueError as exc:
             raise Refusal(str(exc))
+        merge = pair and [a["style"] for a in enabled if a["arm_id"] == arm][0] == "merge"
+        if merge:  # Pareto-complementary parents: the fitter builds, the other is the partner
+            parent, insp, how = pair[0], [pair[1]], "merge"
         sid = "g%ds%d" % (gen, k)
         slot = {"slot": sid, "action": action, "parent_id": parent, "island": island,
                 "arm_id": arm, "route": [a["route"] for a in enabled if a["arm_id"] == arm][0],
                 "inspiration_ids": insp, "how": how or "draft",
                 "hints": list(st["hints"].get(parent, [])) if action == "improve" else [],
                 "node_id": None}
+        if merge:
+            slot["merge_partner"] = pair[1]
         if parent:
             taken.add(parent)
             p = nodes[parent]
@@ -349,6 +359,13 @@ def h_eval(st, cfg, inp):
     result = inp["status"]
     if result not in P.EVAL_RESULTS:
         raise Refusal("status must be one of " + ", ".join(P.EVAL_RESULTS))
+    diagnostics = inp.get("diagnostics")
+    if diagnostics is not None:  # advisory; an absent key keeps a legacy node unchanged
+        try:
+            P.check_diagnostics(diagnostics, lambda v: len(canon(v)))
+        except ValueError as exc:
+            raise Refusal(str(exc))
+        node["diagnostics"] = diagnostics
     metrics, behavior = inp.get("metrics") or {}, inp.get("behavior") or {}
     node.update(metrics=metrics, behavior=behavior, tamper=bool(inp.get("tamper")))
     reason = None
@@ -359,6 +376,8 @@ def h_eval(st, cfg, inp):
             if not P.finite(metrics.get(obj["metric"])):
                 raise ValueError("objective %s is not a finite number" % obj["metric"])
             node["cell"] = P.cell_of(cfg["descriptors"], behavior)
+            if inp.get("slice_scores") is not None:
+                node["slice_scores"] = P.check_slice_scores(inp["slice_scores"])
         except ValueError as exc:
             result, reason = "INVALID_EVAL", str(exc)
     path, parent = ["EVALUATING", result], nodes.get(node["parent_id"])
@@ -715,6 +734,12 @@ def eval_input(data):
     if not isinstance(out["status"], str) or any(
             out[k] is not None and not isinstance(out[k], dict) for k in ("metrics", "behavior")):
         raise Refusal("eval needs a string status; metrics and behavior must be JSON objects")
+    # Optional keys are added only when given, so a legacy payload keeps its intent digest.
+    for key in ("diagnostics", "slice_scores"):
+        if data.get(key) is not None:
+            out[key] = data[key]
+    if out.get("slice_scores") is not None and not isinstance(out["slice_scores"], dict):
+        raise Refusal("slice_scores must be a JSON object of {slice: number}")
     return out
 
 
