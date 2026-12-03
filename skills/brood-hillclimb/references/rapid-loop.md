@@ -106,10 +106,13 @@ anonymization.
 
 The seal refuses when any group also appears in a `--exclude-manifest` (repeatable;
 train/dev) or in the holdout of any batch with a `confirm_begin` or `confirm` event, or
-when its canonical digest matches one. Finalists of one batch share its holdout, and
-an unrevealed batch may share groups with another. Once one seal carries a manifest,
-every later seal must; a lock written before group sealing has no salt and refuses
-`--manifest`. Non-claim: a manifest that relabels the same subjects under new group
+when its canonical digest matches one, and a manifest seal refuses once a batch
+without one is revealed (disjointness cannot be established). Finalists of one batch
+share its holdout, and an unrevealed batch may share groups with another, but
+`reserve-confirm` and `confirm-promote` re-run these holdout checks against every other
+revealed batch before spending a slot, so only one of them can ever be revealed.
+Once one seal carries a manifest, every later seal must; a lock written before group
+sealing has no salt and refuses `--manifest`. Non-claim: a manifest that relabels the same subjects under new group
 ids is not detected; group ids must be stable identifiers.
 
 ## Reservation and scorer receipts
@@ -117,8 +120,11 @@ ids is not detected; group ids must be stable identifiers.
 `reserve-confirm --batch-id B --finalist-id F` appends a `confirm_begin` marked
 `reserved` (the slot is spent and the holdout counts as revealed from here) before any
 private holdout input goes to the scorer, and prints the fields a receipt must carry.
-`confirm-promote` then settles that slot under any intent key; without a reservation it
-reserves and settles in one call as before.
+`confirm-promote` then settles that slot under any intent key, first appending a
+`confirm_bind` (receipt digest, attempt ids, hillclimb state dir, input digest) before
+`hillclimb.py` runs: an interrupted settlement resumes only with identical inputs, and
+the bound attempt ids count as spent. Without a reservation it reserves and settles in
+one call as before.
 
 `init --require-receipts` makes `confirm-promote` refuse `--runs-json`. Either way,
 `--receipts-json PATH` (a JSON list of receipt objects or paths relative to the list)

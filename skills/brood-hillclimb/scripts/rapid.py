@@ -539,18 +539,27 @@ def sealed_groups(args, lock, facts):
                                    for _path, e in excluded])
 
 
+def revealed_batches(facts):
+    """Batches with a confirm_begin or confirm event: a begun slot may already have seen the holdout."""
+    return {b for (b, _f) in list(facts["begun"]) + list(facts["done"])}
+
+
 def check_group_disjoint(grouped, facts, revealed, holdout_id):
-    """Refuse a holdout sharing any group with a revealed batch, whatever its id, file, order or subset."""
-    if not grouped:
-        return
-    mine = set(grouped["group_hashes"])
+    """Refuse a holdout sharing any group with a revealed batch, whatever its id, file, order or subset.
+
+    A revealed batch on the other side of the manifest line leaves disjointness unestablished, so it refuses too."""
+    mine = set(grouped["group_hashes"]) if grouped else set()
     for s in facts["seals"]:
         theirs = s.get("holdout_groups")
-        if not theirs:
-            continue
-        if s["holdout_id"] == holdout_id and theirs["canonical_manifest_sha256"] != grouped["canonical_manifest_sha256"]:
+        if grouped and theirs and s["holdout_id"] == holdout_id \
+                and theirs["canonical_manifest_sha256"] != grouped["canonical_manifest_sha256"]:
             raise Refusal("holdout %s membership changed since batch %s sealed it" % (holdout_id, s["batch_id"]))
         if s["batch_id"] not in revealed:
+            continue
+        if bool(theirs) != bool(grouped):
+            raise Refusal("holdout disjointness cannot be established: batch %s was revealed %s a group manifest" % (
+                s["batch_id"], "without" if grouped else "with"))
+        if not grouped:
             continue
         if theirs["canonical_manifest_sha256"] == grouped["canonical_manifest_sha256"]:
             raise Refusal("holdout already revealed: this manifest has the same members as batch %s" % s["batch_id"])
@@ -558,6 +567,23 @@ def check_group_disjoint(grouped, facts, revealed, holdout_id):
         if shared:
             raise Refusal("holdout already revealed: %d group(s) overlap the holdout of batch %s; use a fresh "
                           "disjoint holdout" % (len(shared), s["batch_id"]))
+
+
+def check_holdout_unrevealed(facts, holdout_id, holdout_sha256, grouped, revealed):
+    """Refuse a holdout another revealed batch already showed, by id, digest or group."""
+    for s in facts["seals"]:
+        if s["batch_id"] in revealed and (holdout_id == s["holdout_id"] or holdout_sha256 == s["holdout_sha256"]):
+            raise Refusal("holdout already revealed; use a fresh disjoint holdout (batch %s confirmed on holdout %s, "
+                          "sha256 %s)" % (s["batch_id"], s["holdout_id"], s["holdout_sha256"]))
+        if s["holdout_id"] == holdout_id and s["holdout_sha256"] != holdout_sha256:
+            raise Refusal("holdout %s changed since batch %s sealed it" % (holdout_id, s["batch_id"]))
+    check_group_disjoint(grouped, facts, revealed, holdout_id)
+
+
+def check_reveal(facts, seal):
+    """Seal checks only batches revealed by then; re-run it against every OTHER revealed batch before a reveal."""
+    check_holdout_unrevealed(facts, seal["holdout_id"], seal["holdout_sha256"], seal.get("holdout_groups"),
+                             revealed_batches(facts) - {seal["batch_id"]})
 
 
 def cmd_seal(args, state):
@@ -594,14 +620,7 @@ def cmd_seal(args, state):
     remaining = facts["K"] - facts["sealed"]
     if len(finalists) > remaining:
         raise Refusal("batch of %d exceeds the %d remaining of K=%d confirmation slots" % (len(finalists), remaining, facts["K"]))
-    revealed = {b for (b, _f) in list(facts["begun"]) + list(facts["done"])}  # a begun slot may already have seen it
-    for s in facts["seals"]:
-        if s["batch_id"] in revealed and (args.holdout_id == s["holdout_id"] or args.holdout_sha256 == s["holdout_sha256"]):
-            raise Refusal("holdout already revealed; use a fresh disjoint holdout (batch %s confirmed on holdout %s, "
-                          "sha256 %s)" % (s["batch_id"], s["holdout_id"], s["holdout_sha256"]))
-        if s["holdout_id"] == args.holdout_id and s["holdout_sha256"] != args.holdout_sha256:
-            raise Refusal("holdout %s changed since batch %s sealed it" % (args.holdout_id, s["batch_id"]))
-    check_group_disjoint(grouped, facts, revealed, args.holdout_id)
+    check_holdout_unrevealed(facts, args.holdout_id, args.holdout_sha256, grouped, revealed_batches(facts))
     k = facts["K"]
     screened = {e["record"]["commit"]: e["record"]["attempt_id"] for e in facts["attempts"]}
     record = {"batch_id": args.batch_id, "finalists": [dict(f, screened_attempt=screened.get(f["commit"])) for f in finalists],
@@ -722,10 +741,10 @@ def receipt_list(args):
     """[(where, receipt)] in run order: --receipts-json lists paths or objects; --receipt-dir sorts *.json by name."""
     if args.receipt_dir:
         try:
-            items = [J(args.receipt_dir, n) for n in sorted(os.listdir(args.receipt_dir)) if n.endswith(".json")]
+            items = [n for n in sorted(os.listdir(args.receipt_dir)) if n.endswith(".json")]  # names, joined once below
         except OSError as exc:
             raise Refusal("cannot list --receipt-dir %s: %s" % (args.receipt_dir, exc))
-        base = args.receipt_dir
+        base = os.path.abspath(args.receipt_dir)
     else:
         items, base = load_input(args.receipts_json, "receipts"), os.path.dirname(os.path.abspath(args.receipts_json))
         if not isinstance(items, list):
@@ -745,7 +764,7 @@ def receipt_list(args):
 
 
 def prior_receipt_attempts(events, batch_id, finalist_id):
-    return {a for e in events if e["kind"] in ("confirm_begin", "confirm")
+    return {a for e in events if e["kind"] in ("confirm_begin", "confirm_bind", "confirm")
             and (e["record"]["batch_id"], e["record"]["finalist_id"]) != (batch_id, finalist_id)
             for a in e["record"].get("receipt_attempts") or []}
 
@@ -897,6 +916,17 @@ def cmd_confirm_promote(args, state):
         raise Refusal("slot for %s is already spent" % hid)
     if not begun and not slot and len(facts["begun"]) >= facts["K"]:
         raise Refusal("all K=%d confirmation slots are spent" % facts["K"])
+    if not slot:
+        check_reveal(facts, seal)
+    receipt_facts = {} if not by_receipt else {"receipt_attempts": attempts, "receipts_sha256": digests,
+                                                   "harness_sha256": harness_sha256(lock)}
+    bind = {"receipt_digest": sha(canonical(receipt_facts).encode()) if by_receipt else None,
+            "hillclimb_state_dir": hstate, "payload_sha256": sha(canonical(payload).encode())}
+    prior_bind = next((e["record"] for e in events if e["kind"] == "confirm_bind"
+                  and (e["record"]["batch_id"], e["record"]["finalist_id"]) == (args.batch_id, args.finalist_id)), None)
+    if prior_bind and any(prior_bind.get(k) != v for k, v in bind.items()):
+        raise Refusal("reserved slot for %s is bound to other inputs (%s); an interrupted settlement resumes only with "
+                      "them" % (hid, ", ".join(k for k, v in bind.items() if prior_bind.get(k) != v)))
     require_clean_harness(campaign)
     k = seal["K"]
     bound = Fraction(seal["alpha"]["numerator"], seal["alpha"]["denominator"])
@@ -918,8 +948,9 @@ def cmd_confirm_promote(args, state):
     for name, data in (("runs", runs), ("checklist", check), ("guardrails", computed)):
         files[name] = J(work, "%s.%s.%s.json" % (args.batch_id, args.finalist_id, name))
         durable_save(files[name], data)
-    receipt_facts = {} if not by_receipt else {"receipt_attempts": attempts, "receipts_sha256": digests,
-                                                   "harness_sha256": harness_sha256(lock)}
+    if reserved and not prior_bind:  # bind before hillclimb.py runs, so an interruption cannot rebind or lend receipts
+        events = campaign.append("confirm_bind", stamp(dict({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
+                                                             "hillclimb_id": hid}, **bind, **receipt_facts), key, payload))
     if not begun and not slot:
         events = campaign.append("confirm_begin", stamp(dict({"batch_id": args.batch_id, "finalist_id": args.finalist_id,
                                                                "hillclimb_id": hid, "hillclimb_state_dir": hstate,
@@ -973,6 +1004,7 @@ def cmd_reserve_confirm(args, state):
             raise Refusal("slot for %s is already spent" % hid)
         if len(facts["begun"]) >= facts["K"]:
             raise Refusal("all K=%d confirmation slots are spent" % facts["K"])
+        check_reveal(facts, seal)
         require_clean_harness(campaign)
         prior = campaign.append("confirm_begin", stamp({
             "batch_id": args.batch_id, "finalist_id": args.finalist_id, "hillclimb_id": hid, "hillclimb_state_dir": None,
