@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """handoff.py — capture and restore durable research state across machines.
 
-Three commands:
+Four commands:
 
-    handoff.py capture RUN_DIR... --out handoff.json
-    handoff.py resume  handoff.json [--base DIR]
+    handoff.py capture RUN_DIR... --out handoff.json [--manifest M] [--hash-artifacts]
+    handoff.py resume  handoff.json [--base DIR] [--verify-hashes] [--json]
     handoff.py memory  PROJECT_DIR
+    handoff.py hash-manifest --out MANIFEST.json PATH...
 
 Design and its thirteen acceptance criteria (repository doc, not installed):
 https://github.com/hanig/brood-lord/blob/main/docs/plan-portable-handoff.md
@@ -15,7 +16,8 @@ named at the rules they produced.
 Exit codes for `resume` (never a boolean, same reason the verifiers are not):
 
     0  HANDOFF_CLEAN       code and inputs match, pointers resolve here
-    1  HANDOFF_DRIFTED     code or input identity differs, or a size differs
+    1  HANDOFF_DRIFTED     code or input identity differs, a size differs, or
+                           (--verify-hashes) recorded bytes differ
     2  HANDOFF_ELSEWHERE   code matches; a pointer is not reachable from here
     3  HANDOFF_MALFORMED   the handoff file itself is unusable
 
@@ -418,6 +420,276 @@ def host_identity():
     }
 
 
+# --- content digests --------------------------------------------------------
+# Size is not content. A 100-byte file overwritten with 100 different bytes
+# kept its size, so resume reported HANDOFF_CLEAN about bytes nobody had seen.
+# The fix keeps two checks apart, as Chirograph does: a manifest's own
+# integrity (its body digest, cheap, no payload read) and the payload bytes
+# (expensive, read only when --verify-hashes asks). Pointer-only handoff still
+# never opens an artifact; a recorded digest is reported as recorded, never as
+# verified, until the bytes have actually been re-read.
+
+MANIFEST_SCHEMA = "brood_artifact_manifest.v1"
+MANIFEST_ENTRY_KEYS = frozenset({"path", "relpath", "size", "sha256"})
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def manifest_body_sha256(files):
+    """Digest of the canonical, path-sorted entries."""
+    body = sorted(files, key=lambda f: f["path"])
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def digest_fault(entry, keys=MANIFEST_ENTRY_KEYS):
+    """Why one recorded digest entry is unusable, or None."""
+    if not isinstance(entry, dict) or set(entry) != keys:
+        return f"a digest entry must have exactly {sorted(keys)}"
+    if not isinstance(entry["path"], str) or not entry["path"].startswith("/"):
+        return f"digest path {entry['path']!r} is not absolute"
+    size = entry["size"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return f"{entry['path']}: size {size!r} is not a byte count"
+    if not isinstance(entry["sha256"], str) or not SHA256_HEX.fullmatch(entry["sha256"]):
+        return f"{entry['path']}: sha256 is not 64 lowercase hex digits"
+    return None
+
+
+def walk_files(top, limit=MAX_DIR_ENTRIES):
+    """Absolute paths of the files at or under top, sorted. A directory that
+    cannot be listed raises: a manifest that silently skipped it would claim
+    coverage it does not have."""
+    if not os.path.isdir(top):
+        return [top]
+
+    def _raise(e):
+        raise e
+    out = []
+    for root, dirs, files in os.walk(top, onerror=_raise):
+        dirs.sort()
+        out.extend(os.path.join(root, n) for n in sorted(files))
+        if len(out) > limit:
+            raise ValueError(f"{top} holds more than {limit} files")
+    return out
+
+
+def digest_file(path, root, cache=None):
+    """One manifest entry. Reads every byte; refuses a file that changed size
+    or mtime while it was being read. `cache` spares re-reading a path that
+    several pointers name (a declared output and each predicate on it)."""
+    if cache is not None and path in cache:
+        return dict(cache[path], relpath=os.path.relpath(path, root))
+    before = os.stat(path)
+    digest, _ = sha256_file(path)
+    after = os.stat(path)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError(f"{path} changed while it was being hashed")
+    entry = {"path": path, "relpath": os.path.relpath(path, root),
+             "size": after.st_size, "sha256": digest}
+    if cache is not None:
+        cache[path] = entry
+    return entry
+
+
+def load_manifest(path):
+    """(manifest, None) or (None, reason). Reads the manifest, never the
+    payload it describes."""
+    raw, err = read_text_bounded(path)
+    if err:
+        return None, err
+    try:
+        m = json.loads(raw)
+    except (ValueError, RecursionError) as e:
+        return None, f"not valid JSON: {e}"
+    if not isinstance(m, dict) or m.get("schema") != MANIFEST_SCHEMA:
+        return None, f"not a {MANIFEST_SCHEMA} manifest"
+    files = m.get("files")
+    if not isinstance(files, list):
+        return None, "files is not a list"
+    seen = set()
+    for entry in files:
+        fault = digest_fault(entry)
+        if fault:
+            return None, fault
+        if entry["path"] in seen:
+            return None, f"{entry['path']} is listed twice"
+        seen.add(entry["path"])
+    if m.get("manifest_body_sha256") != manifest_body_sha256(files):
+        return None, ("manifest_body_sha256 does not match its entries; the "
+                      "manifest was edited or corrupted after it was written")
+    return m, None
+
+
+def load_capture_manifests(paths):
+    """Index of every manifest entry by path, plus the handoff's record of
+    each manifest. Any invalid manifest refuses the whole capture."""
+    index, records = {}, []
+    for mp in paths or []:
+        full = str(Path(mp).resolve())
+        m, err = load_manifest(full)
+        if err:
+            usage_error(f"MANIFEST_INVALID: {mp}: {err}")
+        for entry in m["files"]:
+            prior = index.get(entry["path"])
+            if prior and prior["sha256"] != entry["sha256"]:
+                usage_error(f"MANIFEST_INVALID: {mp}: {entry['path']} has a "
+                            f"different digest in another --manifest")
+            index[entry["path"]] = entry
+        records.append({"path": full,
+                        "manifest_body_sha256": m["manifest_body_sha256"],
+                        "files": len(m["files"]),
+                        "_paths": {e["path"] for e in m["files"]}})
+    return index, records
+
+
+def attach_digests(ptr, index, hash_artifacts, limit_bytes, cache):
+    """Record digests on one pointer: from a manifest (stat only, no payload
+    read) or, with --hash-artifacts, by hashing files up to limit_bytes.
+    Raises ValueError when a manifest describes bytes other than these."""
+    if not ptr.get("exists") or not ptr.get("path"):
+        return
+    path = ptr["path"]
+    prefix = path.rstrip("/") + "/"
+    covered = [e for p, e in index.items() if p == path or p.startswith(prefix)]
+    entries, source = [], None
+    if covered:
+        for e in covered:
+            try:
+                size = os.stat(e["path"]).st_size
+            except OSError as err:
+                raise ValueError(f"{e['path']} is in the manifest but not "
+                                 f"here ({err})")
+            if size != e["size"]:
+                raise ValueError(f"{e['path']} is {size} bytes, the manifest "
+                                 f"says {e['size']}")
+        entries, source = covered, "manifest"
+    elif hash_artifacts:
+        try:
+            files = walk_files(path)
+            big = [f for f in files if os.stat(f).st_size > limit_bytes]
+            if big:
+                print(f"  note: {path}: not hashed, {len(big)} file(s) above "
+                      f"--hash-limit-mb; use hash-manifest", file=sys.stderr)
+                return
+            entries = [digest_file(f, path, cache) for f in files]
+        except (OSError, ValueError) as e:
+            print(f"  note: {path}: not hashed ({e})", file=sys.stderr)
+            return
+        source = "capture"
+    if not entries:
+        return
+    ptr["digests"] = sorted(({k: e[k] for k in ("path", "size", "sha256")}
+                             for e in entries), key=lambda e: e["path"])
+    ptr["digest_source"] = source
+    if ptr.get("is_dir"):
+        ptr["digest_coverage"] = f"{len(entries)}/{ptr.get('file_count')}"
+
+
+def cmd_hash_manifest(args):
+    root = str(Path(args.root or os.getcwd()).resolve())
+    out = str(Path(args.out).resolve())
+    entries = {}
+    try:
+        for spec in args.paths:
+            top = str(Path(spec).resolve())
+            if not os.path.exists(top):
+                usage_error(f"error: {spec} does not exist")
+            for f in walk_files(top, args.max_files):
+                if f != out and f not in entries:
+                    entries[f] = digest_file(f, root)
+                if len(entries) > args.max_files:
+                    usage_error(f"error: more than {args.max_files} files; "
+                                f"raise --max-files or name fewer paths")
+    except (OSError, ValueError) as e:
+        usage_error(f"error: cannot hash: {e}")
+    files = sorted(entries.values(), key=lambda e: e["path"])
+    manifest = {"schema": MANIFEST_SCHEMA, "created_at": now_iso(),
+                "root": root, "files": files,
+                "manifest_body_sha256": manifest_body_sha256(files)}
+    err = write_receipt(Path(out), manifest)
+    if err:
+        usage_error(f"error: cannot write {args.out}: {err}")
+    print(f"wrote {args.out}")
+    print(f"  {len(files)} file(s), "
+          f"{sum(f['size'] for f in files)} bytes, body "
+          f"{manifest['manifest_body_sha256'][:12]}")
+
+
+def verify_artifact(rd, ptr, path, size_drifted, args, drift, elsewhere,
+                    malformed, hashed):
+    """Per-artifact status. Never reports bytes it did not read as verified."""
+    rec = {"run_dir": rd, "path": path}
+    digests = ptr.get("digests")
+    if size_drifted:
+        rec["status"] = "SIZE_DRIFT"
+        return rec
+    if digests is None:
+        rec["status"] = "size_path_match"
+        return rec
+    keys = frozenset({"path", "size", "sha256"})
+    fault = ("digests is not a non-empty list"
+             if not isinstance(digests, list) or not digests else
+             next((f for f in (digest_fault(d, keys) for d in digests) if f),
+                  None))
+    if fault:
+        malformed.append(f"{rd}: {path}: {fault}. Re-capture it")
+        rec["status"] = "MALFORMED"
+        return rec
+    rec["digest_source"] = ptr.get("digest_source")
+    if ptr.get("digest_coverage"):
+        rec["coverage"] = ptr["digest_coverage"]
+    if not args.verify_hashes:
+        rec["status"] = "digest_recorded_unverified"
+        return rec
+    changed, unreadable = [], []
+    for d in digests:
+        here = rebase_path(d["path"], args.base)
+        try:
+            if here not in hashed:
+                hashed[here] = sha256_file(here)[0]
+            now = hashed[here]
+        except FileNotFoundError:
+            changed.append(f"{here} is gone")
+            continue
+        except OSError as e:
+            unreadable.append(f"{here}: {e}")
+            continue
+        if now != d["sha256"]:
+            changed.append(f"{here} sha256 {now[:12]}, recorded "
+                           f"{d['sha256'][:12]}")
+    if changed:
+        rec["status"] = "CONTENT_DRIFT"
+        rec["detail"] = changed
+        drift.append(f"{rd}: CONTENT_DRIFT {path}: " + "; ".join(changed[:5]))
+    elif unreadable:
+        rec["status"] = "digest_recorded_unverified"
+        rec["detail"] = unreadable
+        elsewhere.append(f"{rd}: {path}: bytes not readable here, so its "
+                         f"digest cannot be verified: {unreadable[0]}")
+    else:
+        rec["status"] = "bytes_verified"
+    return rec
+
+
+def check_manifests(h, args, drift, malformed, reports):
+    """A manifest recorded at capture must still be the one captured."""
+    for m in h.get("manifests") or []:
+        if not isinstance(m, dict) or not isinstance(m.get("path"), str):
+            malformed.append("a manifests entry is not an object with a path")
+            continue
+        here = rebase_path(m["path"], args.base)
+        if not os.path.exists(here):
+            reports.append(f"manifest {here} is not reachable here; its "
+                           f"digests are carried in the handoff")
+            continue
+        live, err = load_manifest(here)
+        if err is None and (live["manifest_body_sha256"]
+                            != m.get("manifest_body_sha256")):
+            err = "it is not the manifest this handoff was captured against"
+        if err:
+            drift.append(f"MANIFEST_INVALID {here}: {err}")
+
+
 # --- capture ----------------------------------------------------------------
 
 def read_state_file(run_dir, name):
@@ -533,7 +805,26 @@ def cmd_capture(args):
         usage_error(f"error: not a directory: {', '.join(missing)}. Pass run "
                  f"directories created by `init`")
 
+    index, manifests = load_capture_manifests(args.manifest)
     captured = [capture_run_dir(d) for d in run_dirs]
+    limit, cache = max(0, args.hash_limit_mb) * (1 << 20), {}
+    for c in captured:
+        for ptr in c["pointers"]:
+            try:
+                attach_digests(ptr, index, args.hash_artifacts, limit, cache)
+            except ValueError as e:
+                usage_error(f"MANIFEST_STALE: {e}. Regenerate it with "
+                            f"`hash-manifest` where the bytes live")
+    used = {d["path"] for c in captured for ptr in c["pointers"]
+            if ptr.get("digest_source") == "manifest"
+            for d in ptr.get("digests") or []}
+    for m in manifests:
+        paths = m.pop("_paths")
+        m["matched"] = len(paths & used)
+        if m["matched"] < len(paths):
+            print(f"  note: {len(paths) - m['matched']} entr(ies) in "
+                  f"{m['path']} match no declared pointer and were not "
+                  f"recorded", file=sys.stderr)
     # Unresolved first: a non-zero verdict, or a verdict that could not be
     # attributed, is what a returning reader needs before anything else.
     def unresolved(c):
@@ -551,6 +842,8 @@ def cmd_capture(args):
         "runs": captured,
         "unresolved": [c["run_dir"] for c in captured if unresolved(c)],
     }
+    if manifests:
+        handoff["manifests"] = manifests
     err = write_receipt(Path(args.out), handoff)
     if err:
         usage_error(f"error: cannot write {args.out}: {err}")
@@ -608,16 +901,20 @@ def cmd_resume(args):
     raw, err = read_text_bounded(Path(args.handoff))
     if err or raw is None:
         bail_resume("MALFORMED", [f"cannot read {args.handoff}: {err}. "
-                                 f"Re-capture on the machine that wrote it"])
+                                 f"Re-capture on the machine that wrote it"],
+                    args.json)
     try:
         h = json.loads(raw)
     except (ValueError, RecursionError) as e:
         bail_resume("MALFORMED", [f"{args.handoff} is not valid JSON: {e}. "
-                                 f"Re-capture it"])
+                                 f"Re-capture it"], args.json)
     if not isinstance(h, dict) or not isinstance(h.get("runs"), list):
-        bail_resume("MALFORMED", [f"{args.handoff} has no runs list. Re-capture it"])
+        bail_resume("MALFORMED", [f"{args.handoff} has no runs list. Re-capture it"],
+                    args.json)
 
     reports, drift, elsewhere, malformed = [], [], [], []
+    artifacts, hashed = [], {}
+    check_manifests(h, args, drift, malformed, reports)
 
     code_diffs = compare_code(h.get("code"),
                               repo_state(str(Path(args.cwd or os.getcwd()).resolve())))
@@ -660,6 +957,8 @@ def cmd_resume(args):
                 st = os.stat(path)
             except OSError:
                 if ptr.get("exists"):
+                    artifacts.append({"run_dir": rd, "path": path,
+                                      "status": "unreachable"})
                     elsewhere.append(
                         f"{rd}: {path} was present at capture and is not "
                         f"reachable here"
@@ -670,9 +969,14 @@ def cmd_resume(args):
             # with fresh mtimes and unchanged bytes must not prompt a re-run.
             size_now = (dir_size(path) if stat.S_ISDIR(st.st_mode)
                         else st.st_size)
-            if ptr.get("size") is not None and size_now != ptr["size"]:
+            size_drifted = (ptr.get("size") is not None
+                            and size_now != ptr["size"])
+            if size_drifted:
                 drift.append(f"{rd}: {path} is {size_now} bytes, was "
                              f"{ptr['size']} at capture")
+            artifacts.append(verify_artifact(rd, ptr, path, size_drifted, args,
+                                             drift, elsewhere, malformed,
+                                             hashed))
         # Input identity, which is why contract_digest is recorded at all. It
         # was captured and never compared, so a changed contract passed as
         # CLEAN -- the criterion says code AND inputs must match, and both
@@ -702,15 +1006,25 @@ def cmd_resume(args):
             reports.append(f"{rd}: recorded verdict {v.get('verdict')} "
                            f"(exit {v.get('exit_code')})")
 
+    # Artifact statuses are shown once any digest is in play, so a handoff
+    # without one prints exactly what it always did.
+    if not (args.verify_hashes or h.get("manifests")
+            or any(a.get("digest_source") for a in artifacts)):
+        artifacts = None
+    elif args.verify_hashes and any(a.get("status") == "size_path_match"
+                                    for a in artifacts):
+        reports.append("--verify-hashes: artifacts marked size_path_match "
+                       "have no recorded digest, so their bytes were not "
+                       "verified")
     # First match wins, in this order: exclusive by construction.
     if malformed:
-        finish("MALFORMED", malformed, reports, host_note)
+        finish("MALFORMED", malformed, reports, host_note, artifacts, args.json)
     elif drift:
-        finish("DRIFTED", drift, reports, host_note)
+        finish("DRIFTED", drift, reports, host_note, artifacts, args.json)
     elif elsewhere:
-        finish("ELSEWHERE", elsewhere, reports, host_note)
+        finish("ELSEWHERE", elsewhere, reports, host_note, artifacts, args.json)
     else:
-        finish("CLEAN", [], reports, host_note)
+        finish("CLEAN", [], reports, host_note, artifacts, args.json)
 
 
 def dir_size(path):
@@ -727,12 +1041,19 @@ def dir_size(path):
     return total
 
 
-def bail_resume(short, lines):
-    finish(short, lines, [], None)
+def bail_resume(short, lines, as_json=False):
+    finish(short, lines, [], None, None, as_json)
 
 
-def finish(short, mismatches, reports, host_note):
+def finish(short, mismatches, reports, host_note, artifacts=None,
+           as_json=False):
     state = f"HANDOFF_{short}"
+    if as_json:
+        print(json.dumps({"state": state, "exit_code": STATES[state],
+                          "host": host_note, "mismatches": mismatches,
+                          "notes": reports, "artifacts": artifacts or []},
+                         indent=2))
+        sys.exit(STATES[state])
     print(state)
     if host_note:
         print(f"  host: {host_note}")
@@ -740,6 +1061,9 @@ def finish(short, mismatches, reports, host_note):
         print(f"  - {m}")
     for r in reports:
         print(f"  note: {r}")
+    for a in artifacts or []:
+        extra = f" ({a['coverage']} files digested)" if a.get("coverage") else ""
+        print(f"  artifact {a['status']}: {a['path']}{extra}")
     if short == "CLEAN":
         print("  code and inputs match and every pointer resolves here. "
               "Absence of a difference is not proof the work is sound -- it is "
@@ -904,6 +1228,14 @@ def main():
     p.add_argument("run_dir", nargs="+")
     p.add_argument("--out", required=True)
     p.add_argument("--cwd", default=None, help="repo root for code identity")
+    p.add_argument("--manifest", action="append", default=[],
+                   help="hash-manifest output whose digests to record; its "
+                        "body digest is checked, the payload is never opened; "
+                        "repeatable")
+    p.add_argument("--hash-artifacts", action="store_true",
+                   help="hash declared artifacts directly (small ones only)")
+    p.add_argument("--hash-limit-mb", type=int, default=256,
+                   help="with --hash-artifacts, skip any file above this size")
     p.set_defaults(fn=cmd_capture)
 
     p = sub.add_parser("resume", help="compare this machine against a handoff")
@@ -914,7 +1246,21 @@ def main():
     p.add_argument("--watchdog", type=int, default=600,
                    help="give up after this many seconds rather than hanging "
                         "on an unresponsive mount (0 disables)")
+    p.add_argument("--verify-hashes", action="store_true",
+                   help="re-read recorded artifacts and compare their sha256; "
+                        "raise --watchdog for large payloads")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_resume)
+
+    p = sub.add_parser("hash-manifest",
+                       help="sha256 every file under PATH... into a manifest, "
+                            "where the bytes live")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--out", required=True)
+    p.add_argument("--root", default=None,
+                   help="directory relpaths are recorded against (default cwd)")
+    p.add_argument("--max-files", type=int, default=MAX_DIR_ENTRIES)
+    p.set_defaults(fn=cmd_hash_manifest)
 
     p = sub.add_parser("memory", help="regenerate the factual sections of "
                                       "MEMORY.md between its markers")
@@ -930,7 +1276,11 @@ def main():
                   f"paths live")
             sys.exit(STATES["HANDOFF_ELSEWHERE"])
         arm_watchdog(args.watchdog, _timed_out)
-    args.fn(args)
+    try:
+        args.fn(args)
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
 
 
 if __name__ == "__main__":
