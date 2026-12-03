@@ -27,8 +27,10 @@ TRANSITIONS = {
     "PROMOTION_REQUESTED": ("CONFIRMED_KEEP", "CONFIRMED_REVERT"),
 }
 EVAL_RESULTS = TRANSITIONS["EVALUATING"]
-STYLES = ("diff", "rewrite", "crossover")
-SELECTORS = ("weighted", "ucb_offspring")
+STYLES = ("diff", "rewrite", "crossover", "merge")
+PAIRED = ("crossover", "merge")  # need another node, so never a draft's arm
+SELECTORS = ("weighted", "ucb_offspring", "pareto")
+MAX_SLICES, MAX_DIAG_CHARS, MAX_DIAG_KEY, MAX_DIAG_VALUE = 64, 1200, 64, 200
 NOVELTY_MODES = ("audit_sample", "redirect")
 DIRECTIVES = "## Directives"
 HEX40, HEX64 = re.compile(r"[0-9a-f]{40}\Z"), re.compile(r"[0-9a-f]{64}\Z")
@@ -136,9 +138,10 @@ def normalize_config(raw):
                 or not isinstance(arm["arm_id"], str) or not arm["arm_id"]
                 or not isinstance(arm["route"], str) or arm["style"] not in STYLES
                 or not isinstance(arm["enabled"], bool) or arm["arm_id"] in seen):
-            raise ConfigError("each arm is {arm_id (unique), route, style diff|rewrite|crossover, enabled}")
+            raise ConfigError("each arm is {arm_id (unique), route, style "
+                              "diff|rewrite|crossover|merge, enabled}")
         seen.add(arm["arm_id"])
-    if not any(a["enabled"] and a["style"] != "crossover" for a in arms):
+    if not any(a["enabled"] and a["style"] not in PAIRED for a in arms):
         raise ConfigError("at least one enabled arm must be diff or rewrite (drafts have no inspirations)")
     b = cfg["budgets"]
     if not isinstance(b, dict) or set(b) != {"max_nodes", "max_evals"}:
@@ -160,7 +163,7 @@ def normalize_config(raw):
     if cfg["novelty"]["mode"] not in NOVELTY_MODES:
         raise ConfigError("novelty.mode must be audit_sample or redirect")
     if cfg["parent_selector"]["mode"] not in SELECTORS:
-        raise ConfigError("parent_selector.mode must be weighted or ucb_offspring")
+        raise ConfigError("parent_selector.mode must be weighted, ucb_offspring or pareto")
     return cfg
 
 
@@ -270,10 +273,24 @@ def shinka_weights(pool, z, offspring, lam):
     return [sigmoid(lam * (z[c] - med)) / (1.0 + offspring[c]) for c in pool]
 
 
-def select_parent(rng, pool, z, offspring, occupants, sel):
-    """Return (parent, how) from a sorted pool, or (None, None) when empty."""
+def select_parent(rng, pool, z, offspring, occupants, sel, slices=None, direction="higher"):
+    """Return (parent, how) from a sorted pool, or (None, None) when empty.
+
+    `pareto` draws from the pool's per-slice non-dominated front, weighted by
+    (1 + slices won) / (1 + offspring), with the same rng; with fewer than two
+    sliced candidates it is `weighted`. `slices` maps node id -> slice_scores.
+    """
     if not pool:
         return None, None
+    if sel["mode"] == "pareto":
+        sliced = {c: {"slice_scores": (slices or {}).get(c)} for c in pool
+                  if (slices or {}).get(c)}
+        if len(sliced) >= 2:
+            front = pareto_front(sliced, direction)
+            wins = slice_win_counts(sliced, direction)
+            return weighted_draw(rng, front, [(1.0 + wins[c]) / (1.0 + offspring[c])
+                                              for c in front]), "pareto"
+        sel = dict(sel, mode="weighted")
     if sel["mode"] == "ucb_offspring":
         total = sum(offspring[c] for c in pool) + 1
         def score(c):
@@ -285,14 +302,17 @@ def select_parent(rng, pool, z, offspring, occupants, sel):
     return weighted_draw(rng, pool, shinka_weights(pool, z, offspring, sel["lambda"])), "weighted"
 
 
-def select_arm(arms, stats, planned, c, inspirations):
+def select_arm(arms, stats, planned, c, inspirations, merge_pair=False):
     """UCB1 over enabled arms: unpulled first, ties broken by arm_id.
 
     `planned` counts pulls already assigned earlier in this batch; they count as
     pulls at the arm's current mean so one batch spreads across arms. A
-    crossover arm is never chosen without inspirations; no eligible arm raises.
+    crossover arm is never chosen without inspirations, a merge arm never
+    without a complementary pair; no eligible arm raises.
     """
-    eligible = sorted(a["arm_id"] for a in arms if a["style"] != "crossover" or inspirations)
+    eligible = sorted(a["arm_id"] for a in arms
+                      if (a["style"] != "crossover" or inspirations)
+                      and (a["style"] != "merge" or merge_pair))
     if not eligible:
         raise ValueError("no enabled non-crossover arm for a slot without inspirations")
     eff = {}
@@ -306,6 +326,112 @@ def select_arm(arms, stats, planned, c, inspirations):
     total = sum(n for n, _ in eff.values())
     return sorted(eff, key=lambda a: (-(eff[a][1] / eff[a][0]
                                         + c * math.sqrt(2 * math.log(total) / eff[a][0])), a))[0]
+
+
+# ---- GEPA-style per-slice Pareto front: slice_scores is {slice: raw metric value} ----
+def _oriented(nodes, direction):
+    """{node id: {slice: direction-adjusted score}} for nodes that carry slice_scores."""
+    return {nid: {k: fitness(v, direction) for k, v in n["slice_scores"].items()}
+            for nid, n in nodes.items() if n.get("slice_scores")}
+
+
+def dominates(a, b):
+    """a, b oriented {slice: score}: >= on every shared slice and > on one (none shared: no)."""
+    shared = sorted(set(a) & set(b))
+    return bool(shared) and all(a[k] >= b[k] for k in shared) and any(a[k] > b[k] for k in shared)
+
+
+def pareto_front(nodes, direction):
+    """Sorted ids no other node dominates over their shared slices.
+
+    `nodes` maps id -> {"slice_scores"?, "fitness"?}. With no slice_scores at all
+    the front is every node tied at the best scalar fitness; once any node has
+    slices, nodes without them are left off the front.
+    """
+    vec = _oriented(nodes, direction)
+    if not vec:
+        fits = {k: n["fitness"] for k, n in nodes.items() if finite(n.get("fitness"))}
+        best = max(fits.values()) if fits else None
+        return sorted(k for k, f in fits.items() if f == best)
+    return sorted(a for a in vec if not any(dominates(vec[b], vec[a]) for b in vec if b != a))
+
+
+def pareto_slice_winners(nodes, direction):
+    """{slice: sorted ids holding the best score on that slice} (GEPA's per-instance front)."""
+    vec, out = _oriented(nodes, direction), {}
+    for key in sorted({k for v in vec.values() for k in v}):
+        best = max(v[key] for v in vec.values() if key in v)
+        out[key] = sorted(nid for nid, v in vec.items() if v.get(key) == best)
+    return out
+
+
+def slice_win_counts(nodes, direction):
+    wins = {nid: 0 for nid in nodes}
+    for ids in pareto_slice_winners(nodes, direction).values():
+        for nid in ids:
+            wins[nid] += 1
+    return wins
+
+
+def slice_split(a, b, direction):
+    """(slices where a strictly beats b, slices where b strictly beats a), shared keys only."""
+    va = {k: fitness(v, direction) for k, v in a.items()}
+    vb = {k: fitness(v, direction) for k, v in b.items()}
+    shared = sorted(set(va) & set(vb))
+    return [k for k in shared if va[k] > vb[k]], [k for k in shared if vb[k] > va[k]]
+
+
+def complementary_pair(nodes, direction):
+    """(parent_a, parent_b) that each strictly win a shared slice, or None.
+
+    Maximizes the disjoint wins (len(a wins) + len(b wins)), then the weaker side's
+    wins, then the smaller (id, id). parent_a is the fitter of the two (ties: smaller id).
+    """
+    best = None
+    ids = sorted(nid for nid, n in nodes.items() if n.get("slice_scores"))
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            wa, wb = slice_split(nodes[a]["slice_scores"], nodes[b]["slice_scores"], direction)
+            if wa and wb:
+                key = (-(len(wa) + len(wb)), -min(len(wa), len(wb)), a, b)
+                if best is None or key < best[0]:
+                    best = (key, a, b)
+    if best is None:
+        return None
+    a, b = best[1], best[2]
+    fa, fb = nodes[a].get("fitness"), nodes[b].get("fitness")
+    return (b, a) if finite(fa) and finite(fb) and fb > fa else (a, b)
+
+
+def check_slice_scores(value):
+    """Refuse anything but a non-empty {printable name: finite number} of at most 64 slices."""
+    if (not isinstance(value, dict) or not value or len(value) > MAX_SLICES
+            or not all(isinstance(k, str) and k.strip() and len(k) <= MAX_DIAG_KEY
+                       and k.isprintable() for k in value)
+            or not all(finite(v) for v in value.values())):
+        raise ValueError("slice_scores must map 1..%d printable names (at most %d characters) "
+                         "to finite numbers" % (MAX_SLICES, MAX_DIAG_KEY))
+    return value
+
+
+def _short(v):
+    return v is None or isinstance(v, bool) or finite(v) or (
+        isinstance(v, str) and len(v) <= MAX_DIAG_VALUE and v.isprintable())
+
+
+def check_diagnostics(value, size):
+    """Refuse diagnostics that are not printable text or a flat dict of short scalars.
+
+    `size(value)` is the caller's serialized length; at most 1200 characters.
+    """
+    ok = (isinstance(value, str) and value.isprintable()) or (
+        isinstance(value, dict) and all(isinstance(k, str) and k and len(k) <= MAX_DIAG_KEY
+                                        and k.isprintable() and _short(v)
+                                        for k, v in value.items()))
+    if not ok or size(value) > MAX_DIAG_CHARS:
+        raise ValueError("diagnostics must be printable text or a flat object of short scalars, "
+                         "at most %d characters serialized" % MAX_DIAG_CHARS)
+    return value
 
 
 def arm_reward(z_child, z_parent):

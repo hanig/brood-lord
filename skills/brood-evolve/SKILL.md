@@ -55,8 +55,10 @@ recorded outcome and append nothing; a different payload is refused.
    spend nothing. `NEAR_SKIPPED` means resample. `FENCE_VIOLATION` touched the
    harness or a path outside `editable`.
 5. `record-eval` with `{"node", "status", "metrics", "behavior", "tamper",
-   "note"}`; status is `SCORED`, `BUGGY`, `TIMEOUT`, `EVAL_INFRA_FAILED` or
-   `INVALID_EVAL`; `behavior` holds the evaluator-reported descriptors.
+   "note"}` plus optional `slice_scores` (`{slice: number}`, raw metric
+   values) and `diagnostics` (printable text or a flat object of short
+   scalars, at most 1200 characters); status is `SCORED`, `BUGGY`, `TIMEOUT`,
+   `EVAL_INFRA_FAILED` or `INVALID_EVAL`; `behavior` holds the descriptors.
 6. `migrate` when `plan-next` reports `migration_due`.
 
 ## Knowledge
@@ -74,7 +76,7 @@ or promotions; `status` reports `active_knowledge` and `total_knowledge`.
 `base_commit`, `editable` globs, `harness` paths, `objective` (`metric`,
 `direction`, `min_delta`, `guardrails`), `descriptors` with fixed bin edges,
 `islands`, `debug`, `novelty`, `parent_selector`, `meta`, `arms` as
-`[{"arm_id", "route", "style": "diff|rewrite|crossover", "enabled"}]`,
+`[{"arm_id", "route", "style": "diff|rewrite|crossover|merge", "enabled"}]`,
 `budgets` (`max_nodes`, `max_evals`) and `seed`. Unknown keys are refused and
 defaults are pinned in the lock, so every switch is pre-registered. Arms are
 opaque routes; the script names no model. The objective metric is refused as a
@@ -86,7 +88,13 @@ descriptor.
   (ties keep the earlier node). Guardrail failures are `DOMINATED`.
 - **Parents.** `weighted` (default): `sigmoid(lambda * (z - median z)) / (1 +
   offspring)`, without replacement per batch, plus a 0.2 uniform-cell draw.
-  `ucb_offspring` is the alternative. Slots log the parent's offspring counts.
+  `ucb_offspring` is the alternative. `pareto` draws from the island's
+  per-slice non-dominated front (shared slices; `(1 + slices won) / (1 +
+  offspring)`) and is `weighted` until two candidates carry `slice_scores`.
+  Slots log the parent's offspring counts.
+- **Merge.** A `merge` arm is offered only when two eligible island nodes each
+  strictly win a shared slice; the fitter is `parent_id`, the other
+  `merge_partner` and the sole inspiration. Like `crossover`, never the only arm.
 - **Arms.** UCB1: every enabled arm once, ties by `arm_id`, reward in [0, 1].
 - **Debugging.** At most 2 debug children per node, 2 consecutive and 3 per
   lineage, and 25% (up to 30%) of slots. Past its bounds a node is `DEAD`.
@@ -119,6 +127,7 @@ unit's agent and the `--author` identity.
 | `ingest-code --slot G --repo R --swarm-state-dir D` | File the `READY_FOR_PR` attempt's produced head from Git. |
 | `emit-eval-plan --scorer CMD --out P [--sbatch=F]... [--no-isolate-jit-cache]` | Stage B: one `kind: slurm` unit per `QUEUED_EVAL` node. |
 | `ingest-eval --node N --swarm-state-dir D` | Check `eval_receipt.json`; file it with `record-eval`. |
+| `emit-ablation-plan --node N --repo R --scorer CMD --out P` | Leave-one-out Stage B plan over N's parent chain. |
 | `emit-promotion --node N... --rapid-state-dir RS ...` | Seal finalists with `rapid.py seal`; request promotion. |
 | `ingest-confirmation --node N --out F` | Read the confirmation; on keep write the review argv. |
 
@@ -130,6 +139,15 @@ knowledge as untrusted advice, `[closed]` dead ends first, within
 its own Numba, Triton and TorchInductor caches under
 `$SWARM_UNIT_DIR/cache/<commit[:12]>` unless `--no-isolate-jit-cache`; the
 wrapper is shell, so a unit with an `isolation` profile needs the opt-out.
+`ingest-eval` keeps the receipt's `note`, `diagnostics` and `slice_scores`;
+prompts show them per parent and inspiration as one untrusted line of at most
+600 characters, and a merge prompt names each parent's winning slices.
+`emit-ablation-plan` takes a `CONFIRMED_KEEP` or `ELITE` node and writes, from
+a temporary index and `git commit-tree` (no checkout touched), one commit per
+lineage step reverse-applied from N, kept under `refs/brood-evolve/ablation/`;
+a step that conflicts is `CONFLICT_SKIPPED`. Its plan scores N and each
+ablated commit with the Stage B contract. It is evidence only: an ablated
+variant you want to ship is a new candidate needing fresh hillclimb confirmation.
 Receipt checks, bindings and
 the promotion rules are in the protocol reference's Dispatch section.
 

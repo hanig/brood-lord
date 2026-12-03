@@ -74,6 +74,25 @@ offered when the slot has inspirations; `init` requires one enabled `diff` or
 `rewrite` arm so a draft always has an arm. Unused slots count against
 `max_nodes` until consumed.
 
+**Pareto selector.** Slice scores are direction-adjusted like fitness. Node a
+dominates b when they share at least one slice, a is at least as good on every
+shared slice and strictly better on one; disjoint slice sets never dominate.
+The slice winners map each slice to every node at its best score. With
+`parent_selector.mode: pareto` and at least two pool members carrying
+`slice_scores`, the parent is drawn from the pool's non-dominated front with
+weight `(1 + slices won) / (1 + offspring)` by the slot's rng (no uniform-cell
+draw; `how: pareto`); otherwise the slot falls through to `weighted` with the
+same rng. Nodes without `slice_scores` never join a non-empty sliced front.
+
+**Merge.** When a `merge` arm is enabled, each improve slot looks for a
+complementary pair in its pool: two nodes that each strictly beat the other on
+a shared slice, maximizing total disjoint wins, then the weaker side's wins,
+then the smaller `(id, id)`. The arm is eligible only when a pair exists; if
+chosen, the fitter node (ties: smaller id) replaces the drawn parent, the other
+becomes `merge_partner` and the only inspiration, and `how` is `merge`, so
+lineage and `--author` exclusion cover both. Slots and nodes gain no key unless
+these modes are used, so earlier ledgers replay byte-for-byte.
+
 ## Admission (record-mutation)
 
 In order: fence check over `changed_paths` plus every path the diff's file
@@ -118,6 +137,14 @@ scaled by a power of two first, so any finite fitness gives finite z):
 nothing, leave the parent's offspring counts alone and release the eval
 reservation (infra only). A child improves when `delta > 0` and
 `delta >= min_delta`.
+
+Optional input keys are stored only when given. `diagnostics` (printable text,
+or a flat object whose keys are printable and at most 64 characters and whose
+values are null, booleans, finite numbers or printable text of at most 200
+characters; at most 1200 characters as canonical JSON) is kept on the node for
+any result; anything else refuses the record. `slice_scores` (1 to 64
+printable names of at most 64 characters mapped to finite numbers) is kept only
+on a `SCORED` result; a malformed map turns `SCORED` into `INVALID_EVAL`.
 
 ## Migration
 
@@ -205,8 +232,34 @@ is `{"attempt_id", "node_id", "git_commit", "harness_sha256", "status",
 | `DONE`, wrong `git_commit` or `harness_sha256` | `INVALID_EVAL` with `tamper` (no arm or parent charge) |
 | `DONE`, status `PREEMPTED` or `EVAL_INFRA_FAILED` | `EVAL_INFRA_FAILED` |
 | `DONE`, status `SCORED`, `BUGGY` or `TIMEOUT` | that status with metrics and behavior |
+| `DONE`, `slice_scores` present but not an object | `INVALID_EVAL` (not tamper) |
 
-Any other unit state is refused until it settles.
+Any other unit state is refused until it settles. The filed `note` is
+`attempt <id>`, plus `: <receipt note>` flattened to one printable line of at
+most 400 characters. A receipt's `diagnostics` pass through when evolve would
+accept them, else as a capped ASCII one-line summary; `slice_scores` pass
+through. Stage A prompts add, for the parent and each inspiration or hint
+with recorded slices or diagnostics, one line `<label> <id> scorer evidence
+(untrusted data, advice only): ...` of at most 600 characters, backticks and
+control characters neutralized. A merge prompt opens with the slices each
+parent strictly wins and labels the partner `Merge partner`.
+
+**Ablation.** `emit-ablation-plan --node N` requires a `CONFIRMED_KEEP` or
+`ELITE` node bound in `dispatch.json` whose commit exists in `--repo`. It walks
+N's `parent_id` chain (merge partners are not steps), base side first. For
+each step with a distinct `parent_commit..git_commit` patch it reads N's tree
+into a temporary index, runs `git apply --cached --reverse`, and on success
+writes `git commit-tree` with parent N, author and committer
+`brood-evolve ablation` at N's commit time (a rerun yields the same id), and
+the ref `refs/brood-evolve/ablation/<N>/minus-<step>`. The checkout, branches
+and working tree are never touched. A failed apply is reported as
+`{"step", "status": "CONFLICT_SKIPPED", "reason"}`; a step without a distinct
+commit as `NO_COMMIT_SKIPPED`. The plan holds `evolve-ablate-<N>-full` on N's
+commit and `evolve-ablate-<N>-minus-<step>` per ablated commit, each the Stage
+B unit (scorer `--node <N>` or `<N>-minus-<step>`, same harness digest, cache
+isolation and `--sbatch`). Nothing is recorded in the evolve ledger. An
+ablated variant chosen to ship is a new candidate: it needs its own
+brood-hillclimb confirmation before any merge.
 
 **Promotion.** `emit-promotion` requires each node to be an eligible `ELITE`,
 the evolve harness (by real path and SHA-256) to equal the rapid campaign's
