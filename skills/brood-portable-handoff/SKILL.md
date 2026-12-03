@@ -69,7 +69,44 @@ different actions from you, and collapsing them would hide which one you have.
 same commit, shared filesystem: that is `CLEAN`, and the host difference is
 reported. **A changed mtime is not drift either** — a checkpoint restored from
 backup with fresh mtimes and identical bytes must not send you back to the
-queue. Only existence and size feed the verdict.
+queue. By default only existence and size feed the verdict.
+
+## Content digests: size is not content
+
+A 100-byte artifact overwritten with 100 different bytes keeps its size, so a
+pointer-only resume still says `CLEAN`. Digests close that, and stay opt-in so
+a normal handoff never reads a multi-TB payload:
+
+```bash
+python3 "$H" hash-manifest --out manifest.json results/ ckpt/   # where the bytes live
+python3 "$H" capture run1 --out handoff.json --manifest manifest.json
+python3 "$H" capture run1 --out handoff.json --hash-artifacts   # small artifacts only
+python3 "$H" resume handoff.json --verify-hashes [--json]
+```
+
+`hash-manifest` writes a `brood_artifact_manifest.v1` file: per-file path,
+`relpath`, size and SHA-256, plus `manifest_body_sha256` over the sorted
+entries. `capture --manifest` checks that body digest and stats each listed
+file, but never opens a payload; an edited manifest is refused as
+`MANIFEST_INVALID`, one whose sizes disagree with the disk as
+`MANIFEST_STALE`, and one that lists only some files of a declared directory
+as `MANIFEST_INCOMPLETE`. `--hash-artifacts` hashes declared artifacts directly,
+skipping files above `--hash-limit-mb` (default 256).
+
+`resume` reports a status per artifact once any digest is in play:
+
+| status | meaning |
+|---|---|
+| `size_path_match` | path and size match; no digest recorded |
+| `digest_recorded_unverified` | a digest is recorded; bytes were not re-read |
+| `bytes_verified` | `--verify-hashes` re-read the bytes and they match |
+| `CONTENT_DRIFT` | `--verify-hashes` found different bytes, even at equal size, or a directory file with no recorded digest |
+
+`CONTENT_DRIFT` makes the verdict `HANDOFF_DRIFTED`. So does a recorded
+manifest that is reachable but no longer valid or no longer the one captured
+(`MANIFEST_INVALID`). Without `--verify-hashes`, `CLEAN` still means size only;
+never report `digest_recorded_unverified` as verified. Bytes that cannot be
+read here give `HANDOFF_ELSEWHERE`. Large payloads need a larger `--watchdog`.
 
 ## What `capture` will not tell you
 

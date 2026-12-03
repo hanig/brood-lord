@@ -14,6 +14,9 @@ Usage:
     contract.py submit <run-dir> [--sbatch-arg ARG ...]
     contract.py record <run-dir> --exit-code N     # a run not made via submit
     contract.py check  <run-dir> [--json]
+    contract.py calibrate --contract FILE --good DIR --empty DIR --wrong DIR
+
+Exit codes from `calibrate`: 0 CALIBRATED, 1 CALIBRATION_FAILED, 2 refused.
 
 Exit codes from `check` (also the verification state):
     0  SCIENTIFIC_PASS        terminal, and every declared predicate holds
@@ -2042,6 +2045,180 @@ def cmd_check(args):
     sys.exit(STATES[state])
 
 
+# --- calibrate --------------------------------------------------------------
+# A predicate that has never been shown to REJECT anything is not yet evidence.
+# `exists` + `min_size` pass an all-zeros table exactly as they pass the real
+# one, and nothing in `check` can tell you so: it only ever sees the run you
+# made. Calibration runs the declared predicates against fixtures whose right
+# answer is known -- a good output, no output, and format-valid but
+# scientifically wrong output -- before the run costs anything.
+#
+# A crashed verifier is never a valid rejection. A command predicate that
+# rejects must exit 1; a missing binary (127), an unexecutable one (126), a
+# signal, a timeout, any other code, or a Python traceback on exit 1 is a crash
+# that happened to be non-zero, and a contract that rejects garbage only by
+# crashing on it will crash on good output for an unrelated reason too.
+
+CALIBRATION_SCHEMA = "brood_contract_calibration.v1"
+CALIBRATION_STATES = {"CALIBRATED": 0, "CALIBRATION_FAILED": 1}
+CALIBRATION_REFUSED = 2
+TRACEBACK_MARK = "Traceback (most recent call last)"
+
+
+def calibration_refusal(msg):
+    sys.stderr.write(f"calibrate: refused: {msg}\n")
+    sys.exit(CALIBRATION_REFUSED)
+
+
+def calibration_target(pred):
+    """What a predicate looks at, for the report."""
+    return pred.get("path") if pred.get("kind") != "command" else pred.get("run")
+
+
+def calibrate_predicate(pred, fixture_dir):
+    """(outcome, detail), outcome one of pass / reject / crash. Never raises.
+
+    `check` folds every exception into an ordinary FAIL so a verdict is always
+    written; calibration must keep the two apart, so it evaluates directly."""
+    try:
+        if pred.get("kind") != "command":
+            ok, detail = check_predicate(pred, fixture_dir)
+            return ("pass" if ok else "reject"), detail
+        rc, out, err = run(["sh", "-c", pred["run"]], cwd=str(fixture_dir),
+                           timeout=int(pred.get("timeout", 300)))
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException as e:
+        return "crash", f"raised {type(e).__name__}: {e}"
+    tail = (err or out)[-200:]
+    if rc == 0:
+        return "pass", f"rc=0 {tail}".rstrip()
+    # A verifier run as `... 2>&1` puts its traceback on stdout, so look in
+    # both streams: a crash must never pass for a clean rejection.
+    if rc == 1 and not any(TRACEBACK_MARK in (s or "") for s in (out, err)):
+        return "reject", f"rc=1 {tail}".rstrip()
+    why = ("raised a Python traceback" if rc == 1 else
+           "killed by a signal" if rc < 0 or rc >= 128 else
+           "command not found, timed out or not runnable" if rc in (126, 127)
+           else "exited with neither 0 (pass) nor 1 (reject)")
+    return "crash", f"rc={rc}: {why} {tail}".rstrip()
+
+
+def load_calibration_contract(path):
+    """The contract's predicates, or a refusal. Paths must stay inside a
+    fixture: an absolute or escaping path reads the same file whichever
+    fixture is under test, so it cannot be calibrated at all."""
+    p = Path(path)
+    if not p.is_file():
+        calibration_refusal(f"--contract {path} is not a file")
+    raw, err = read_text_bounded(p)
+    if err:
+        calibration_refusal(f"--contract {path}: {err}")
+    try:
+        contract = json.loads(raw)
+    except (ValueError, RecursionError) as e:
+        calibration_refusal(f"--contract {path} is not valid JSON: {e}")
+    problems = contract_problems(contract)
+    if problems:
+        calibration_refusal(f"--contract {path} is malformed: "
+                            + "; ".join(problems[:4]))
+    preds = contract.get("predicates")
+    if not isinstance(preds, list) or not preds:
+        calibration_refusal(f"--contract {path} declares no predicates")
+    for i, pred in enumerate(preds):
+        fault = predicate_fault(pred)
+        if fault:
+            calibration_refusal(f"predicate {i}: {fault}")
+        if pred["kind"] == "command" and not isinstance(pred["run"], str):
+            calibration_refusal(f"predicate {i}: command `run` must be a string")
+        target = pred.get("path")
+        if isinstance(target, str) and (
+                os.path.isabs(target)
+                or os.path.normpath(target).split(os.sep)[0] == ".."):
+            calibration_refusal(
+                f"predicate {i} path {target!r} leaves the fixture directory, "
+                f"so every fixture would read the same file; declare it "
+                f"relative to the contract cwd")
+    return contract
+
+
+def calibrate_fixture(cls, fixture_dir, preds):
+    """Run every predicate against one fixture and judge it for its class."""
+    results = []
+    for i, pred in enumerate(preds):
+        outcome, detail = calibrate_predicate(pred, fixture_dir)
+        results.append({"index": i, "kind": pred.get("kind"),
+                        "target": calibration_target(pred),
+                        "outcome": outcome, "detail": detail})
+    crashed = [r for r in results if r["outcome"] == "crash"]
+    rejected = [r for r in results if r["outcome"] == "reject"]
+    if crashed:
+        why = ("verifier crashed, which is never a valid "
+               + ("pass" if cls == "good" else "rejection"))
+        culprits = crashed
+    elif cls == "good" and rejected:
+        why = "known-good output was rejected"
+        culprits = rejected
+    elif cls != "good" and not rejected:
+        why = ("every predicate accepted output that must fail; they cannot "
+               "tell it from good output")
+        culprits = results
+    else:
+        why, culprits = None, []
+    return {"class": cls, "dir": str(fixture_dir),
+            "required": "pass" if cls == "good" else "clean rejection",
+            "ok": why is None, "reason": why,
+            "culprits": [f"predicate {r['index']} ({r['kind']} "
+                         f"{r['target']!r})" for r in culprits],
+            "predicates": results}
+
+
+def cmd_calibrate(args):
+    fixtures = [("good", args.good)]
+    fixtures += [("empty", d) for d in args.empty]
+    fixtures += [("wrong", d) for d in args.wrong]
+    if not args.empty or not args.wrong:
+        calibration_refusal("pass --good, at least one --empty and at least "
+                            "one --wrong fixture directory")
+    seen = {}
+    for cls, d in fixtures:
+        if not Path(d).is_dir():
+            calibration_refusal(f"--{cls} {d} is not a directory")
+        key = str(Path(d).resolve())
+        if key in seen:
+            calibration_refusal(f"--{cls} {d} is also given as --{seen[key]}; "
+                                f"one directory cannot have two right answers")
+        seen[key] = cls
+    contract = load_calibration_contract(args.contract)
+    preds = contract["predicates"]
+
+    reports = [calibrate_fixture(cls, Path(d).resolve(), preds)
+               for cls, d in fixtures]
+    state = ("CALIBRATED" if all(r["ok"] for r in reports)
+             else "CALIBRATION_FAILED")
+    payload = {"schema": CALIBRATION_SCHEMA, "state": state,
+               "exit_code": CALIBRATION_STATES[state],
+               "contract": str(Path(args.contract).resolve()),
+               "criteria_digest": contract.get("criteria_digest"),
+               "fixtures": reports}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"{state}  ({args.contract})")
+        for r in reports:
+            print(f"  [{'OK' if r['ok'] else 'FAIL'}] {r['class']} "
+                  f"{r['dir']}: needs {r['required']}")
+            if r["reason"]:
+                print(f"      {r['reason']}: {', '.join(r['culprits'])}")
+            for p in r["predicates"]:
+                print(f"      {p['outcome']:6} {p['kind']} {p['detail']}")
+        if state == "CALIBRATED":
+            print("\n  The predicates separated these fixtures. That is "
+                  "evidence about these fixtures,\n  not proof the "
+                  "predicates catch every way the science can fail.")
+    sys.exit(CALIBRATION_STATES[state])
+
+
 # --- cli --------------------------------------------------------------------
 
 def main():
@@ -2103,6 +2280,22 @@ def main():
                         "unresponsive filesystem, which no open() flag can")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("calibrate",
+                       help="prove the predicates pass good output and cleanly "
+                            "reject empty and wrong output, before the run")
+    p.add_argument("--contract", required=True,
+                   help="contract JSON (a contract.json from init, or any "
+                        "object with a predicates list)")
+    p.add_argument("--good", required=True,
+                   help="fixture dir holding known-good outputs: must pass")
+    p.add_argument("--empty", action="append", default=[],
+                   help="fixture dir with no outputs: must reject cleanly")
+    p.add_argument("--wrong", action="append", default=[],
+                   help="fixture dir with format-valid, scientifically wrong "
+                        "outputs: must reject cleanly; repeatable")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_calibrate)
 
     args = ap.parse_args()
     args.fn(args)

@@ -115,6 +115,41 @@ if it silently didn't?*
 Predicate kinds: `exists`, `min_size`, `min_lines`, `log_matches`
 (with `expect` true/false), and `command` (any shell exit code).
 
+## Calibrate predicates before the run
+
+A predicate that has never rejected anything is not yet evidence. Before
+spending compute, run the declared predicates against fixtures whose right
+answer you already know:
+
+```bash
+python3 "$C" calibrate --contract <run-dir>/contract.json \
+  --good fixtures/good --empty fixtures/empty --wrong fixtures/zeros [--wrong ...] [--json]
+```
+
+Each fixture directory stands in for the contract's cwd, so predicate paths
+must be relative and stay inside it (absolute or `..` paths are refused). No
+scheduler is consulted; only the predicates run.
+
+| Fixture | Must | Fails calibration when |
+|---|---|---|
+| `--good` | pass every predicate | any predicate rejects or crashes |
+| `--empty` | be rejected cleanly | every predicate passes, or any crashes |
+| `--wrong` (each) | be rejected cleanly | every predicate passes, or any crashes |
+
+Exit `0` `CALIBRATED`, `1` `CALIBRATION_FAILED` (the report names the fixture
+and the weak or crashing predicates), `2` refused (missing fixture directory,
+malformed contract, no `--empty` or `--wrong`).
+
+**A crashed verifier is never a valid rejection.** A `command` predicate
+rejects by exiting `1`. Exit `126`/`127` (not runnable, not found, timed out),
+a signal, any other code, or exit `1` with a Python traceback is a crash. A
+check that rejects all-zeros output only because it divides by their standard
+deviation will crash on good output for some other reason too. The usual
+finding is that `--output` alone (`exists` + `min_size`) passes a `--wrong`
+fixture of the right shape and size; add a domain predicate that fails it.
+Calibration is evidence about these fixtures, not proof the predicates catch
+every failure.
+
 ## Input identity at genomics scale
 
 Digesting a multi-TB dataset is not viable, so `init` records the strongest
