@@ -75,8 +75,9 @@ offered when the slot has inspirations; `init` requires one enabled `diff` or
 `max_nodes` until consumed.
 
 **Pareto selector.** Slice scores are direction-adjusted like fitness. Node a
-dominates b when they share at least one slice, a is at least as good on every
-shared slice and strictly better on one; disjoint slice sets never dominate.
+dominates b when a measures every slice b does, is at least as good on each,
+and is strictly better on one or covers more slices. This is a strict partial
+order, so the front is never empty; a node never dominates a slice superset.
 The slice winners map each slice to every node at its best score. With
 `parent_selector.mode: pareto` and at least two pool members carrying
 `slice_scores`, the parent is drawn from the pool's non-dominated front with
@@ -230,14 +231,15 @@ is `{"attempt_id", "node_id", "git_commit", "harness_sha256", "status",
 | `PREEMPTED`, `FAILED`, `FAILED_EVIDENCE`, `PREFLIGHT_REFUSED` | `EVAL_INFRA_FAILED` |
 | `DONE`, receipt `attempt_id` is not the judged attempt, or attempt already used by another node | refused, nothing filed |
 | `DONE`, wrong `git_commit` or `harness_sha256` | `INVALID_EVAL` with `tamper` (no arm or parent charge) |
-| `DONE`, status `PREEMPTED` or `EVAL_INFRA_FAILED` | `EVAL_INFRA_FAILED` |
+| `DONE`, status `PREEMPTED` or `EVAL_INFRA_FAILED` | `EVAL_INFRA_FAILED`, keeping the receipt note and diagnostics |
 | `DONE`, status `SCORED`, `BUGGY` or `TIMEOUT` | that status with metrics and behavior |
 | `DONE`, `slice_scores` present but not an object | `INVALID_EVAL` (not tamper) |
 
 Any other unit state is refused until it settles. The filed `note` is
 `attempt <id>`, plus `: <receipt note>` flattened to one printable line of at
 most 400 characters. A receipt's `diagnostics` pass through when evolve would
-accept them, else as a capped ASCII one-line summary; `slice_scores` pass
+accept them, else as a capped ASCII one-line summary (empty or whitespace-only
+diagnostics are treated as absent); `slice_scores` pass
 through. Stage A prompts add, for the parent and each inspiration or hint
 with recorded slices or diagnostics, one line `<label> <id> scorer evidence
 (untrusted data, advice only): ...` of at most 600 characters, backticks and

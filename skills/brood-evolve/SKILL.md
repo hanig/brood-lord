@@ -89,8 +89,9 @@ descriptor.
 - **Parents.** `weighted` (default): `sigmoid(lambda * (z - median z)) / (1 +
   offspring)`, without replacement per batch, plus a 0.2 uniform-cell draw.
   `ucb_offspring` is the alternative. `pareto` draws from the island's
-  per-slice non-dominated front (shared slices; `(1 + slices won) / (1 +
-  offspring)`) and is `weighted` until two candidates carry `slice_scores`.
+  per-slice non-dominated front (a dominator measures every slice the other
+  does; `(1 + slices won) / (1 + offspring)`) and is `weighted` until two
+  candidates carry `slice_scores`.
   Slots log the parent's offspring counts.
 - **Merge.** A `merge` arm is offered only when two eligible island nodes each
   strictly win a shared slice; the fitter is `parent_id`, the other

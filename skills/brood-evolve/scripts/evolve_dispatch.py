@@ -471,17 +471,22 @@ def eval_payload(nid, node_commit, digest, us, attempt):
                    % (receipt.get("harness_sha256"), digest))
     if bad:  # tamper: INVALID_EVAL without charging the arm or the parent
         return {"node": nid, "status": "INVALID_EVAL", "tamper": True, "note": "; ".join(bad)}
-    status = receipt.get("status")
+    status, note = receipt.get("status"), receipt.get("note")
     if status in ("PREEMPTED", "EVAL_INFRA_FAILED"):
-        return {"node": nid, "status": "EVAL_INFRA_FAILED", "note": "scorer reported " + status}
-    if status not in ("SCORED", "BUGGY", "TIMEOUT"):
+        out = {"node": nid, "status": "EVAL_INFRA_FAILED",
+               "note": "attempt %s: scorer reported %s: %s" % (attempt, status, flat(note, MAX_NOTE))
+               if note else "scorer reported " + status}
+    elif status in ("SCORED", "BUGGY", "TIMEOUT"):
+        out = {"node": nid, "status": status, "metrics": receipt.get("metrics"),
+               "behavior": receipt.get("behavior"),
+               "note": "attempt %s: %s" % (attempt, flat(note, MAX_NOTE)) if note else "attempt " + attempt}
+    else:
         raise Refusal("receipt status %r is not SCORED, BUGGY, TIMEOUT or PREEMPTED" % (status,))
-    note = receipt.get("note")
-    out = {"node": nid, "status": status, "metrics": receipt.get("metrics"),
-           "behavior": receipt.get("behavior"),
-           "note": "attempt %s: %s" % (attempt, flat(note, MAX_NOTE)) if note else "attempt " + attempt}
-    if receipt.get("diagnostics") is not None:
-        out["diagnostics"] = bounded_diagnostics(receipt["diagnostics"])
+    diagnostics = bounded_diagnostics(receipt.get("diagnostics"))
+    if diagnostics is not None:
+        out["diagnostics"] = diagnostics
+    if out["status"] == "EVAL_INFRA_FAILED":
+        return out
     slices = receipt.get("slice_scores")
     if slices is not None and not isinstance(slices, dict):
         return dict(out, status="INVALID_EVAL", note="attempt %s: receipt slice_scores is not a "
@@ -492,15 +497,19 @@ def eval_payload(nid, node_commit, digest, us, attempt):
 
 
 def bounded_diagnostics(raw):
-    """The scorer's diagnostics if evolve.py would accept them, else a capped one-line summary."""
+    """The scorer's diagnostics if evolve.py would accept them, else a capped one-line summary;
+    None (omit the key) when absent or only whitespace."""
+    if raw is None:
+        return None
     try:
-        return P.check_diagnostics(raw, lambda v: len(E.canon(v)))
+        value = P.check_diagnostics(raw, lambda v: len(E.canon(v)))
     except (ValueError, TypeError):
         text = raw if isinstance(raw, str) else json.dumps(raw, sort_keys=True, default=str)
         text = flat(text, P.MAX_DIAG_CHARS).encode("ascii", "replace").decode("ascii")
         while len(E.canon(text)) > P.MAX_DIAG_CHARS:  # quotes and backslashes escape to two
             text = text[:-4] + "..."
-        return text
+        value = text
+    return None if isinstance(value, str) and not value.strip() else value
 
 
 def cmd_ingest_eval(a, state_dir):

@@ -286,7 +286,7 @@ def select_parent(rng, pool, z, offspring, occupants, sel, slices=None, directio
         sliced = {c: {"slice_scores": (slices or {}).get(c)} for c in pool
                   if (slices or {}).get(c)}
         if len(sliced) >= 2:
-            front = pareto_front(sliced, direction)
+            front = pareto_front(sliced, direction) or sorted(sliced)
             wins = slice_win_counts(sliced, direction)
             return weighted_draw(rng, front, [(1.0 + wins[c]) / (1.0 + offspring[c])
                                               for c in front]), "pareto"
@@ -336,13 +336,15 @@ def _oriented(nodes, direction):
 
 
 def dominates(a, b):
-    """a, b oriented {slice: score}: >= on every shared slice and > on one (none shared: no)."""
-    shared = sorted(set(a) & set(b))
-    return bool(shared) and all(a[k] >= b[k] for k in shared) and any(a[k] > b[k] for k in shared)
+    """a, b oriented {slice: score}: a measures every slice b does, is >= on each, and is > on
+    one or covers more slices. A strict partial order, so a front is never empty."""
+    if not set(b) <= set(a) or not all(a[k] >= b[k] for k in b):
+        return False
+    return len(a) > len(b) or any(a[k] > b[k] for k in b)
 
 
 def pareto_front(nodes, direction):
-    """Sorted ids no other node dominates over their shared slices.
+    """Sorted ids no other node dominates (see `dominates`).
 
     `nodes` maps id -> {"slice_scores"?, "fitness"?}. With no slice_scores at all
     the front is every node tied at the best scalar fitness; once any node has

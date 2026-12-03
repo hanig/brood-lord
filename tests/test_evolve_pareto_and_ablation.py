@@ -105,6 +105,22 @@ class ParetoPolicy(unittest.TestCase):
         self.assertEqual(len(outs), 1)
         self.assertNotIn("C", json.loads(outs.pop())[0])
 
+    def test_partial_slice_sets_cannot_cycle_into_an_empty_front(self):
+        # Pairwise over shared slices A>B (x), B>C (y), C>A (z): the old rule left no front.
+        cyc = {"A": {"x": 1.0, "z": 0.0}, "B": {"x": 0.0, "y": 1.0}, "C": {"y": 0.0, "z": 1.0}}
+        self.assertEqual(P.pareto_front({k: {"slice_scores": v} for k, v in cyc.items()}, "higher"),
+                         ["A", "B", "C"])
+        sel = dict(P.DEFAULTS["parent_selector"], mode="pareto")
+        pool, off = sorted(cyc), {c: 0 for c in cyc}
+        for g in range(20):
+            parent, how = P.select_parent(P.rng_for("s", g, 0), pool, P.zscores({c: 0.5 for c in cyc}),
+                                          off, pool, sel, cyc, "higher")
+            self.assertEqual((parent in cyc, how), (True, "pareto"))
+        # A superset at least as good dominates; a subset never dominates its superset.
+        self.assertTrue(P.dominates({"x": 1.0, "y": 0.0}, {"x": 1.0}))
+        self.assertFalse(P.dominates({"x": 1.0}, {"x": 0.0, "y": 5.0}))
+        self.assertFalse(P.dominates({"x": 1.0}, {"x": 1.0}))
+
     def test_slice_and_diagnostic_validators(self):
         for bad in ({}, {"": 1.0}, {"a": "NaN"}, {"a": True}, {"a\n": 1.0}, [1.0],
                     {"s%d" % i: 1.0 for i in range(65)}):
@@ -195,6 +211,33 @@ class Diagnostics(World):
         self.assertNotIn("diagnostics", self.node(nid))
         self.evolve("plan-next")
         self.assertNotIn("scorer evidence", self.mutate_plan()["units"][0]["prompt"])
+
+    def blank_diagnostics_are_absent(self, blank):
+        nid, out = self.scored_draft(diagnostics=blank)
+        self.assertEqual(out["status"], "ELITE")
+        self.assertNotIn("diagnostics", self.node(nid))
+        self.assertEqual(self.evolve("verify")["ok"], True)
+
+    def test_empty_diagnostics_are_absent(self):
+        self.blank_diagnostics_are_absent("")
+
+    def test_whitespace_only_diagnostics_are_absent(self):
+        self.blank_diagnostics_are_absent("   ")
+        self.assertIsNone(D.bounded_diagnostics("\n\t "))
+
+    def test_infra_receipt_keeps_its_note_and_diagnostics(self):
+        for status in ("EVAL_INFRA_FAILED", "PREEMPTED"):
+            nid, out = self.scored_draft(status=status, note="node lost\nmid-run",
+                                         diagnostics={"stage": "load", "rows": 12})
+            self.assertEqual(out["status"], "EVAL_INFRA_FAILED")
+            node = self.node(nid)
+            self.assertEqual(node["reason"], "attempt evolve-eval-%s-a%d: scorer reported %s: "
+                             "node lost mid-run" % (nid, 2 if nid == "n0001" else 4, status))
+            self.assertEqual(node["diagnostics"], {"stage": "load", "rows": 12})
+        nid, _out = self.scored_draft(status="PREEMPTED")  # no note: the legacy note
+        self.assertEqual(self.node(nid)["reason"], "scorer reported PREEMPTED")
+        self.assertNotIn("diagnostics", self.node(nid))
+        self.assertEqual(self.evolve("verify")["ok"], True)
 
     def test_a_non_object_slice_map_in_a_receipt_is_invalid(self):
         _nid, out = self.scored_draft(slice_scores=[0.1, 0.2])
