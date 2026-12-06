@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "board_id": "677accaffa0a",
+  "repo": "/work/project",
+  "commit": "4015b57a143aec5156fd1444a017a32137a3fd0f",
+  "tree_sha": "80655da8d80aaaf92ce5357e7828dc09adb00993",
+  "snapshot_verified": true,
+  "scope": {"kind": "full", "focus": [], "files_total": 7, "files_in_scope": 5, "excluded": [{"path": "assets/logo.png", "reason": "binary_file"}, {"path": "link.py", "reason": "symlink", "target": "../../outside"}]},
+  "roster": [{"seat": "openai", "model": "family-a/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 4, "invalid_scope_paths": []}, {"seat": "google", "model": "family-b/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 4, "invalid_scope_paths": []}, {"seat": "anthropic", "model": "family-c/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 4, "invalid_scope_paths": []}, {"seat": "meta", "model": "family-d/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 4, "invalid_scope_paths": []}],
+  "status": "unresolved_dispute",
+  "incomplete_reasons": [],
+  "confirmed_bugs": [],
+  "disputed_bugs": [{"crux_id": "C1", "origin_finding_ids": ["openai:F1"], "location": "src/eval.py:3-5", "mechanism": "scaler fit on all rows", "result_impact": "Table 2 AUC is inflated", "votes": {"agree": ["openai", "google"], "disagree": ["anthropic", "meta"], "uncertain": []}, "disposition_reason": "panel_split_2_agree_2_disagree_0_uncertain_of_4"}],
+  "dismissed_bugs": [],
+  "ratification": {"pass": 1, "votes": {"openai": "approve", "google": "approve", "anthropic": "approve", "meta": "approve"}, "ratified": true},
+  "derived_from": {"board.json": "7b8acdc83da9d66ce27e5ed0e5e848586b9ddbafdc8d588b3f17c6db97b29863", "manifest.json": "a5b824c525c672dbd7a57eeddc1188ae3a650d77a358f42b692512da0d5760e5"},
+  "scope_note": "Panel audit of commit 4015b57a143aec5156fd1444a017a32137a3fd0f. 'clean': all 4 seats completed it with no confirmed or disputed finding; not proof of no bugs. Confirmed bugs need reproduction before fixing."
+}

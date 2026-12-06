@@ -49,6 +49,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import audit
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 FAMILIES_PATH = ROOT / "families.json"
@@ -1218,7 +1220,8 @@ def format_cruxes(cruxes, reader, labels):
     return "\n\n".join(blocks)
 
 
-def crossexam_packet(reader, k, brief, cruxes, posts, labels, red):
+def crossexam_packet(reader, k, brief, cruxes, posts, labels, red,
+                     audit_mode=False, extra=None):
     mine = labels[reader]
     own = posts.get(reader)
     others = []
@@ -1232,7 +1235,8 @@ def crossexam_packet(reader, k, brief, cruxes, posts, labels, red):
             mine[seat], body,
             "\n\nClaims and confidences:\n" + listed if listed else ""))
     red_block = render("redteam.md") if reader == red else ""
-    return render("crossexam.md", round=str(k), n=str(len(labels)),
+    return render("audit_crossexam.md" if audit_mode else "crossexam.md",
+                  round=str(k), n=str(len(labels)), **(extra or {}),
                   brief=brief, cruxes=format_cruxes(cruxes, reader, mine),
                   own=own["text"].strip() if own else
                   "(you did not post in the previous round)",
@@ -1278,6 +1282,14 @@ def seat_line(meta):
 
 
 # ------------------------------------------------------------------ commands
+
+def audit_call(fn, *args, code=2):
+    """Run a code-audit step; its refusals and violations exit non-zero."""
+    try:
+        return fn(*args)
+    except audit.AuditError as exc:
+        die(str(exc), code)
+
 
 def cmd_resolve(args):
     resolve(effort=args.effort, lor_only=resolve_lor_mode(args.lor))
@@ -1362,6 +1374,14 @@ def cmd_new(args):
     brief = Path(args.brief).expanduser()
     if not brief.is_file():
         die("no brief at %s" % brief)
+    pin = None
+    if args.mode == "code-audit":
+        if not args.repo:
+            die("--mode code-audit needs --repo PATH")
+        pin = audit_call(audit.pin_repo, args.repo, args.ref or "HEAD",
+                         args.focus or [], board)
+    elif args.repo or args.ref or args.focus:
+        die("--repo, --ref and --focus need --mode code-audit")
     config = load_config()
     lor_mode = resolve_lor_mode(args.lor, config=config)
     if lor_mode:
@@ -1375,6 +1395,9 @@ def cmd_new(args):
             extra = ensure_lor_route(entry, args.effort or roster["effort"])
             if extra:
                 entry["routes"].append(extra)
+        if pin:
+            entry["routes"], blind = audit.readable_routes(entry["routes"])
+            entry["skipped"] = list(entry.get("skipped") or []) + blind
         board_seats[k] = entry
     if args.seats:
         seats = args.seats.split(",")
@@ -1394,11 +1417,18 @@ def cmd_new(args):
         shutil.copyfile(source, board / "attachments" / source.name)
     board_id = hashlib.sha256(("%s:%s" % (board, utc_now())).encode()
                               ).hexdigest()[:12]
-    write_json(board / "board.json", {
+    board_meta = {
         "id": board_id, "created": utc_now(), "seats": seats,
         "effort": args.effort or roster["effort"],
         "max_rounds": args.max_rounds or config.get("max_rounds", 3),
-        "lor": lor_mode})
+        "lor": lor_mode}
+    if pin:
+        board_meta.update(audit_call(audit.init_audit_board, board, board_id,
+                                     pin))
+        if len(seats) < audit.MIN_SEATS:
+            print("WARNING: %d seats; the verdict stays incomplete below %d"
+                  % (len(seats), audit.MIN_SEATS))
+    write_json(board / "board.json", board_meta)
     write_json(board / "roster.json", {
         "resolved_at": roster["resolved_at"],
         "seats": {k: board_seats[k] for k in seats}})
@@ -1419,8 +1449,11 @@ def cmd_round(args):
     seats = meta["seats"]
     chosen = args.seats.split(",") if args.seats else seats
     prefer = dict(item.split("=", 1) for item in args.route or [])
+    audit_mode = audit.is_audit(meta)
+    extra = audit.packet_values(board, meta) if audit_mode else {}
     if k == 0:
-        packets = {s: render("round0.md", n=str(len(seats)), brief=brief)
+        packets = {s: render("audit_round0.md" if audit_mode else "round0.md",
+                             n=str(len(seats)), brief=brief, **extra)
                    for s in chosen}
     else:
         cruxes = read_json(board / ("r%d-cruxes.json" % k))
@@ -1436,10 +1469,14 @@ def cmd_round(args):
         red = red_team_seat(k, seats)
         write_json(out_dir / "labels.json", {"labels": labels,
                                              "red_team": red})
-        packets = {s: crossexam_packet(s, k, brief, cruxes["cruxes"], posts,
-                                       labels, red) for s in chosen}
+        shown = audit.crux_view(cruxes["cruxes"]) if audit_mode \
+            else cruxes["cruxes"]
+        packets = {s: crossexam_packet(s, k, brief, shown, posts, labels, red,
+                                       audit_mode, extra) for s in chosen}
     images = images_of(board)
     attachments = attachments_of(board)
+    if audit_mode:
+        attachments += audit.seat_attachments(board)
     jobs = []
     for seat in chosen:
         if (out_dir / (seat + ".md")).exists() and not args.force:
@@ -1476,7 +1513,13 @@ def cmd_round(args):
             attachments=attachments)))
     if args.dry_run or not jobs:
         return
+    phase = "round %d" % k
+    before = audit_call(audit.verify_boundaries, board, meta, phase + " pre",
+                        code=4) if audit_mode else None
     results = run_all(jobs, "round %d" % k)
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " post",
+                   before, code=4)
     failed = [s for s, m in results.items() if m.get("failed")]
     if failed:
         print("FAILED seats: %s (rerun: conclave.py round %s %d --seats %s)"
@@ -1491,6 +1534,8 @@ def cmd_digest(args):
     k = args.round if args.round is not None else latest_round(board)
     if k is None:
         die("no rounds yet")
+    if k == 0 and audit.is_audit(meta):
+        return audit_call(audit.print_round0_digest, board, meta)
     print("# Round %d digest (moderator only: real names)\n" % k)
     cruxes = (read_json(board / ("r%d-cruxes.json" % k)) or {}).get(
         "cruxes", []) if k else []
@@ -1659,21 +1704,34 @@ def cmd_ratify(args):
     last = latest_round(board)
     chosen = args.seats.split(",") if args.seats else meta["seats"]
     prefer = dict(item.split("=", 1) for item in args.route or [])
+    audit_mode = audit.is_audit(meta)
+    extra = {"dispositions": audit_call(audit.dispositions_text, board)} \
+        if audit_mode else {}
+    attachments = audit.seat_attachments(board) if audit_mode else None
     jobs = []
     for seat in chosen:
         own = read_post(board, last, seat) if last is not None else None
         # The whole post, JSON included: the statement quotes bottom lines,
         # and a seat must see its own to check the quote.
-        packet = render("ratify.md", statement=statement.read_text(),
+        packet = render("audit_ratify.md" if audit_mode else "ratify.md",
+                        statement=statement.read_text(),
                         own=own["text"].strip() if own else "(none)",
-                        label="one of %d panelists" % len(meta["seats"]))
+                        label="one of %d panelists" % len(meta["seats"]),
+                        **extra)
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
         (out_dir / "packets" / (seat + ".md")).write_text(packet)
         jobs.append((seat, lambda seat=seat, packet=packet: run_seat(
             seat, roster["seats"][seat], packet, [], out_dir,
             args.timeout * 60, args.effort or meta["effort"],
-            prefer.get(seat), lor_only=lor_mode, board_dir=board)))
+            prefer.get(seat), lor_only=lor_mode, board_dir=board,
+            attachments=attachments)))
+    phase = "ratification pass %d" % n
+    before = audit_call(audit.verify_boundaries, board, meta, phase + " pre",
+                        code=4) if audit_mode else None
     run_all(jobs, "ratification pass %d" % n)
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " post",
+                   before, code=4)
     args.pass_number = n
     cmd_tally(args)
 
@@ -1716,6 +1774,8 @@ def cmd_tally(args):
     text = "\n".join(lines + [""] + detail) + "\n"
     (out_dir / "tally.md").write_text(text)
     print(text)
+    if audit.is_audit(meta):
+        write_audit_verdict(board)
     if unvoted:
         # Silence is not consent: a failed, missing or unparsed vote leaves
         # the statement unratified whatever the other seats said.
@@ -1768,6 +1828,34 @@ def cmd_export(args):
     path = board / "transcript.md"
     path.write_text("\n".join(out) + "\n")
     print("wrote %s" % path)
+    if audit.is_audit(meta):
+        write_audit_verdict(board)
+
+
+def write_audit_verdict(board, out=None):
+    verdict, errors, path = audit_call(audit.write_verdict, board, out)
+    print("wrote %s\n%s" % (path, audit.summary(verdict)))
+    if errors:
+        die("the computed verdict fails validation: %s" % "; ".join(errors))
+    return verdict
+
+
+def cmd_verdict(args):
+    board, meta, roster = load_board(args.board)
+    if not audit.is_audit(meta):
+        die("%s is not a code-audit board" % board)
+    if not args.verify:
+        write_audit_verdict(board, args.out)
+        return
+    path = Path(args.out) if args.out else board / audit.VERDICT_NAME
+    verdict = read_json(path)
+    if verdict is None:
+        die("no readable verdict at %s" % path)
+    errors = audit_call(audit.verify_verdict, board, verdict)
+    if errors:
+        print("INVALID %s:\n%s" % (path, "\n".join("  " + e for e in errors)))
+        sys.exit(1)
+    print("verified %s\n%s" % (path, audit.summary(verdict)))
 
 
 def _add_lor_flags(parser):
@@ -1810,6 +1898,12 @@ def main(argv=None):
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--resolve", action="store_true",
                    help="re-resolve the roster even if it is fresh")
+    p.add_argument("--mode", choices=("general", "code-audit"),
+                   default="general", help="code-audit: see SKILL.md")
+    p.add_argument("--repo", help="code-audit: git worktree to audit")
+    p.add_argument("--ref", help="code-audit: commit to pin (HEAD)")
+    p.add_argument("--focus", action="append",
+                   help="code-audit: repo-relative path (repeatable)")
     _add_lor_flags(p)
     p.set_defaults(func=cmd_new)
 
@@ -1862,6 +1956,13 @@ def main(argv=None):
     p = sub.add_parser("export", help="transcript with real model names")
     p.add_argument("board")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("verdict", help="code-audit: audit-verdict.json")
+    p.add_argument("board")
+    p.add_argument("--out", help="verdict path (BOARD/audit-verdict.json)")
+    p.add_argument("--verify", action="store_true",
+                   help="check an existing verdict against the board")
+    p.set_defaults(func=cmd_verdict)
 
     args = parser.parse_args(argv)
     args.func(args)
