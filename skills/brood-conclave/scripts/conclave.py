@@ -1283,14 +1283,6 @@ def seat_line(meta):
 
 # ------------------------------------------------------------------ commands
 
-def audit_call(fn, *args, code=2):
-    """Run a code-audit step; its refusals and violations exit non-zero."""
-    try:
-        return fn(*args)
-    except audit.AuditError as exc:
-        die(str(exc), code)
-
-
 def cmd_resolve(args):
     resolve(effort=args.effort, lor_only=resolve_lor_mode(args.lor))
 
@@ -1514,12 +1506,11 @@ def cmd_round(args):
     if args.dry_run or not jobs:
         return
     phase = "round %d" % k
-    before = audit_call(audit.verify_boundaries, board, meta, phase + " pre",
-                        code=4) if audit_mode else None
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
     results = run_all(jobs, "round %d" % k)
     if audit_mode:
-        audit_call(audit.verify_boundaries, board, meta, phase + " post",
-                   before, code=4)
+        audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
     failed = [s for s, m in results.items() if m.get("failed")]
     if failed:
         print("FAILED seats: %s (rerun: conclave.py round %s %d --seats %s)"
@@ -1726,12 +1717,11 @@ def cmd_ratify(args):
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
             attachments=attachments)))
     phase = "ratification pass %d" % n
-    before = audit_call(audit.verify_boundaries, board, meta, phase + " pre",
-                        code=4) if audit_mode else None
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
     run_all(jobs, "ratification pass %d" % n)
     if audit_mode:
-        audit_call(audit.verify_boundaries, board, meta, phase + " post",
-                   before, code=4)
+        audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
     args.pass_number = n
     cmd_tally(args)
 
@@ -1830,6 +1820,14 @@ def cmd_export(args):
     print("wrote %s" % path)
     if audit.is_audit(meta):
         write_audit_verdict(board)
+
+
+def audit_call(fn, *args, code=2):
+    """Run a code-audit step; its refusals and violations exit non-zero."""
+    try:
+        return fn(*args)
+    except audit.AuditError as exc:
+        die(str(exc), code)
 
 
 def write_audit_verdict(board, out=None):

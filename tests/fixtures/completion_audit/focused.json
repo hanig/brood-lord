@@ -14,5 +14,5 @@
   "dismissed_bugs": [],
   "ratification": {"pass": 1, "votes": {"openai": "approve", "google": "approve", "anthropic": "approve", "meta": "approve"}, "ratified": true},
   "derived_from": {"board.json": "ba00bc0ef57c7cd952495138d4f2bac58a7c1468112e24e1a44f7c5d0b02f73d", "manifest.json": "e2ad7b1ca804ef263e8d78c63a5073b338340f5788014a3d6a77cfdbadc1ba37"},
-  "scope_note": "Panel audit of commit 4015b57a143aec5156fd1444a017a32137a3fd0f. 'clean': all 4 seats completed it with no confirmed or disputed finding; not proof of no bugs. Confirmed bugs need reproduction before fixing. Focused on src/eval.py: not a whole-codebase audit."
+  "scope_note": "'clean' (4 seats, no confirmed or disputed finding) is not proof of no bugs; reproduce confirmed bugs before fixing. Focused on src/eval.py: not a whole-codebase audit."
 }

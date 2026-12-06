@@ -1,8 +1,6 @@
-"""brood-conclave code-audit mode: pin a repository into a verified
-snapshot (blobs from the object store, never `git archive`), check the
-read-only boundary around every phase (deterministic detection, not OS
-sandboxing), validate round 0, and compute audit-verdict.json from board
-files alone. Standard library only; no model id is named here."""
+"""brood-conclave code-audit mode: a verified snapshot from git blobs, read-only
+boundary checks around every phase (detection, not sandboxing), and
+audit-verdict.json from board files alone. No model id is named here."""
 
 import datetime
 import hashlib
@@ -28,8 +26,6 @@ EXCLUDE_REASONS = ("binary_file", "outside_focus", "git_submodule", "symlink")
 # checks every other route, lor included.
 BLIND_HARNESSES = ("agy", "pi", "claude")
 FINDING_FIELDS = ("id", "title", "location", "mechanism", "result_impact", "evidence")
-BUG_FIELDS = ("crux_id", "origin_finding_ids", "location", "mechanism",
-              "result_impact", "votes", "disposition_reason")
 OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 LOCATION = re.compile(r"^(?P<path>.+?)(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?$")
@@ -349,9 +345,9 @@ def readable_routes(routes):
              for r in routes if r.get("harness") in BLIND_HARNESSES])
 
 
-def verify_boundaries(board, meta, phase, before=None):
-    """Check the snapshot and the live repo, record the check, and raise
-    AuditError on any drift. Returns the repo state for the post check."""
+def verify_boundaries(board, meta, phase):
+    """Check the snapshot and the live repo against the pin, record the
+    check, and raise AuditError on any drift."""
     board, audit = Path(board), meta["audit"]
     problems = snapshot_problems(board, audit)
     try:
@@ -361,8 +357,9 @@ def verify_boundaries(board, meta, phase, before=None):
         problems.append("repo unreadable: %s" % exc)
     if state and state["porcelain"].strip():
         problems.append("repo worktree is dirty:\n%s" % state["porcelain"][:2000])
-    if state and before is not None and before.get("head") != state["head"]:
-        problems.append("repo HEAD moved from %s to %s" % (before.get("head"), state["head"]))
+    if state and state["head"] != audit.get("head_commit"):
+        problems.append("repo HEAD moved from pinned head %s to %s"
+                        % (audit.get("head_commit"), state["head"]))
     path = board / "boundary-state.json"
     data = _read_json(path)
     data = data if isinstance(data, dict) else {}
@@ -374,13 +371,11 @@ def verify_boundaries(board, meta, phase, before=None):
     if problems:
         found = _read_json(board / "boundary-violations.json")
         found = found if isinstance(found, list) else []
-        found.append({"phase": phase, "at": _now(), "before": before,
-                      "after": state, "problems": problems})
+        found.append({"phase": phase, "at": _now(), "repo": state, "problems": problems})
         _write_json(board / "boundary-violations.json", found)
-        raise AuditError("read-only boundary violated (%s):\n  %s\nThis is deterministic "
-            "detection, not sandboxing; the audit verdict is now incomplete."
+        raise AuditError("read-only boundary violated (%s):\n  %s\nThis is detection, "
+            "not sandboxing; the audit verdict is now incomplete."
             % (phase, "\n  ".join(problems)))
-    return state
 
 
 def packet_values(board, meta):
@@ -408,6 +403,8 @@ def crux_view(cruxes):
 
 
 def location_problem(location, index):
+    if location in index:
+        return ""
     match = LOCATION.match(location)
     entry = index.get(match.group("path")) if match else None
     if entry is None:
@@ -462,9 +459,9 @@ def seat_round0(board, seat, index, challenge):
     if not isinstance(scope, list) or not scope:
         row["errors"].append("inspected_scope is empty or not a list")
     for item in scope if isinstance(scope, list) else []:
-        prefix = str(item).rstrip("/") + "/"
-        matched = set() if not isinstance(item, str) else {item} \
-            if item in index else {p for p in index if p.startswith(prefix) and prefix != "/"}
+        name = item.rstrip("/") if isinstance(item, str) else ""
+        matched = set() if not name else {item} if item in index else set(index) \
+            if name == "." else {p for p in index if p.startswith(name + "/")}
         if matched:
             row["covered"] |= matched
         else:
@@ -472,67 +469,88 @@ def seat_round0(board, seat, index, challenge):
     if row["invalid_scope_paths"]:
         row["errors"].append("inspected_scope paths not in the manifest: %s"
                              % ", ".join(row["invalid_scope_paths"]))
+    uncovered = sorted(p for p, f in index.items() if f.get("in_scope") and p not in row["covered"])
+    if uncovered:
+        row["errors"].append("inspected_scope omits %d in-scope file(s): %s"
+                             % (len(uncovered), ", ".join(uncovered[:5])))
     note = data.get("uninspected_note")
     if note is not None and not (isinstance(note, str) and not note.strip()):
         row["errors"].append("uninspected_note declares an omission: %s" % str(note)[:300])
-    ids = set()
-    for number, finding in enumerate(data["findings"], 1):
+    row["findings"], errors = _findings(data["findings"], seat + ":", index, 0)
+    row["errors"] += errors
+    return row
+
+
+def _findings(raw, prefix, index, k):
+    """(items, errors) for one post's findings raised in round k."""
+    items, errors, ids = [], [], set()
+    for number, finding in enumerate(raw, 1):
         fid = finding.get("id") if isinstance(finding, dict) else None
         name = fid if _text(fid) else "#%d" % number
         problems = finding_problems(finding, index) + (
             ["duplicate finding id"] if name in ids else [])
         ids.add(name)
-        row["findings"].append({"origin": "%s:%s" % (seat, name), "problems": problems,
-            "finding": finding if isinstance(finding, dict) else {}})
-        row["errors"] += ["finding %s: %s" % (name, p) for p in problems]
-    return row
+        items.append({"origin": prefix + name, "round": k,
+                      "finding": finding if isinstance(finding, dict) else {}})
+        errors += ["finding %s: %s" % (name, p) for p in problems]
+    return items, errors
+
+
+def _index(board):
+    manifest = _read_json(Path(board) / "manifest.json") or {}
+    return {f["path"]: f for f in manifest.get("files") or []
+            if isinstance(f, dict) and isinstance(f.get("path"), str)}
 
 
 def round0_report(board, meta):
-    manifest = _read_json(Path(board) / "manifest.json") or {}
-    index = {f["path"]: f for f in manifest.get("files") or []
-             if isinstance(f, dict) and isinstance(f.get("path"), str)}
+    index = _index(board)
     return [seat_round0(board, seat, index, meta["audit"]["read_challenge"])
             for seat in meta.get("seats") or []]
 
 
-def fast_path(meta, rows):
-    """(eligible, reasons) for skipping cross-examination."""
-    seats = meta.get("seats") or []
-    reasons = ["%d seats; the fast path needs at least %d" % (
-        len(seats), MIN_SEATS)] if len(seats) < MIN_SEATS else []
-    for row in rows:
-        if row["errors"]:
-            reasons.append("%s: %s" % (row["seat"], "; ".join(row["errors"])))
-        elif row["findings"]:
-            reasons.append("%s reported %d findings" % (row["seat"], len(row["findings"])))
-    return not reasons, reasons
+def all_findings(board, meta, rows, rounds):
+    """({origin: item}, errors): round 0 plus each round k's new_findings."""
+    index, errors = _index(board), []
+    found = {item["origin"]: item for row in rows for item in row["findings"]}
+    for k, seat in [(k, s) for k in rounds for s in meta.get("seats") or []]:
+        status, data = _post_status(Path(board) / ("r%d" % k), seat, "positions")
+        raw = data.get("new_findings", []) if status == "answered" else []
+        items, errs = _findings(raw if isinstance(raw, list) else [None],  # one bad entry
+                                "r%d:%s:" % (k, seat), index, k)
+        errors += ["%s: round %d %s" % (seat, k, e) for e in errs]
+        found.update((item["origin"], item) for item in items)
+    return found, errors
+
+
+def _crux_files(board):
+    """Round numbers m >= 1 that have an r<m>-cruxes.json."""
+    return sorted(int(n) for n in (p.name[1:-12] for p in Path(board).glob("r*-cruxes.json"))
+                  if n.isdigit() and int(n) >= 1)
 
 
 def print_round0_digest(board, meta):
-    rows = round0_report(board, meta)
+    rows, seats = round0_report(board, meta), meta.get("seats") or []
+    reasons = ["%d seats; the fast path needs at least %d" % (
+        len(seats), MIN_SEATS)] if len(seats) < MIN_SEATS else []
+    reasons += ["%s: %s" % (r["seat"], "; ".join(r["errors"])) if r["errors"] else
+                "%s reported %d findings" % (r["seat"], len(r["findings"]))
+                for r in rows if r["errors"] or r["findings"]]
     print("# Round 0 code-audit digest (moderator only: real names)\n")
     for row in rows:
-        print("- %s: %s, read challenge %s, %d scope files, %d invalid scope "
-              "paths, %d findings" % (row["seat"], row["status"],
-                  "pass" if row["read_challenge_passed"] else "FAIL",
-                  len(row["covered"]), len(row["invalid_scope_paths"]), len(row["findings"])))
+        print("- %s: %s, read challenge %s, %d scope files, %d invalid, %d findings" % (
+            row["seat"], row["status"], "pass" if row["read_challenge_passed"] else "FAIL",
+            len(row["covered"]), len(row["invalid_scope_paths"]), len(row["findings"])))
         for err in row["errors"]:
             print("  INVALID: %s" % err)
     print("\n## Candidate findings\n")
     for item in [i for row in rows for i in row["findings"]]:
         print("- **%s** %s" % (item["origin"], json.dumps(item["finding"], indent=2)))
-    eligible, reasons = fast_path(meta, rows)
-    if eligible:
-        print("\nFAST_PATH_ELIGIBLE: all %d seats passed read-challenge, "
-              "accounted for scope with 0 invalid paths, and reported 0 "
-              "critical findings. You may skip cross-examination and proceed "
-              "to statement.md + ratify (all seats must still ratify)." % len(rows))
+    if not reasons:
+        print("\nFAST_PATH_ELIGIBLE: all %d seats passed the read challenge, covered "
+              "the scope and found nothing; skip to statement.md + ratify." % len(rows))
         return
-    print("\nFAST_PATH_NOT_ELIGIBLE:\n%s\n\nnext: write %s (see SKILL.md); "
-          "every finding must be in a crux's origin_finding_ids or in "
-          "triage_dismissed." % ("\n".join("- " + r for r in reasons),
-                                 Path(board) / "r1-cruxes.json"))
+    print("\nFAST_PATH_NOT_ELIGIBLE:\n%s\n\nnext: write %s (see SKILL.md)" % (
+        "\n".join("- " + r for r in reasons), Path(board) / "r1-cruxes.json"))
 
 
 def _voted_rounds(board):
@@ -595,9 +613,8 @@ def _ratification(board, seats):
 
 
 def _derived_files(board, seats, rounds, ratification):
-    names = ["board.json", "roster.json", "manifest.json",
-             "boundary-state.json", "boundary-violations.json",
-             "r1-cruxes.json"] + ["r%d-cruxes.json" % k for k in rounds]
+    names = ["board.json", "roster.json", "manifest.json", "boundary-state.json",
+             "boundary-violations.json"] + ["r%d-cruxes.json" % m for m in _crux_files(board)]
     folders = ["r%d" % k for k in [0] + rounds]
     if ratification["pass"] is not None:
         folders.append("votes/p%d" % ratification["pass"])
@@ -636,10 +653,10 @@ def compute_verdict(board):
     if problems:
         reasons.append("snapshot not verified: %s" % "; ".join(problems[:5]))
     rows = round0_report(board, meta)
-    findings = {}
     for row in rows:
         reasons += ["%s: %s" % (row["seat"], e) for e in row["errors"]]
-        findings.update((item["origin"], item) for item in row["findings"])
+    findings, errors = all_findings(board, meta, rows, rounds)
+    reasons += errors
     if findings and not rounds:
         reasons.append("round 0 reported %d findings but no "
                        "cross-examination round ran" % len(findings))
@@ -647,35 +664,37 @@ def compute_verdict(board):
         status, _ = _post_status(board / ("r%d" % rounds[-1]), seat, "positions")
         if status != "answered":
             reasons.append("%s: round %d post is %s" % (seat, rounds[-1], status))
-    latest = {}  # crux id -> (latest voted round, crux), in first-seen order
-    for k in rounds:
-        data = _read_json(board / ("r%d-cruxes.json" % k))
-        listed = data.get("cruxes") if isinstance(data, dict) else None
-        for crux in listed if isinstance(listed, list) else []:
-            if isinstance(crux, dict) and _text(crux.get("id")):
-                latest[crux["id"]] = (k, crux)
+    # crux id -> (latest voted round, crux); triage in r<m> dismisses findings before m
+    latest, triage = {}, []
+    for m in _crux_files(board):
+        data = _read_json(board / ("r%d-cruxes.json" % m))
+        data = data if isinstance(data, dict) else {}
+        for key in ("cruxes", "triage_dismissed"):
+            data[key] = data.get(key) if isinstance(data.get(key), list) else []
+        latest.update((c["id"], (m, c)) for c in data["cruxes"] if m in rounds and
+                      isinstance(c, dict) and _text(c.get("id")))
+        triage += [(m, item) for item in data["triage_dismissed"]]
     buckets = {"confirmed": [], "disputed": [], "dismissed": []}
     accounted = set()
     for cid, (k, crux) in latest.items():
         cited = crux.get("origin_finding_ids")
         cited = [str(o) for o in cited] if isinstance(cited, list) else []
-        origins = [o for o in cited if o in findings]
+        # A crux voted in round k can only weigh findings raised before k.
+        origins = [o for o in cited if o in findings and findings[o]["round"] < k]
         if not cited:
-            reasons.append("crux %s cites no round-0 finding" % cid)
+            reasons.append("crux %s cites no finding" % cid)
         if len(origins) < len(cited):
             reasons.append("crux %s cites unknown findings: %s" % (
-                cid, ", ".join(o for o in cited if o not in findings)))
+                cid, ", ".join(o for o in cited if o not in origins)))
         accounted.update(origins)
         if origins:
             votes, backed = _crux_votes(board, k, seats, cid)
             bucket, why = disposition(votes, backed, len(seats))
             buckets[bucket].append(_bug(cid, origins, crux, findings, votes, why))
-    r1 = _read_json(board / "r1-cruxes.json")
-    triage = r1.get("triage_dismissed") if isinstance(r1, dict) else None
-    for number, item in enumerate(triage if isinstance(triage, list) else [], 1):
+    for number, (m, item) in enumerate(triage, 1):
         item = item if isinstance(item, dict) else {}
         origin, why = str(item.get("origin_finding_id")), _text(item.get("reason"))
-        if origin not in findings or not why:
+        if origin not in findings or findings[origin]["round"] >= m or not why:
             reasons.append("triage entry %d needs a known finding and a reason" % number)
             continue
         accounted.add(origin)
@@ -692,9 +711,8 @@ def compute_verdict(board):
         if buckets["confirmed"] else "unresolved_dispute" \
         if buckets["disputed"] else "clean"
     scope = audit["scope"]
-    note = ("Panel audit of commit %s. 'clean': all %d seats completed it with no confirmed "
-            "or disputed finding; not proof of no bugs. Confirmed bugs need reproduction "
-            "before fixing." % (audit["commit"], len(seats)))
+    note = ("'clean' (%d seats, no confirmed or disputed finding) is not proof of no bugs; "
+            "reproduce confirmed bugs before fixing." % len(seats))
     if scope["kind"] == "focused":
         note += " Focused on %s: not a whole-codebase audit." % ", ".join(scope["focus"])
     return {
@@ -791,14 +809,14 @@ def validate_verdict(verdict, board_dir=None):
             r["status"] == "answered" and r["read_challenge_passed"] and
             r["inspected_files_count"] and not r["invalid_scope_paths"]
             for r in roster or [] if _is_row(r)),
-         "%s needs %d or more seats that all answered, passed the read "
-         "challenge and accounted for scope" % (status, MIN_SEATS)),
+         "%s needs %d+ seats that all answered, passed the read challenge and covered "
+         "scope" % (status, MIN_SEATS)),
         (status != "critical_bugs_found" or lists["confirmed_bugs"],
          "critical_bugs_found needs a confirmed bug"),
         (status != "unresolved_dispute" or lists["disputed_bugs"] and not lists["confirmed_bugs"],
          "unresolved_dispute needs disputed and no confirmed bugs"),
         (status != "clean" or not found, "clean cannot carry confirmed or disputed bugs"),
-        (derived_ok, "derived_from must hash board.json, manifest.json and every other input"),
+        (derived_ok, "derived_from must hash board.json, manifest.json and other inputs"),
         (_text(v.get("scope_note")), "scope_note is missing")]
     errors = [message for ok, message in checks if not ok]
     lists = {k: x or [] for k, x in lists.items()}
@@ -824,8 +842,8 @@ def _board_errors(board, v, derived, lists):
     if (meta.get("id"), meta["audit"].get("commit"), meta["audit"].get("tree_sha")) != (
                 v.get("board_id"), v.get("commit"), v.get("tree_sha")):
         errors.append("board_id, commit or tree_sha differs from board.json")
-    known = {item["origin"] for row in round0_report(board, meta) for item in row["findings"]}
-    return errors + ["%s cites %s, which no round-0 post reports" % (k, o)
+    known = all_findings(board, meta, round0_report(board, meta), _voted_rounds(board))[0]
+    return errors + ["%s cites %s, which no post reports" % (k, o)
                      for k, items in lists.items() for bug in items if isinstance(bug, dict)
                      for o in bug.get("origin_finding_ids") or [] if o not in known]
 

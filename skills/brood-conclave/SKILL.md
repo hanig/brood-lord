@@ -225,27 +225,24 @@ seats in the report; anonymity is for the seats, not for the owner.
 ## Code-audit mode
 
 `conclave new <board> --brief brief.md --mode code-audit --repo PATH [--ref REF]
-[--focus PATH ...]` audits a finished codebase for critical bugs only: bugs likely
-to change reported results, metrics, figures or conclusions. The brief carries the
-project's claims, headline numbers and claim-to-code pointers. `new` refuses a dirty
-worktree or a board inside the repo, pins commit and tree, writes every tracked
-blob into `snapshot/` from the object store (never `git archive`), and records
-`manifest.json`, `repo-manifest.md` and a hidden read challenge. Seats read only
-`snapshot/`; blind routes (agy, pi, claude as invoked) are refused, and the read
-challenge checks the rest, lor included.
+[--focus PATH ...]` audits a finished codebase for critical bugs only (likely to
+change reported results). The brief carries the claims, headline numbers and
+claim-to-code pointers. `new` refuses a dirty repo or a board inside it, pins commit
+and tree, writes every tracked blob into `snapshot/` from the object store (never
+`git archive`) with `manifest.json`, `repo-manifest.md` and a hidden read challenge,
+and refuses blind routes (agy, pi, claude as invoked).
 
-Before and after every `round` and `ratify` the snapshot must match the manifest
-and the repo must keep its HEAD and a clean worktree; drift exits 4 and leaves the
-verdict `incomplete`. This is detection, not sandboxing. `digest <board> 0`
-validates each seat and prints `FAST_PATH_ELIGIBLE` only when all (at least 4)
-seats passed and found nothing; then skip to `statement.md` and `ratify`.
-Otherwise every finding (`<seat>:<id>`) goes into a crux's `origin_finding_ids`
-in `r1-cruxes.json` (with `location`, `mechanism`, `result_impact`) or into
-`triage_dismissed` with a reason. `tally`, `export` and `verdict <board>` write
-`audit-verdict.json` from board files alone: `incomplete`, then
-`critical_bugs_found` (3 of 4 agree), `unresolved_dispute`, `clean`. `verdict
---verify` rechecks its hashes. Confirmed bugs need reproduction before any fix;
-`clean` is not proof of no bugs.
+Around every `round` and `ratify` the snapshot must match the manifest and the repo
+keep its pinned HEAD and a clean worktree, else exit 4 and an `incomplete` verdict
+(detection, not sandboxing). `digest <board> 0` prints `FAST_PATH_ELIGIBLE` only when
+all (at least 4) seats passed, covered every in-scope file and found nothing; then
+skip to `statement.md` and `ratify`. Otherwise every finding (`<seat>:<id>`, or
+`r<k>:<seat>:<id>` from round k's `new_findings`) goes into `origin_finding_ids` of a
+crux (with `location`, `mechanism`, `result_impact`) or `triage_dismissed` (with a
+reason) in a later `r<m>-cruxes.json`. `tally`, `export` and `verdict <board>` write
+`audit-verdict.json` from board files: `incomplete`, then `critical_bugs_found` (3 of
+4 agree), `unresolved_dispute`, `clean`; `verdict --verify` rechecks it. Reproduce
+confirmed bugs before fixing; `clean` is not proof of no bugs.
 
 ## Confidential material
 

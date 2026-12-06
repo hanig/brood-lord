@@ -118,18 +118,17 @@ class Base(unittest.TestCase):
         line = (self.board / "snapshot" / challenge["path"]).read_text(
         ).split("\n")[challenge["line"] - 1]
         data = {"read_challenge_line": line, "bottom_line": "b",
-                "inspected_scope": ["src/", "run.sh", "README.md"],
+                "inspected_scope": ["src", "."],
                 "uninspected_note": "", "findings": []}
         data.update(over)
         return data
 
-    def votes(self, vote="approve", seats=SEATS):
-        for seat in seats:
-            post(self.board, 1, seat, {"vote": vote}, sub="votes/p%d")
+    def votes(self):
+        for seat in SEATS:
+            post(self.board, 1, seat, {"vote": "approve"}, sub="votes/p%d")
 
     def seal(self):
-        """Record the post-phase boundary checks `round` and `ratify` make,
-        for posts these tests write directly."""
+        """Record the post-phase checks `round` and `ratify` make, for posts written here."""
         path = self.board / "boundary-state.json"
         done = {c["phase"] for c in (json.loads(path.read_text())["checks"]
                                      if path.exists() else []) if c["ok"]}
@@ -160,6 +159,11 @@ class Pinning(Base):
         self.assertEqual(self.new()[0], 2)
         self.assertFalse((self.board / "board.json").exists())
         self.assertFalse((self.board / "snapshot").exists())
+        self.assertIsNone(run(base + ["--no-lor"])[0])  # general mode: no audit state
+        self.assertNotIn("mode", self.meta())
+        seats = json.loads((self.board / "roster.json").read_text())["seats"]
+        self.assertEqual(seats["google"]["routes"][0]["harness"], "agy")
+        self.assertEqual(run(["verdict", str(self.board)])[0], 2)
 
     def test_snapshot_ignores_export_attributes_and_symlinks(self):
         code, out = self.new()
@@ -228,13 +232,15 @@ class Boundaries(Base):
             return {"seat": seat_key, "attempts": [], "harness": "lor",
                     "route_model": "m", "effort": "high", "seconds": 0, "urls": 1, "json_ok": True}
         with mock.patch.object(C, "run_seat", fake):
-            code, out = run(["round", str(self.board), "0"])
+            code = run(["round", str(self.board), "0"])[0]
+        for seat in SEATS:  # so the next round reruns every seat
+            (self.board / "r0" / (seat + ".md")).unlink()
         return code, calls
 
     def state(self):
         return json.loads((self.board / "boundary-state.json").read_text())
 
-    def test_honest_round_passes_and_seats_get_the_snapshot(self):
+    def test_honest_round_passes_and_seat_writes_fail_loudly(self):
         self.assertIsNone(self.new()[0])
         code, calls = self.round0()
         self.assertIsNone(code)
@@ -243,9 +249,6 @@ class Boundaries(Base):
             self.assertIn("read_challenge_line", packet)
             self.assertIn(str(self.board / "snapshot"), attachments)
             self.assertIn(str(self.board / "repo-manifest.md"), attachments)
-
-    def test_seat_writes_fail_loudly_and_stay_recorded(self):
-        self.assertIsNone(self.new()[0])
         target = self.board / "snapshot" / "src" / "eval.py"
         original = target.read_bytes()
 
@@ -262,16 +265,16 @@ class Boundaries(Base):
                 if path.exists():
                     path.unlink()
             target.write_bytes(original)
-            for seat in SEATS:
-                (self.board / "r0" / (seat + ".md")).unlink()
         problems = [p for v in json.loads((self.board / "boundary-violations.json").read_text())
             for p in v["problems"]]
         for expected in ("modified: src/eval.py", "added: new.py",
-                         "repo worktree is dirty", "repo HEAD moved"):
+                         "repo worktree is dirty", "repo HEAD moved from pinned"):
             self.assertTrue(any(p.startswith(expected) for p in problems), expected)
         verdict = audit.compute_verdict(self.board)
         self.assertEqual(verdict["status"], "incomplete")
         self.assertFalse(verdict["snapshot_verified"])
+        with self.assertRaisesRegex(audit.AuditError, "moved from pinned head"):
+            audit.verify_boundaries(self.board, self.meta(), "ratify pre")  # between phases
 
 
 class Verdicts(Base):
@@ -311,7 +314,9 @@ class Verdicts(Base):
         self.assertEqual(unchecked["incomplete_reasons"], [
             "snapshot not verified: no passing boundary check after ratification pass 1"])
         self.seal()
-        self.assertIsNone(run(["verdict", str(self.board)])[0])
+        for command in ("tally", "export", "verdict"):  # each writes the verdict
+            (self.board / audit.VERDICT_NAME).unlink(missing_ok=True)
+            self.assertIn("audit verdict: clean", run([command, str(self.board)])[1], command)
         verdict = json.loads((self.board / audit.VERDICT_NAME).read_text())
         self.assertEqual(verdict["status"], "clean")
         self.assertEqual(audit.validate_verdict(verdict), [])
@@ -325,7 +330,8 @@ class Verdicts(Base):
 
     def test_fast_path_needs_every_seat_valid(self):
         for over in ({"read_challenge_line": "wrong"}, {"inspected_scope": ["src/", "missing.py"]},
-                     {"inspected_scope": []}, {"uninspected_note": "skip"},
+                     {"inspected_scope": []}, {"inspected_scope": ["src/eval.py"]},
+                     {"uninspected_note": "skip"},
                      {"findings": [finding()]}):
             for seat in SEATS:
                 post(self.board, 0, seat, self.answer(**over if seat == "google" else {}))
@@ -353,6 +359,10 @@ class Verdicts(Base):
             self.assertEqual((bug["disposition_reason"], bug["location"]),
                              (reason, "src/eval.py:3-5"))
             self.assertEqual(audit.validate_verdict(verdict, self.board), [])
+            golden = json.loads((FIXTURES / (status + ".json")).read_text())
+            shown = (golden["confirmed_bugs"] + golden["disputed_bugs"] + [bug])[0]
+            self.assertEqual([list(x) for x in (golden, golden["roster"][0], golden["scope"], shown)],
+                [list(x) for x in (verdict, verdict["roster"][0], verdict["scope"], bug)])
         for seat in SEATS[:3]:  # a dismissal needs counter-evidence
             post(self.board, 1, seat, {"positions": [
                 {"crux": "C1", "stance": "disagree", "confidence": 90}]})
@@ -380,6 +390,7 @@ class Verdicts(Base):
             finding(location="src/eval.py:29-31")]))
         self.assertTrue(any("outside the file's 30 lines" in r
                             for r in self.verdict()["incomplete_reasons"]))
+        self.assertEqual(audit.location_problem("a:12", {"a:12": {"lines": 2}}), "")
         post(self.board, 0, "openai", self.answer(findings=[finding()]))
         self.crux(["agree"] * 4)
         post(self.board, 1, "meta", {"vote": "object"}, sub="votes/p%d")
@@ -392,46 +403,48 @@ class Verdicts(Base):
         (self.board / "board.json").write_text(json.dumps(meta))
         self.assertIn("board has 3 seats", self.verdict()["incomplete_reasons"][0])
 
-    def test_tally_and_export_write_the_verdict(self):
-        for seat in SEATS:
-            post(self.board, 0, seat, self.answer())
+    def test_cross_exam_new_findings_must_be_resolved(self):
+        self.with_finding()
+        self.crux(["agree"] * 4)
+        vote, n1 = {"crux": "C1", "stance": "agree", "confidence": 80}, "r1:google:N1"
+        post(self.board, 1, "google", {"positions": [vote], "new_findings": [finding("N1")]})
+        post(self.board, 1, "openai", {"positions": [vote], "new_findings": [{"id": "N2"}]})
         self.votes()
-        self.seal()
-        code, out = run(["tally", str(self.board)])
-        self.assertIsNone(code, out)
-        self.assertIn("audit verdict: clean", out)
-        (self.board / audit.VERDICT_NAME).unlink()
-        self.assertIsNone(run(["export", str(self.board)])[0])
-        self.assertTrue((self.board / audit.VERDICT_NAME).exists())
-
+        reasons = self.verdict()["incomplete_reasons"]
+        self.assertIn("openai: round 1 finding N2: missing title", reasons)
+        self.assertIn("finding %s is in no crux and not triaged" % n1, reasons)
+        post(self.board, 1, "openai", {"positions": [vote]})
+        r2 = self.board / "r2-cruxes.json"  # triage needs no round 2 vote
+        r2.write_text(json.dumps({"triage_dismissed": [{"origin_finding_id": n1, "reason": "x"}]}))
+        verdict = self.verdict()
+        self.assertEqual((verdict["status"], verdict["dismissed_bugs"][0]["origin_finding_ids"]),
+                         ("critical_bugs_found", [n1]), verdict["incomplete_reasons"])
+        self.assertIn("r2-cruxes.json", verdict["derived_from"])
+        r2.write_text(json.dumps({"cruxes": [{"id": "C2", "origin_finding_ids": [n1]}]}))
+        for seat in SEATS:
+            post(self.board, 2, seat, {"positions": [dict(vote, crux="C2")]})
+        verdict = self.verdict()
+        self.assertEqual([b["crux_id"] for b in verdict["confirmed_bugs"]], ["C1", "C2"])
+        self.assertEqual(audit.validate_verdict(verdict, self.board), [])
+        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [  # same-round citations
+            {"id": "C1", "origin_finding_ids": ["openai:F1", n1]}],
+            "triage_dismissed": [{"origin_finding_id": n1, "reason": "x"}]}))
+        reasons = self.verdict()["incomplete_reasons"]
+        self.assertIn("crux C1 cites unknown findings: " + n1, reasons)
+        self.assertIn("triage entry 1 needs a known finding and a reason", reasons)
 
 class Fixtures(unittest.TestCase):
     def load(self, name):
         return json.loads((FIXTURES / (name + ".json")).read_text())
 
     def test_goldens_validate_and_match_their_status(self):
-        for name in ("clean", "critical_bugs_found", "unresolved_dispute",
-                     "incomplete", "focused"):
+        for name in ("clean", "critical_bugs_found", "unresolved_dispute", "incomplete", "focused"):
             verdict = self.load(name)
             self.assertEqual(audit.validate_verdict(verdict), [], name)
             self.assertEqual((verdict["status"], verdict["scope"]["kind"]),
                              ("clean", "focused") if name == "focused" else (name, "full"))
         self.assertEqual(len(self.load("unresolved_dispute")[
             "disputed_bugs"][0]["votes"]["agree"]), 2)
-
-    def test_goldens_share_the_computed_shape(self):
-        case = Verdicts("test_dispositions")
-        case.setUp()
-        case.with_finding()
-        case.crux(["agree"] * 3 + ["disagree"])
-        case.votes()
-        computed = case.verdict()
-        case.doCleanups()
-        golden = self.load("critical_bugs_found")
-        self.assertEqual(list(golden), list(computed))
-        self.assertEqual(list(golden["roster"][0]), list(computed["roster"][0]))
-        self.assertEqual(list(golden["confirmed_bugs"][0]), list(computed["confirmed_bugs"][0]))
-        self.assertEqual(list(golden["scope"]), list(computed["scope"]))
 
     def test_inconsistent_verdicts_are_rejected(self):
         bug = self.load("critical_bugs_found")["confirmed_bugs"][0]
@@ -449,17 +462,6 @@ class Fixtures(unittest.TestCase):
         incomplete = self.load("incomplete")
         incomplete["incomplete_reasons"] = []
         self.assertTrue(audit.validate_verdict(incomplete))
-
-
-class GeneralModeUnchanged(Base):
-    def test_general_board_has_no_audit_state(self):
-        code, out = run(["new", str(self.board), "--brief", str(self.brief), "--no-lor"])
-        self.assertIsNone(code, out)
-        self.assertNotIn("mode", self.meta())
-        self.assertFalse((self.board / "snapshot").exists())
-        seats = json.loads((self.board / "roster.json").read_text())["seats"]
-        self.assertEqual(seats["google"]["routes"][0]["harness"], "agy")
-        self.assertEqual(run(["verdict", str(self.board)])[0], 2)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ There is no cap on findings. `"findings": []` is a valid, honest answer. For eac
 ## Rules
 
 - Work read-only: change nothing in the snapshot or the original repository; keep scratch scripts in your own working directory. On a shared login host, run no training, large data loading or other heavy compute.
-- `inspected_scope` lists the files or directories you read, exactly as the manifest names them. If you skipped in-scope code, say what in `uninspected_note`; leave it empty only if you covered the scope.
+- `inspected_scope` lists the files or directories (`.` for all) you read, exactly as the manifest names them; it must cover every in-scope file. If you skipped in-scope code, say what in `uninspected_note`; leave it empty only if you covered the scope.
 - Use web search only to check library behaviour a finding turns on; cite URLs. Do not name the model or the company you are.
 
 ## Brief

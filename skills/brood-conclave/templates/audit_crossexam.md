@@ -8,7 +8,7 @@ The pinned snapshot is `$snapshot`; its manifest is `$manifest`.
 - Take a stance on every crux (agree: real and critical; disagree; uncertain), confidence 0-100. A disagreement needs `counter_evidence`: a concrete `path:line` or factual refutation.
 - Change position only for a named argument or piece of evidence; how many panelists hold a view is not evidence.
 - Work read-only; keep scratch scripts in your own working directory; avoid heavy compute on a shared login host. Do not name the model or the company you are.
-- You may raise one new critical bug under "New crux".
+- Report any new critical bug in `new_findings`, in the round-0 `findings` format.
 $red_team
 
 ## Cruxes
@@ -36,6 +36,7 @@ Write your cross-examination in markdown, crux by crux. End with exactly one fen
   "positions": [
     {"crux": "C1", "stance": "disagree", "confidence": 70, "changed": false, "moved_by": "", "reason": "one or two sentences", "counter_evidence": "src/split.py:40 filters test ids before scaling"}
   ],
+  "new_findings": [],
   "bottom_line": "your updated conclusion in two or three sentences",
   "claims": [{"id": 1, "claim": "...", "confidence": 80}],
   "would_change_my_mind": ["..."]
