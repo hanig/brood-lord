@@ -237,8 +237,7 @@ def _discover_receipts(runs_root):
     return receipts, evidence, provenance
 
 
-def collect(project, state_dir=None, root=None, completion_audits=(),
-            completion_waivers=(), own_outputs=()):
+def collect(project, state_dir=None, root=None):
     """Gather every evidence source. Missing ones are absences, not errors:
     a report on a half-finished run is exactly when this is most useful."""
     p = lambda *a: os.path.join(project, *a)
@@ -277,9 +276,6 @@ def collect(project, state_dir=None, root=None, completion_audits=(),
         "survey_status": survey_status,
         "findings": _load(p("findings.json")),
         "brief": _load(p("brief.json"), {}) or {},
-        "completion_audit": CA.evaluate_completion_audit(
-            plan, project, audit_paths=completion_audits,
-            waiver_paths=completion_waivers, own_outputs=own_outputs),
     }
 
 
@@ -1485,13 +1481,15 @@ def main(argv=None):
         return 2
     out = args.out or os.path.join(args.project, "report.html")
     try:
-        data = collect(args.project, state_dir=args.state_dir, root=args.root,
-                       completion_audits=args.completion_audit or (),
-                       completion_waivers=args.completion_audit_waived or (),
-                       own_outputs=() if args.json else (out,))
+        data = collect(args.project, state_dir=args.state_dir, root=args.root)
     except CP.PathPolicyError as exc:
         sys.stderr.write("error: %s\n" % exc)
         return 2
+    data["completion_audit"] = CA.evaluate_completion_audit(
+        data.get("plan") or {}, args.project,
+        audit_paths=args.completion_audit or (),
+        waiver_paths=args.completion_audit_waived or (),
+        own_outputs=() if args.json else (out,))
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")
