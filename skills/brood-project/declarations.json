@@ -75,7 +75,8 @@
     "report.contents",
     "findings.contract",
     "findings.bound",
-    "adoption.remaining-work"
+    "adoption.remaining-work",
+    "completion.codebase-audit"
   ],
   "retired_declarations": [],
   "replacement_declarations": [],
@@ -517,6 +518,13 @@
       "normative_text": "On adoption, draft remaining units with outputs, check existing outputs before filing, and never turn a completed item or an artifact-free TODO into a unit.",
       "references": [
         "references/survey-interview.md"
+      ]
+    },
+    {
+      "id": "completion.codebase-audit",
+      "normative_text": "Before declaring a repository-bearing project complete, run `brood-conclave --mode code-audit` against the exact clean final `HEAD` of every contributing repository in `plan.json` (using a brief grounded in receipts and promoted `findings.json`) and pass each `audit-verdict.json` to `report.py --completion-audit FILE --require-audit`; completion passes only when every repository has a full, ratified `clean` verdict matching exact clean `HEAD` or an explicit owner-authored waiver JSON passed via `--completion-audit-waived FILE` (agents never self-waive), or when `plan.json` mechanically has no code units (`not_applicable`; code units with missing or non-git repos block completion).",
+      "references": [
+        "references/reporting-evidence.md"
       ]
     }
   ]
