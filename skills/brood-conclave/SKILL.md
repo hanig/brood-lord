@@ -222,6 +222,29 @@ Give the owner: the roster line (model, route actually used, effort; say if any
 seat fell back), the statement, the vote tally, and the board path. Name the
 seats in the report; anonymity is for the seats, not for the owner.
 
+## Code-audit mode
+
+`conclave new <board> --brief brief.md --mode code-audit --repo PATH [--ref REF]
+[--focus PATH ...]` audits a finished codebase for critical bugs only (likely to
+change reported results). The brief carries the claims, headline numbers and
+claim-to-code pointers. `new` refuses a dirty repo or a board inside it, pins commit
+and tree, writes every tracked blob into `snapshot/` from the object store (never
+`git archive`) with `manifest.json`, `repo-manifest.md` and a hidden read challenge,
+and refuses blind routes (agy, pi, claude as invoked).
+
+Around every `round` and `ratify` the snapshot must match the manifest and the repo
+keep its pinned HEAD and a clean worktree, else exit 4 and an `incomplete` verdict
+(detection, not sandboxing). `digest <board> 0` prints `FAST_PATH_ELIGIBLE` only when
+all (at least 4) seats passed, covered every in-scope file and found nothing; then
+skip to `statement.md` and `ratify`. Otherwise every finding (`<seat>:<id>`, or
+`r<k>:<seat>:<id>` from round k's `new_findings`) goes into `origin_finding_ids` of a
+crux (with `location`, `mechanism`, `result_impact`) in a later `r<m>-cruxes.json`
+and the panel votes on it in round m; there is no moderator dismissal, and a finding
+in no voted crux keeps the verdict `incomplete`. `tally`, `export` and `verdict <board>` write
+`audit-verdict.json` from board files: `incomplete`, then `critical_bugs_found` (3 of
+4 agree), `unresolved_dispute`, `clean`; `verdict --verify` rechecks it. Reproduce
+confirmed bugs before fixing; `clean` is not proof of no bugs.
+
 ## Confidential material
 
 Claude Code's auto-mode classifier may block sending an unpublished
@@ -248,6 +271,7 @@ so the command matches the rule's prefix.
   the owner runs it, never the moderator
 - `templates/`: the round-0, cross-examination, devil's-advocate and
   ratification prompts
+- `scripts/audit.py`, `templates/audit_*.md`: code-audit mode
 - state: `${XDG_STATE_HOME:-~/.local/state}/hanig-conclave/` (`roster.json`,
   `doctor.json`, `lor_ids.json`; live state keeps its `hanig-` name)
 - board: `brief.md`, `board.json`, `roster.json`, `r<k>/` (posts, meta,

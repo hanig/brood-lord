@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "board_id": "f31b0b227337",
+  "repo": "/work/project",
+  "commit": "4015b57a143aec5156fd1444a017a32137a3fd0f",
+  "tree_sha": "80655da8d80aaaf92ce5357e7828dc09adb00993",
+  "snapshot_verified": true,
+  "scope": {"kind":"focused","focus":["src/eval.py"],"files_total":7,"files_in_scope":1,"excluded":[{"path":".gitattributes","reason":"outside_focus"},{"path":"README.md","reason":"outside_focus"},{"path":"assets/logo.png","reason":"binary_file"},{"path":"link.py","reason":"symlink","target":"../../outside"},{"path":"run.sh","reason":"outside_focus"},{"path":"src/data.py","reason":"outside_focus"}]},
+  "roster": [{"seat":"openai","model":"family-a/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":1,"invalid_scope_paths":[]},{"seat":"google","model":"family-b/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":1,"invalid_scope_paths":[]},{"seat":"anthropic","model":"family-c/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":1,"invalid_scope_paths":[]},{"seat":"meta","model":"family-d/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":1,"invalid_scope_paths":[]}],
+  "status": "clean",
+  "incomplete_reasons": [],
+  "confirmed_bugs": [],
+  "disputed_bugs": [],
+  "dismissed_bugs": [],
+  "ratification": {"pass":1,"votes":{"openai":"approve","google":"approve","anthropic":"approve","meta":"approve"},"ratified":true},
+  "derived_from": {"board.json":"ba00bc0ef57c7cd952495138d4f2bac58a7c1468112e24e1a44f7c5d0b02f73d","manifest.json":"e2ad7b1ca804ef263e8d78c63a5073b338340f5788014a3d6a77cfdbadc1ba37"},
+  "scope_note": "'clean' (4 seats, no confirmed or disputed finding) is not proof of no bugs; reproduce confirmed bugs before fixing. Focused on src/eval.py: not a whole-codebase audit."
+}
