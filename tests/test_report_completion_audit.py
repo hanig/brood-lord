@@ -128,7 +128,10 @@ class TestVerdictValidator(unittest.TestCase):
             return v
         cases = {
             "not an object": "clean",
-            "three seats": mutate("clean", lambda v: v["roster"].pop()),
+            # The vote set shrinks with the roster, so only the seat floor
+            # can refuse this one.
+            "three seats": mutate("clean", lambda v: v["ratification"][
+                "votes"].pop(v["roster"].pop()["seat"])),
             "unratified clean": mutate(
                 "clean", lambda v: v["ratification"].update(ratified=False)),
             "failed read challenge": mutate(
