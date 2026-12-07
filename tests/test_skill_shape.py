@@ -190,6 +190,7 @@ ORCHESTRATE_DECLARATIONS = (
     "takeover.verify",
     "limit.session-liveness",
     "report.timezone",
+    "completion.codebase-audit",
 )
 
 PROJECT_DECLARATIONS = (
@@ -268,6 +269,7 @@ PROJECT_DECLARATIONS = (
     "findings.contract",
     "findings.bound",
     "adoption.remaining-work",
+    "completion.codebase-audit",
 )
 
 DEBRIEF_DECLARATIONS = ("purpose.scope", "capability.programs",
@@ -298,6 +300,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/literature-grounding.md', 'placement.reference-elaboration', 1),
         ('references/literature-grounding.md', 'plan.literature-grounding', 14),
         ('references/reporting-evidence.md', 'findings.bound', 3),
+        ('references/reporting-evidence.md', 'completion.codebase-audit', 6),
         ('references/reporting-evidence.md', 'findings.contract', 2),
         ('references/reporting-evidence.md', 'findings.interview', 2),
         ('references/reporting-evidence.md', 'placement.reference-elaboration', 1),
@@ -434,6 +437,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/operating-loop.md", "watch.lor-attempts", 3),
         ("references/operating-loop.md", "watch.proof", 3),
         ("references/operating-loop.md", "watch.source", 1),
+        ("references/operating-loop.md", "completion.codebase-audit", 6),
     ),
 }
 

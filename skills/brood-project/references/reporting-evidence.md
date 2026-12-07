@@ -41,3 +41,18 @@ Findings must state the measured bound, what is not proved, every deliberate <!-
 omission, and why it was made so readers do not mistake silence for evidence. <!-- declaration: findings.bound -->
 
 Supply `report.py --tracker-audit FILE` to render the shared tracker section; without an audit it says `Tracker: UNKNOWN (no audit)`. The consumer selects tickets, plan and state when tickets exist, otherwise the repository binding. <!-- declaration: report.evidence-source -->
+
+## Completion codebase audit
+
+A repository-bearing project is not complete until `report.py --require-audit` exits 0 with each `audit-verdict.json` passed as a repeated `--completion-audit FILE`. <!-- declaration: completion.codebase-audit -->
+The required repositories come from `plan.json` alone: every `code` unit's `repo`, resolved against the project directory to its Git top level and deduplicated. A plan with no code unit is `NOT APPLICABLE`; a code unit whose `repo` is absent or not a readable Git repository is `UNRESOLVABLE_REPO` and blocks completion. <!-- declaration: completion.codebase-audit -->
+A repository passes only with a schema-version-1 verdict whose status is `clean`, whose scope kind is `full`, and whose audited commit equals the live `HEAD` of a worktree with no uncommitted or untracked change (`FRESH`), read offline with `git --no-optional-locks`. <!-- declaration: completion.codebase-audit -->
+Verdict status, scope kind and freshness stay separate fields: a focused `clean` renders `FOCUSED`, a moved `HEAD` renders `STALE`, uncommitted work renders `DIRTY`, and none of them is a pass. The report's own output file is the one path the dirty check ignores. <!-- declaration: completion.codebase-audit -->
+An owner waiver is a JSON file passed as `--completion-audit-waived FILE`; `scope` is `"*"`, `"all"` or a list of repository paths, an optional `project` names the plan, and the report renders approver, reason and date verbatim. An agent never writes its own waiver, and a malformed waiver blocks instead of passing. <!-- declaration: completion.codebase-audit -->
+
+```json
+{"schema_version": 1, "approver": "Owner Name", "reason": "why the audit is waived",
+ "date": "2026-12-06", "scope": ["../code-repo"], "project": "plan project name"}
+```
+
+Without `--require-audit` the section is informational and `report.py` keeps exit 0, so draft reports read as before. A `clean` verdict bounds what a four-seat panel found; it is not proof of no bugs. <!-- declaration: completion.codebase-audit -->

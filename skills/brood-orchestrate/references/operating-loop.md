@@ -273,6 +273,15 @@ Drain every relevant state directory before auditing; repeat `--state-dir` to co
 
 The per-project host lock serializes local drainers. Each issue is reconciled once to its latest-ordered genuine state comment, including issues with receipts. Two-host races repair eventually after writes stop and listings catch up. Receipts are historical read-back observations; uncovered legacy history and comment editing/deletion limit coverage. No pending intent is not proof of delivery or unit closure, and tracker status supplies no coordinator authority. <!-- declaration: tracker.drain, tracker.authority -->
 
+## Completion codebase audit
+
+`brood-conclave` is a completion dependency for every project whose `plan.json` has a code unit. Report unavailable conclave routes at session start, because only an owner-authored waiver file degrades the audit. <!-- declaration: completion.codebase-audit -->
+Before the final report, assemble `brief.md` from receipts and promoted `findings.json` with a source citation on every claim, run `brood-conclave --mode code-audit` once per contributing repository on its final clean `HEAD`, and pass every `audit-verdict.json` to `report.py --completion-audit FILE --require-audit`. <!-- declaration: completion.codebase-audit -->
+On `critical_bugs_found`, reproduce each panel-confirmed bug before any fix; a candidate that does not reproduce returns to the owner as a dispute and is never silently dismissed. <!-- declaration: completion.codebase-audit -->
+Fix each reproduced bug through the normal worker, `brood-review-gate`, CI and merge flow, then rerun the result units the fix affects, rebuild `brief.md`, and run a fresh full audit on the new `HEAD`. <!-- declaration: completion.codebase-audit -->
+Automatic fix-and-re-audit cycles stop at two after the initial audit: when the audit after the second cycle is still not `clean`, stop and escalate to the owner with every verdict and reproduction. <!-- declaration: completion.codebase-audit -->
+`unresolved_dispute`, `incomplete`, `STALE`, `DIRTY` and `FOCUSED` results block completion and never convert into a pass; a dispute goes to the owner, and an incomplete panel is rerun or escalated, never reported as clean. <!-- declaration: completion.codebase-audit -->
+
 ## Tracker and the hourly report
 
 The tracker mirrors coordinator state, and GitHub's pull-request attachment does not perform the issue transition. <!-- declaration: tracker.authority -->

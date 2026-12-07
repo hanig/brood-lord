@@ -20,6 +20,14 @@ claims, not the coordinator's evidence.
 Usage: report.py [PROJECT] [--state-dir DIR] [--root RUNS]
                  [--tracker-audit FILE] [--out FILE] [--title TITLE]
                  [--fragment] [--json]
+                 [--completion-audit FILE]... [--completion-audit-waived FILE]...
+                 [--require-audit]
+
+The Completion Codebase Audit section is informational unless
+--require-audit is given; then the report is still written, and the exit
+status is 1 unless completion_audit.py finds every repository the plan's code
+units changed audited clean at its exact clean HEAD, or owner-waived, or the
+plan has no code unit at all.
 
 Explicit state and run directories use the shared coordinator path policy:
 relative paths are resolved from the invocation directory, user homes and
@@ -38,6 +46,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import completion_audit as CA
 import tracker_audit as TA
 
 from skill_paths import sibling_skill_root
@@ -228,7 +237,8 @@ def _discover_receipts(runs_root):
     return receipts, evidence, provenance
 
 
-def collect(project, state_dir=None, root=None):
+def collect(project, state_dir=None, root=None, completion_audits=(),
+            completion_waivers=(), own_outputs=()):
     """Gather every evidence source. Missing ones are absences, not errors:
     a report on a half-finished run is exactly when this is most useful."""
     p = lambda *a: os.path.join(project, *a)
@@ -267,6 +277,9 @@ def collect(project, state_dir=None, root=None):
         "survey_status": survey_status,
         "findings": _load(p("findings.json")),
         "brief": _load(p("brief.json"), {}) or {},
+        "completion_audit": CA.evaluate_completion_audit(
+            plan, project, audit_paths=completion_audits,
+            waiver_paths=completion_waivers, own_outputs=own_outputs),
     }
 
 
@@ -1188,6 +1201,8 @@ def render(data, title=None):
                 a("<li>%s</li>" % e(item))
         a("</ul></div></section>")
 
+    _completion_audit_section(a, data.get("completion_audit"))
+
     # tracker
     a("<section>")
     a('<div class="sec-head"><h2>Tracker</h2>'
@@ -1317,6 +1332,97 @@ def render(data, title=None):
     return "\n".join(P)
 
 
+def _audit_pill(status):
+    cls = ("p-DONE" if status in ("CLEAN", "WAIVED", "NOT APPLICABLE")
+           else "p-OTHER" if status in ("NOT RUN", "FOCUSED") else "p-BAD")
+    return '<span class="pill %s">%s</span>' % (cls, e(status))
+
+
+def _completion_audit_section(a, ca):
+    """Render completion_audit.py's result; it decides, this only shows."""
+    if not ca:
+        return
+    a("<section>")
+    a('<div class="sec-head"><h2>Completion Codebase Audit</h2>'
+      "<p>Whether every repository this plan's code units changed carries a "
+      "full, ratified <code>clean</code> <code>brood-conclave --mode "
+      "code-audit</code> verdict at its exact clean HEAD, or an owner "
+      "waiver. Verdict status, scope and freshness are separate facts. A "
+      "clean verdict bounds what a panel found; it is not proof of no "
+      "bugs.</p></div>")
+    a("<p>%s %s</p>" % (_audit_pill(ca["summary_status"]), e(
+        "eligible for completion" if ca["eligible"]
+        else "not eligible for completion")))
+    if not ca["applicable"]:
+        a('<p class="digest">plan.json declares no code unit, so no '
+          "repository is required.</p>")
+    if ca["repos"]:
+        a('<div class="tablewrap"><table><thead><tr>')
+        for h in ("repository", "status", "verdict", "scope", "freshness",
+                  "audited commit / HEAD", "bugs c/d/x", "panel"):
+            a("<th>%s</th>" % h)
+        a("</tr></thead><tbody>")
+        for r in ca["repos"]:
+            counts = r.get("counts") or {}
+            a("<tr>")
+            a('<td class="wrap-cell mono">%s<br><span class="digest">units: '
+              "%s</span></td>" % (e(r["repo"]), e(", ".join(r["unit_ids"]))))
+            a("<td>%s</td>" % _audit_pill(r["display_status"]))
+            a('<td class="mono">%s</td>' % e(r.get("verdict_status") or "-"))
+            a('<td class="mono">%s</td>' % e(
+                "-" if not r.get("scope_kind") else "%s (%s/%s files)" % (
+                    r["scope_kind"], r["files_in_scope"], r["files_total"])))
+            a('<td class="mono">%s</td>' % e(r.get("freshness") or "-"))
+            a('<td class="mono digest">%s<br>%s</td>' % (
+                e(r.get("audited_commit") or "-"), e(r.get("head") or "-")))
+            a('<td class="mono">%s</td>' % e("/".join(
+                str(counts.get(k, "-")) for k in
+                ("confirmed", "disputed", "dismissed"))))
+            a('<td class="mono">%s</td>' % e(
+                "-" if r.get("seats_total") is None else
+                "%s/%s answered; %s; %s" % (
+                    r["seats_answered"], r["seats_total"],
+                    "ratified" if r["ratified"] else "not ratified",
+                    ", ".join("%s %d" % kv for kv in
+                              sorted(r["ratification_tally"].items())))))
+            a("</tr>")
+        a("</tbody></table></div>")
+    for r in ca["repos"]:
+        items = []
+        w = r.get("waiver")
+        if w:
+            items.append("<li>Owner waiver by <strong>%s</strong> on %s: %s "
+                         '<span class="digest">(scope %s, %s)</span></li>' % (
+                             e(w["approver"]), e(w["date"]), e(w["reason"]),
+                             e(json.dumps(w["scope"])), e(w["file"])))
+        for kind in ("confirmed", "disputed"):
+            for b in r.get(kind + "_bugs") or []:
+                items.append("<li>%s %s at <code>%s</code>: %s &mdash; %s "
+                             '<span class="digest">(%s)</span></li>' % (
+                                 e(kind), e(b["crux_id"]), e(b["location"]),
+                                 e(b["mechanism"]), e(b["result_impact"]),
+                                 e(b["disposition_reason"])))
+        items += ["<li>incomplete: %s</li>" % e(x)
+                  for x in r.get("incomplete_reasons") or []]
+        if r.get("freshness") not in (None, "FRESH"):
+            items.append("<li>freshness: %s</li>" % e(r.get("freshness_detail")))
+        items += ["<li>%s</li>" % e(x) for x in r.get("errors") or []]
+        if r.get("scope_note"):
+            items.append('<li class="digest">%s</li>' % e(r["scope_note"]))
+        if items:
+            a('<div class="note" style="margin-top:12px"><strong '
+              'class="mono">%s</strong><ul>%s</ul></div>'
+              % (e(r["repo"]), "".join(items)))
+    problems = list(ca["errors"]) + [
+        "audit %s names %s, which no code unit in plan.json changes"
+        % (u["audit_file"], u["resolved"]) for u in ca["unmatched_audits"]]
+    if problems:
+        a('<div class="note" style="margin-top:12px"><strong>Audit input '
+          "problems</strong><ul>%s</ul></div>"
+          % "".join("<li>%s</li>" % e(x) for x in problems))
+    a("</section>")
+
+
 def wrap_standalone(body, title):
     return ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,'
@@ -1358,13 +1464,31 @@ def main(argv=None):
                          "rather than a standalone document")
     ap.add_argument("--json", action="store_true",
                     help="emit the collected evidence as JSON instead")
+    ap.add_argument("--completion-audit", action="append", default=None,
+                    metavar="FILE",
+                    help="path to a brood-conclave code-audit "
+                         "audit-verdict.json receipt (repeatable for "
+                         "multi-repo plans)")
+    ap.add_argument("--completion-audit-waived", action="append",
+                    default=None, metavar="FILE",
+                    help="path to an owner-authored waiver JSON file "
+                         "(approver, reason, date, scope)")
+    ap.add_argument("--require-audit", action="store_true",
+                    help="exit non-zero unless every contributing repository "
+                         "has a fresh, full, ratified clean completion audit, "
+                         "an applicable valid owner waiver, or the plan has "
+                         "no code units")
     args = ap.parse_args(argv)
 
     if not os.path.isdir(args.project):
         sys.stderr.write("error: %s is not a directory\n" % args.project)
         return 2
+    out = args.out or os.path.join(args.project, "report.html")
     try:
-        data = collect(args.project, state_dir=args.state_dir, root=args.root)
+        data = collect(args.project, state_dir=args.state_dir, root=args.root,
+                       completion_audits=args.completion_audit or (),
+                       completion_waivers=args.completion_audit_waived or (),
+                       own_outputs=() if args.json else (out,))
     except CP.PathPolicyError as exc:
         sys.stderr.write("error: %s\n" % exc)
         return 2
@@ -1377,10 +1501,11 @@ def main(argv=None):
         v, why = verdict(rows)
         json.dump({"schema_version": SCHEMA, "verdict": v, "why": why,
                    "units": rows, "gaps": evidence_gaps(rows),
-                   "tracker_section": data["tracker_section"]},
+                   "tracker_section": data["tracker_section"],
+                   "completion_audit": data["completion_audit"]},
                   sys.stdout, indent=1, default=str)
         sys.stdout.write("\n")
-        return 0
+        return _audit_exit(args, data)
 
     plan = data["plan"]
     title = (args.title or plan.get("project") or plan.get("name")
@@ -1388,13 +1513,22 @@ def main(argv=None):
     body = render(data, title=title)
     doc = (wrap_fragment(body, title) if args.fragment
            else wrap_standalone(body, title))
-    out = args.out or os.path.join(args.project, "report.html")
     with open(out, "w") as fh:
         fh.write(doc)
     rows = unit_rows(data)
     v, _ = verdict(rows)
     sys.stderr.write("wrote %s (%s, %d unit(s))\n" % (out, v, len(rows)))
-    return 0
+    return _audit_exit(args, data)
+
+
+def _audit_exit(args, data):
+    """0 unless --require-audit was asked for and completion_audit refuses."""
+    ca = data["completion_audit"]
+    if not args.require_audit or ca["eligible"]:
+        return 0
+    sys.stderr.write("completion audit refused (%s): %s\n"
+                     % (ca["summary_status"], CA.refusal_reason(ca)))
+    return 1
 
 
 if __name__ == "__main__":

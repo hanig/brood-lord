@@ -70,7 +70,8 @@
     "handoff.transfer",
     "takeover.verify",
     "limit.session-liveness",
-    "report.timezone"
+    "report.timezone",
+    "completion.codebase-audit"
   ],
   "retired_declarations": [],
   "replacement_declarations": [],
@@ -144,6 +145,7 @@
     {"id": "handoff.transfer", "normative_text": "Handoff conveys evidence, never authority. A successor claims a still-valid lease without renewed confirmation only after verified ancestor death, exclusive DRAIN and fresh validation. Release, expiry, inactivity, changed ID or unknown liveness never permit live takeover. New or changed grants require fresh confirmation.", "references": ["references/handoff-takeover.md"]},
     {"id": "takeover.verify", "normative_text": "Before acting, a successor must verify authority, repository and run identity, anchors, installed skill and executable versions, evidence bytes and bindings, remote effects, liveness, remaining budgets, and exclusive control; ambiguous authority blocks only affected actions.", "references": ["references/handoff-takeover.md"]},
     {"id": "limit.session-liveness", "normative_text": "LIMIT: Instructions cannot keep a terminated session running; every external wait needs a real registered wakeup, and an unscheduled handoff must say restart unscheduled.", "references": ["references/handoff-takeover.md"]},
-    {"id": "report.timezone", "normative_text": "Use the IANA zone named by HANIG_REPORT_TZ (e.g. Europe/Paris), with its abbreviation, for all times in the orchestrator's own wording to the owner: observation times, ETAs, status lines and the three-part report. If unset or invalid, use UTC and say so once per session. Follow IANA daylight-time transitions; never hardcode an offset. Internal logs, evidence and journals may keep UTC. Verbatim quoted tool output (including linear_sync.py section) and quoted logs or evidence retain their timestamps; converted annotations belong outside quotations.", "references": ["references/operating-loop.md"]}
+    {"id": "report.timezone", "normative_text": "Use the IANA zone named by HANIG_REPORT_TZ (e.g. Europe/Paris), with its abbreviation, for all times in the orchestrator's own wording to the owner: observation times, ETAs, status lines and the three-part report. If unset or invalid, use UTC and say so once per session. Follow IANA daylight-time transitions; never hardcode an offset. Internal logs, evidence and journals may keep UTC. Verbatim quoted tool output (including linear_sync.py section) and quoted logs or evidence retain their timestamps; converted annotations belong outside quotations.", "references": ["references/operating-loop.md"]},
+    {"id": "completion.codebase-audit", "normative_text": "For repository-bearing projects, `brood-conclave` is required for unwaived project completion (warn early if routes are unavailable; degradable only by an owner-authored waiver file). Before running final `report.py --require-audit`, assemble `brief.md` from receipts and promoted `findings.json` with per-claim source citations and run `brood-conclave --mode code-audit` on each contributing repository's final clean `HEAD`; on `critical_bugs_found` (panel-confirmed), reproduce each candidate first (unreproducible findings return as disputes for owner escalation, never silently dismissed), fix reproduced bugs through the normal worker, `brood-review-gate`, CI, and merge flow, rerun affected result units, rebuild `brief.md`, and run a fresh full audit on the new `HEAD`, capping automatic fix-and-re-audit cycles at two after the initial audit before stopping and escalating to the owner; `unresolved_dispute`, `incomplete`, stale, dirty, or focused audits block completion and never convert into a pass.", "references": ["references/operating-loop.md"]}
   ]
 }
