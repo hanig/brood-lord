@@ -155,6 +155,7 @@ class Pinning(Base):
         for extra in (["--allow-dirty"], ["--focus", "nope.py"], ["--ref", "no-such-ref"]):
             self.assertEqual(self.new(*extra)[0], 2, extra)
         self.assertEqual(self.new(board=self.repo / "board")[0], 2)
+        git(self.repo, "config", "status.showUntrackedFiles", "no")  # still dirty
         (self.repo / "untracked.txt").write_text("x")
         self.assertEqual(self.new()[0], 2)
         self.assertFalse((self.board / "board.json").exists())
@@ -185,6 +186,9 @@ class Pinning(Base):
                          {"assets/logo.png": "binary_file", "link.py": "symlink"})
         self.assertEqual(scope["files_total"], scope["files_in_scope"] + len(scope["excluded"]))
         self.assertIn("- `src/eval.py` (30 lines)", (self.board / "repo-manifest.md").read_text())
+        manifest["files"][0]["path"] = b"\xff".decode("utf-8", "surrogateescape")
+        audit.write_manifest_md(self.root / "m.md", manifest)  # undecodable names render
+        self.assertIn("- `\\udcff`", (self.root / "m.md").read_text())
         seats = json.loads((self.board / "roster.json").read_text())["seats"]
         self.assertEqual({s: [r["harness"] for r in seats[s]["routes"]] for s in SEATS},
                          {"openai": ["codex"], "google": ["opencode"],
@@ -289,11 +293,9 @@ class Verdicts(Base):
     def digest(self):
         return run(["digest", str(self.board), "0"])[1]
 
-    def crux(self, stances, cruxes=None, triage=None):
+    def crux(self, stances, cruxes=None):
         body = {"round": 1, "cruxes": cruxes or [{"id": "C1", "statement": "F1 is real",
             "origin_finding_ids": ["openai:F1"]}]}
-        if triage is not None:
-            body["triage_dismissed"] = triage
         (self.board / "r1-cruxes.json").write_text(json.dumps(body))
         for seat, stance in zip(SEATS, stances):
             evidence = "src/eval.py:4 uses train only" \
@@ -307,8 +309,8 @@ class Verdicts(Base):
             post(self.board, 0, seat, self.answer())
 
     def test_fast_path_clean_and_tamper_evidence(self):
-        for seat in SEATS:
-            post(self.board, 0, seat, self.answer())
+        for seat, note in zip(SEATS, (None, " N/A. ", "none", "Nil")):  # benign: no omission
+            post(self.board, 0, seat, self.answer(uninspected_note=note))
         self.assertIn("FAST_PATH_ELIGIBLE: all 4 seats passed", self.digest())
         self.assertEqual(self.verdict()["incomplete_reasons"],
                          ["ratification: no ratification pass"])
@@ -370,18 +372,12 @@ class Verdicts(Base):
             post(self.board, 1, seat, {"positions": [
                 {"crux": "C1", "stance": "disagree", "confidence": 90, "reason": "no"}]})
         self.assertEqual(self.verdict()["status"], "unresolved_dispute")
-        post(self.board, 0, "google", self.answer(findings=[finding("F9")]))
-        self.crux(["disagree"] * 3 + ["agree"], triage=[
-            {"origin_finding_id": "google:F9", "reason": "duplicate of C1"}])
-        verdict = self.verdict()
-        self.assertEqual(verdict["status"], "clean")
-        self.assertEqual(verdict["dismissed_bugs"][-1]["crux_id"], "T1")
 
     def test_incomplete_reasons(self):
         self.with_finding()
         reasons = self.verdict()["incomplete_reasons"]
         self.assertIn("round 0 reported 1 findings but no cross-examination round ran", reasons)
-        self.assertIn("finding openai:F1 is in no crux and not triaged", reasons)
+        self.assertIn("finding openai:F1 is in no voted crux", reasons)
         self.crux(["agree"] * 4, cruxes=[{"id": "C1", "origin_finding_ids": [
             "openai:F1", "anthropic:F7"]}])
         self.votes()
@@ -415,14 +411,16 @@ class Verdicts(Base):
         self.votes()
         reasons = self.verdict()["incomplete_reasons"]
         self.assertIn("openai: round 1 finding N2: missing title", reasons)
-        self.assertIn("finding %s is in no crux and not triaged" % n1, reasons)
+        self.assertIn("finding %s is in no voted crux" % n1, reasons)
         post(self.board, 1, "openai", {"positions": [vote]})
-        r2 = self.board / "r2-cruxes.json"  # triage needs no round 2 vote
-        r2.write_text(json.dumps({"triage_dismissed": [{"origin_finding_id": n1, "reason": "x"}]}))
-        verdict = self.verdict()
-        self.assertEqual((verdict["status"], verdict["dismissed_bugs"][0]["origin_finding_ids"]),
-                         ("critical_bugs_found", [n1]), verdict["incomplete_reasons"])
-        self.assertIn("r2-cruxes.json", verdict["derived_from"])
+        r2 = self.board / "r2-cruxes.json"  # moderator triage is ignored; unvoted cruxes too
+        for body in ({"triage_dismissed": [{"origin_finding_id": n1, "reason": "dup"}]},
+                     {"cruxes": [{"id": "C2", "origin_finding_ids": [n1]}]}):
+            r2.write_text(json.dumps(body))
+            verdict = self.verdict()
+            self.assertEqual((verdict["status"], verdict["dismissed_bugs"]), ("incomplete", []))
+            self.assertEqual(verdict["incomplete_reasons"], ["finding %s is in no voted crux" % n1])
+            self.assertIn("r2-cruxes.json", verdict["derived_from"])
         r2.write_text(json.dumps({"cruxes": [{"id": "C2", "origin_finding_ids": [n1]}]}))
         for seat in SEATS:
             post(self.board, 2, seat, {"positions": [dict(vote, crux="C2")]})
@@ -432,11 +430,9 @@ class Verdicts(Base):
         self.assertEqual([b["crux_id"] for b in verdict["confirmed_bugs"]], ["C1", "C2"])
         self.assertEqual(audit.validate_verdict(verdict, self.board), [])
         (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [  # same-round citations
-            {"id": "C1", "origin_finding_ids": ["openai:F1", n1]}],
-            "triage_dismissed": [{"origin_finding_id": n1, "reason": "x"}]}))
+            {"id": "C1", "origin_finding_ids": ["openai:F1", n1]}]}))
         reasons = self.verdict()["incomplete_reasons"]
         self.assertIn("crux C1 cites unknown findings: " + n1, reasons)
-        self.assertIn("triage entry 1 needs a known finding and a reason", reasons)
 
 class Fixtures(unittest.TestCase):
     def load(self, name):

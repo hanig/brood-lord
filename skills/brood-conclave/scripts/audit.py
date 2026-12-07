@@ -105,7 +105,8 @@ def is_audit(meta):
 
 def repo_state(repo):
     return {"head": _out(repo, "--no-optional-locks", "rev-parse", "HEAD").strip(),
-            "porcelain": _out(repo, "--no-optional-locks", "status", "--porcelain")}
+            "porcelain": _out(repo, "--no-optional-locks", "status", "--porcelain",
+                              "--untracked-files=all")}
 
 
 def _ls_tree(repo, tree):
@@ -298,6 +299,11 @@ def render_manifest_md(manifest):
         for x in scope["excluded"]]) + "\n"
 
 
+def write_manifest_md(path, manifest):
+    # Tracked names decode with surrogateescape; render stray bytes, never crash.
+    Path(path).write_bytes(render_manifest_md(manifest).encode("utf-8", "backslashreplace"))
+
+
 def init_audit_board(board, board_id, pin):
     """Write snapshot/, manifest.json and repo-manifest.md; return the
     board.json fields for a code-audit board."""
@@ -323,7 +329,7 @@ def init_audit_board(board, board_id, pin):
                              % "; ".join(problems[:10]))
         challenge = choose_challenge(snap, files, board_id, pin["tree_sha"])
         created.append(board / "repo-manifest.md")
-        created[-1].write_text(render_manifest_md(manifest))
+        write_manifest_md(created[-1], manifest)
     except BaseException:
         shutil.rmtree(str(snap), ignore_errors=True)
         for path in created:
@@ -474,7 +480,8 @@ def seat_round0(board, seat, index, challenge):
         row["errors"].append("inspected_scope omits %d in-scope file(s): %s"
                              % (len(uncovered), ", ".join(uncovered[:5])))
     note = data.get("uninspected_note")
-    if note is not None and not (isinstance(note, str) and not note.strip()):
+    if note is not None and not (isinstance(note, str) and note.strip().rstrip(".").lower()
+                                 in ("", "none", "n/a", "nil")):
         row["errors"].append("uninspected_note declares an omission: %s" % str(note)[:300])
     row["findings"], errors = _findings(data["findings"], seat + ":", index, 0)
     row["errors"] += errors
@@ -666,16 +673,14 @@ def compute_verdict(board):
         status, _ = _post_status(board / ("r%d" % rounds[-1]), seat, "positions")
         if status != "answered":
             reasons.append("%s: round %d post is %s" % (seat, rounds[-1], status))
-    # crux id -> (latest voted round, crux)
-    latest, triage = {}, []
+    # crux id -> (latest voted round, crux); only a panel vote disposes of a finding.
+    latest = {}
     for m in _crux_files(board):
         data = _read_json(board / ("r%d-cruxes.json" % m))
-        data = data if isinstance(data, dict) else {}
-        for key in ("cruxes", "triage_dismissed"):
-            data[key] = data.get(key) if isinstance(data.get(key), list) else []
-        latest.update((c["id"], (m, c)) for c in data["cruxes"] if m in rounds and
-                      isinstance(c, dict) and _text(c.get("id")))
-        triage += [(m, item) for item in data["triage_dismissed"]]
+        cruxes = data.get("cruxes") if isinstance(data, dict) else None
+        cruxes = cruxes if isinstance(cruxes, list) and m in rounds else []
+        latest.update((c["id"], (m, c)) for c in cruxes
+                      if isinstance(c, dict) and _text(c.get("id")))
     buckets = {"confirmed": [], "disputed": [], "dismissed": []}
     accounted = set()
     for cid, (k, crux) in latest.items():
@@ -693,17 +698,7 @@ def compute_verdict(board):
             votes, backed = _crux_votes(board, k, seats, cid)
             bucket, why = disposition(votes, backed, len(seats))
             buckets[bucket].append(_bug(cid, origins, crux, findings, votes, why))
-    for number, (m, item) in enumerate(triage, 1):
-        item = item if isinstance(item, dict) else {}
-        origin, why = str(item.get("origin_finding_id")), _text(item.get("reason"))
-        if origin not in findings or findings[origin]["round"] >= m or not why:
-            reasons.append("triage entry %d needs a known finding and a reason" % number)
-            continue
-        accounted.add(origin)
-        empty = {s: [] for s in STANCES}
-        buckets["dismissed"].append(_bug("T%d" % number, [origin], {}, findings, empty,
-                                         "triage_dismissed: " + why))
-    reasons += ["finding %s is in no crux and not triaged" % origin
+    reasons += ["finding %s is in no voted crux" % origin
                 for origin in sorted(set(findings) - accounted)]
     if ratification["pass"] is None:
         reasons.append(RATIFY_TAG + "no ratification pass")

@@ -238,8 +238,9 @@ keep its pinned HEAD and a clean worktree, else exit 4 and an `incomplete` verdi
 all (at least 4) seats passed, covered every in-scope file and found nothing; then
 skip to `statement.md` and `ratify`. Otherwise every finding (`<seat>:<id>`, or
 `r<k>:<seat>:<id>` from round k's `new_findings`) goes into `origin_finding_ids` of a
-crux (with `location`, `mechanism`, `result_impact`) or `triage_dismissed` (with a
-reason) in a later `r<m>-cruxes.json`. `tally`, `export` and `verdict <board>` write
+crux (with `location`, `mechanism`, `result_impact`) in a later `r<m>-cruxes.json`
+and the panel votes on it in round m; there is no moderator dismissal, and a finding
+in no voted crux keeps the verdict `incomplete`. `tally`, `export` and `verdict <board>` write
 `audit-verdict.json` from board files: `incomplete`, then `critical_bugs_found` (3 of
 4 agree), `unresolved_dispute`, `clean`; `verdict --verify` rechecks it. Reproduce
 confirmed bugs before fixing; `clean` is not proof of no bugs.
