@@ -5,14 +5,14 @@
   "commit": "4015b57a143aec5156fd1444a017a32137a3fd0f",
   "tree_sha": "80655da8d80aaaf92ce5357e7828dc09adb00993",
   "snapshot_verified": true,
-  "scope": {"kind": "full", "focus": [], "files_total": 7, "files_in_scope": 5, "excluded": [{"path": "assets/logo.png", "reason": "binary_file"}, {"path": "link.py", "reason": "symlink", "target": "../../outside"}]},
-  "roster": [{"seat": "openai", "model": "family-a/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 5, "invalid_scope_paths": []}, {"seat": "google", "model": "family-b/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 5, "invalid_scope_paths": []}, {"seat": "anthropic", "model": "family-c/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 5, "invalid_scope_paths": []}, {"seat": "meta", "model": "family-d/model-1", "harness": "lor", "status": "answered", "read_challenge_passed": true, "inspected_files_count": 5, "invalid_scope_paths": []}],
+  "scope": {"kind":"full","focus":[],"files_total":7,"files_in_scope":5,"excluded":[{"path":"assets/logo.png","reason":"binary_file"},{"path":"link.py","reason":"symlink","target":"../../outside"}]},
+  "roster": [{"seat":"openai","model":"family-a/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":5,"invalid_scope_paths":[]},{"seat":"google","model":"family-b/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":5,"invalid_scope_paths":[]},{"seat":"anthropic","model":"family-c/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":5,"invalid_scope_paths":[]},{"seat":"meta","model":"family-d/model-1","harness":"lor","status":"answered","read_challenge_passed":true,"inspected_files_count":5,"invalid_scope_paths":[]}],
   "status": "clean",
   "incomplete_reasons": [],
   "confirmed_bugs": [],
   "disputed_bugs": [],
   "dismissed_bugs": [],
-  "ratification": {"pass": 1, "votes": {"openai": "approve", "google": "approve", "anthropic": "approve", "meta": "approve"}, "ratified": true},
-  "derived_from": {"board.json": "cc69f08b28c9fafee702503ffeb6d23cbfd86cae0e2e2f764c261ed2a6d67620", "manifest.json": "12c9487caf28676e56b5e339505ffb2f26682d8f7c83c5e200f3b0defc45fb75"},
+  "ratification": {"pass":1,"votes":{"openai":"approve","google":"approve","anthropic":"approve","meta":"approve"},"ratified":true},
+  "derived_from": {"board.json":"cc69f08b28c9fafee702503ffeb6d23cbfd86cae0e2e2f764c261ed2a6d67620","manifest.json":"12c9487caf28676e56b5e339505ffb2f26682d8f7c83c5e200f3b0defc45fb75"},
   "scope_note": "'clean' (4 seats, no confirmed or disputed finding) is not proof of no bugs; reproduce confirmed bugs before fixing."
 }

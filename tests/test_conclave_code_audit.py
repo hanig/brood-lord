@@ -128,7 +128,7 @@ class Base(unittest.TestCase):
             post(self.board, 1, seat, {"vote": "approve"}, sub="votes/p%d")
 
     def seal(self):
-        """Record the post-phase checks `round` and `ratify` make, for posts written here."""
+        """Record the post checks `round` and `ratify` make."""
         path = self.board / "boundary-state.json"
         done = {c["phase"] for c in (json.loads(path.read_text())["checks"]
                                      if path.exists() else []) if c["ok"]}
@@ -218,6 +218,9 @@ class Pinning(Base):
         self.assertIn(str(self.board / "snapshot"), packet)
         self.assertIn("ONLY critical bugs", packet)
         self.assertNotIn(line, packet)
+        (self.root / "l.py").write_bytes(b"# coding: latin-1\ns = '\xe9'\n")
+        self.assertEqual(audit.choose_challenge(self.root, [{"path": "l.py", "in_scope": True}],
+                                                "b", "t")["line"], 1)
 
 
 class Boundaries(Base):
@@ -365,7 +368,7 @@ class Verdicts(Base):
                 [list(x) for x in (verdict, verdict["roster"][0], verdict["scope"], bug)])
         for seat in SEATS[:3]:  # a dismissal needs counter-evidence
             post(self.board, 1, seat, {"positions": [
-                {"crux": "C1", "stance": "disagree", "confidence": 90}]})
+                {"crux": "C1", "stance": "disagree", "confidence": 90, "reason": "no"}]})
         self.assertEqual(self.verdict()["status"], "unresolved_dispute")
         post(self.board, 0, "google", self.answer(findings=[finding("F9")]))
         self.crux(["disagree"] * 3 + ["agree"], triage=[
@@ -376,12 +379,12 @@ class Verdicts(Base):
 
     def test_incomplete_reasons(self):
         self.with_finding()
-        self.votes()
         reasons = self.verdict()["incomplete_reasons"]
         self.assertIn("round 0 reported 1 findings but no cross-examination round ran", reasons)
         self.assertIn("finding openai:F1 is in no crux and not triaged", reasons)
         self.crux(["agree"] * 4, cruxes=[{"id": "C1", "origin_finding_ids": [
             "openai:F1", "anthropic:F7"]}])
+        self.votes()
         verdict = self.verdict()
         self.assertEqual(verdict["incomplete_reasons"], [
             "crux C1 cites unknown findings: anthropic:F7"])
@@ -424,6 +427,8 @@ class Verdicts(Base):
         for seat in SEATS:
             post(self.board, 2, seat, {"positions": [dict(vote, crux="C2")]})
         verdict = self.verdict()
+        self.assertIn("ratification: pass 1 predates round 2", verdict["incomplete_reasons"])
+        self.assertFalse(verdict["ratification"]["ratified"])
         self.assertEqual([b["crux_id"] for b in verdict["confirmed_bugs"]], ["C1", "C2"])
         self.assertEqual(audit.validate_verdict(verdict, self.board), [])
         (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [  # same-round citations

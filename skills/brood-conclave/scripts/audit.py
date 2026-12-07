@@ -21,9 +21,8 @@ SEAT_STATUSES = ("answered", "failed", "missing", "unparsed")
 STANCES = ("agree", "disagree", "uncertain")
 GOOD_VOTES = ("approve", "approve_with_reservations")
 EXCLUDE_REASONS = ("binary_file", "outside_focus", "git_submodule", "symlink")
-# As conclave invokes them these cannot read the snapshot (agy is told not
-# to, pi runs --no-tools, claude gets web tools only); the read challenge
-# checks every other route, lor included.
+# Blind as invoked (agy told not to read, pi --no-tools, claude web-only);
+# the read challenge checks every other route.
 BLIND_HARNESSES = ("agy", "pi", "claude")
 FINDING_FIELDS = ("id", "title", "location", "mechanism", "result_impact", "evidence")
 OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -250,17 +249,19 @@ def snapshot_problems(board, audit_meta=None):
 
 
 def choose_challenge(snap, files, board_id, tree_sha):
-    """One in-scope line chosen by sha256(board_id:tree_sha); only its
-    location and the digest of its stripped text are kept."""
+    """In-scope line seeded by sha256(board_id:tree_sha); keeps location, digest."""
     seed = int(sha256_bytes(("%s:%s" % (board_id, tree_sha)).encode()), 16)
     long_lines, short_lines = [], []
     for item in files:
         try:
-            text = _on_disk(snap, item["path"]).read_bytes().decode("utf-8") \
-                if item["in_scope"] else ""
-        except (OSError, UnicodeDecodeError):
+            raw = _on_disk(snap, item["path"]).read_bytes() if item["in_scope"] else b""
+        except OSError:
             continue
-        for number, line in enumerate(text.split("\n"), 1):
+        for number, line in enumerate(raw.split(b"\n"), 1):
+            try:
+                line = line.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
             if line.strip():
                 (long_lines if len(line.strip()) >= CHALLENGE_MIN_CHARS
                  else short_lines).append((item["path"], number, line))
@@ -346,8 +347,7 @@ def readable_routes(routes):
 
 
 def verify_boundaries(board, meta, phase):
-    """Check the snapshot and the live repo against the pin, record the
-    check, and raise AuditError on any drift."""
+    """Check snapshot and live repo against the pin; record; raise on drift."""
     board, audit = Path(board), meta["audit"]
     problems = snapshot_problems(board, audit)
     try:
@@ -569,8 +569,7 @@ def _crux_votes(board, k, seats, cid):
         if mine:
             stance = str(mine[-1].get("stance", "")).strip().lower()
             votes[stance if stance in STANCES else "uncertain"].append(seat)
-            backed[seat] = bool(_text(mine[-1].get("counter_evidence")) or
-                                _text(mine[-1].get("reason")))
+            backed[seat] = bool(_text(mine[-1].get("counter_evidence")))
     return votes, backed
 
 
@@ -642,14 +641,17 @@ def compute_verdict(board):
     if _read_json(board / "boundary-violations.json") or \
             state.get("snapshot_verified") is False:
         problems.append("boundary violation recorded")
-    # Every phase the verdict rests on must have passed its post check.
-    passed = {c.get("phase") for c in state.get("checks") or []
+    # Each phase needs a passing post check; ratification must follow them all.
+    passed = {c.get("phase"): i for i, c in enumerate(state.get("checks") or [])
               if isinstance(c, dict) and c.get("ok") is True}
     phases = ["round %d" % k for k in [0] + rounds]
     if ratification["pass"] is not None:
         phases.append("ratification pass %d" % ratification["pass"])
     problems += ["no passing boundary check after %s" % p for p in phases
                  if p + " post" not in passed]
+    rat = passed.get("ratification pass %s post" % ratification["pass"], float("inf"))
+    late = [k for k in [0] + rounds if passed.get("round %d post" % k, -1) > rat]
+    ratification["ratified"] &= not late
     if problems:
         reasons.append("snapshot not verified: %s" % "; ".join(problems[:5]))
     rows = round0_report(board, meta)
@@ -664,7 +666,7 @@ def compute_verdict(board):
         status, _ = _post_status(board / ("r%d" % rounds[-1]), seat, "positions")
         if status != "answered":
             reasons.append("%s: round %d post is %s" % (seat, rounds[-1], status))
-    # crux id -> (latest voted round, crux); triage in r<m> dismisses findings before m
+    # crux id -> (latest voted round, crux)
     latest, triage = {}, []
     for m in _crux_files(board):
         data = _read_json(board / ("r%d-cruxes.json" % m))
@@ -707,6 +709,7 @@ def compute_verdict(board):
         reasons.append(RATIFY_TAG + "no ratification pass")
     reasons += ["%spass %d: %s is %s" % (RATIFY_TAG, ratification["pass"], seat, vote)
                 for seat, vote in ratification["votes"].items() if vote not in GOOD_VOTES]
+    reasons += ["%spass %s predates round %d" % (RATIFY_TAG, ratification["pass"], k) for k in late]
     status = "incomplete" if reasons else "critical_bugs_found" \
         if buckets["confirmed"] else "unresolved_dispute" \
         if buckets["disputed"] else "clean"
