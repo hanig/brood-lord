@@ -509,6 +509,41 @@ class TestRequireAudit(Base):
                                   project=repo)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_repo_whose_name_ends_in_a_space_passes(self):
+        repo = self.one_repo("code ")
+        audit = self.write("v.json", verdict_for(repo))
+        code, ca = self.gate("--completion-audit", audit)
+        self.assertEqual(code, 0, ca)
+        self.assertEqual(ca["summary_status"], "CLEAN")
+        row, = ca["repos"]
+        self.assertEqual(row["freshness"], "FRESH")
+        self.assertTrue(row["repo"].endswith("code "), row["repo"])
+
+    def test_an_out_over_a_tracked_file_is_refused_untouched(self):
+        repo = self.one_repo()
+        audit = self.write("v.json", verdict_for(repo))
+        source = repo / "src" / "a.py"
+        before = source.read_bytes()
+        link = self.tmp / "link.html"
+        os.symlink(str(source), str(link))
+        targets = [source, link]
+        if os.path.exists(str(repo / "SRC" / "A.PY")):  # case-insensitive fs
+            targets.append(repo / "SRC" / "A.PY")
+        for out in targets:
+            for flag in ((), ("--fragment",)):
+                with self.subTest(out=str(out), flag=flag):
+                    result = self.cli("--require-audit", "--completion-audit",
+                                      audit, "--out", out, *flag)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("would overwrite a tracked file in audited "
+                                  "repository", result.stderr)
+                    self.assertEqual(source.read_bytes(), before)
+                    self.assertEqual(git(repo, "status", "--porcelain",
+                                         "--untracked-files=all"), "")
+        # An untracked report path in the same repository is still allowed.
+        result = self.cli("--require-audit", "--completion-audit", audit,
+                          "--out", repo / "src" / "report.html")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

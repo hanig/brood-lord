@@ -266,9 +266,57 @@ def git_toplevel(path):
     if not os.path.isdir(path):
         return None
     out, error = _git(path, "rev-parse", "--show-toplevel")
-    if error or not out.strip():
+    # Only the line terminator is git's: a directory name may end in a space.
+    if error or not out.rstrip("\r\n"):
         return None
-    return os.path.realpath(out.strip())
+    return os.path.realpath(out.rstrip("\r\n"))
+
+
+def _path_within(path, top):
+    """PATH's components below TOP, or None when PATH is not inside TOP.
+
+    Ancestors are matched by file identity (`os.path.samefile`), never by a
+    case-folded or normalised string, so a case-insensitive filesystem or a
+    differently spelled route to the same directory still matches.
+    """
+    tail = []
+    current = path
+    while True:
+        try:
+            if os.path.samefile(current, top):
+                return tail
+        except OSError:
+            pass
+        parent, name = os.path.split(current)
+        if parent == current:
+            return None
+        tail.insert(0, name)
+        current = parent
+
+
+def tracked_output_error(repos, out_path):
+    """An error line when writing OUT_PATH would overwrite a tracked file.
+
+    REPOS are the plan's repository paths. OUT_PATH is resolved through
+    symlinks first (opening it for writing follows them), then checked
+    against each repository's index with a literal, case-insensitive
+    pathspec: on a case-insensitive filesystem `SRC/A.PY` is `src/a.py`, and
+    a needless refusal is safer than a destroyed source file. A repository
+    git cannot read is skipped; its own freshness check already refuses it.
+    """
+    target = os.path.realpath(str(out_path))
+    for repo in repos:
+        if not os.path.isdir(repo):
+            continue
+        tail = _path_within(target, repo)
+        if not tail:
+            continue
+        _, error = _git(repo, "ls-files", "-z", "--error-unmatch", "--",
+                        ":(literal,icase)" + "/".join(tail))
+        if error is None:
+            return ("--out %s would overwrite a tracked file in audited "
+                    "repository %s" % (out_path, repo))
+    return None
 
 
 def discover_plan_repos(plan, project_dir):

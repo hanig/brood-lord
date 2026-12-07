@@ -27,7 +27,9 @@ The Completion Codebase Audit section is informational unless
 --require-audit is given; then the report is still written, and the exit
 status is 1 unless completion_audit.py finds every repository the plan's code
 units changed audited clean at its exact clean HEAD, or owner-waived, or the
-plan has no code unit at all.
+plan has no code unit at all. Under --require-audit an --out that would
+overwrite a file tracked in a plan repository is refused with exit 2 before
+anything is written.
 
 Explicit state and run directories use the shared coordinator path policy:
 relative paths are resolved from the invocation directory, user homes and
@@ -1504,6 +1506,13 @@ def main(argv=None):
                   sys.stdout, indent=1, default=str)
         sys.stdout.write("\n")
         return _audit_exit(args, data)
+
+    if args.require_audit:
+        clobber = CA.tracked_output_error(
+            [r["repo"] for r in data["completion_audit"]["repos"]], out)
+        if clobber:
+            sys.stderr.write("error: %s\n" % clobber)
+            return 2
 
     plan = data["plan"]
     title = (args.title or plan.get("project") or plan.get("name")
