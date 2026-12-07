@@ -1509,7 +1509,8 @@ def main(argv=None):
 
     if args.require_audit:
         clobber = CA.tracked_output_error(
-            [r["repo"] for r in data["completion_audit"]["repos"]], out)
+            [r["repo"] for r in data["completion_audit"]["repos"]
+             if r.get("repo")], out)
         if clobber:
             sys.stderr.write("error: %s\n" % clobber)
             return 2

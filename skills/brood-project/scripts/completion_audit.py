@@ -294,26 +294,57 @@ def _path_within(path, top):
         current = parent
 
 
+def _tracked_identity(repo, ident):
+    """Whether a file tracked in REPO is the inode IDENT=(st_dev, st_ino)."""
+    out, error = _git(repo, "ls-files", "-z")
+    if error:
+        return False
+    for name in out.split("\0"):
+        if not name:
+            continue
+        try:
+            # lstat: a tracked symlink is the link itself, not its target.
+            st = os.lstat(os.path.join(repo, name))
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == ident:
+            return True
+    return False
+
+
 def tracked_output_error(repos, out_path):
     """An error line when writing OUT_PATH would overwrite a tracked file.
 
-    REPOS are the plan's repository paths. OUT_PATH is resolved through
-    symlinks first (opening it for writing follows them), then checked
-    against each repository's index with a literal, case-insensitive
-    pathspec: on a case-insensitive filesystem `SRC/A.PY` is `src/a.py`, and
-    a needless refusal is safer than a destroyed source file. A repository
-    git cannot read is skipped; its own freshness check already refuses it.
+    REPOS are the plan's repository paths; an entry that is not a readable
+    directory (including an unresolvable repo's None) is skipped, as is a
+    repository git cannot read: its own freshness check already refuses it.
+    OUT_PATH is resolved through symlinks first (opening it for writing
+    follows them), then refused when either
+      - it lies inside a repository at a path that is exactly tracked there
+        (a literal pathspec, never case-folded: on a case-sensitive
+        filesystem an absent `src/A.py` is a distinct new file), or
+      - it already exists and is, by (st_dev, st_ino), the same file as one
+        tracked in a repository. File identity catches a case-insensitive
+        alias such as `SRC/A.PY` and a hard link from outside the checkout,
+        neither of which a path comparison can see.
     """
     target = os.path.realpath(str(out_path))
+    try:
+        st = os.stat(target)
+    except OSError:
+        st = None
     for repo in repos:
-        if not os.path.isdir(repo):
+        if not _text(repo) or not os.path.isdir(repo):
             continue
         tail = _path_within(target, repo)
-        if not tail:
-            continue
-        _, error = _git(repo, "ls-files", "-z", "--error-unmatch", "--",
-                        ":(literal,icase)" + "/".join(tail))
-        if error is None:
+        clobbers = False
+        if tail:
+            _, error = _git(repo, "ls-files", "-z", "--error-unmatch", "--",
+                            ":(literal)" + "/".join(tail))
+            clobbers = error is None
+        if not clobbers and st is not None and (tail or st.st_nlink > 1):
+            clobbers = _tracked_identity(repo, (st.st_dev, st.st_ino))
+        if clobbers:
             return ("--out %s would overwrite a tracked file in audited "
                     "repository %s" % (out_path, repo))
     return None
@@ -394,9 +425,10 @@ def check_repo_freshness(repo_path, audited_commit, own_outputs=()):
 
     OWN_OUTPUTS are absolute paths of files report.py itself is writing in
     this run. Only an *untracked* (`??`) entry at exactly one of those paths
-    is ignored, so a report written into an audited checkout does not fail
-    its own next run; a tracked file at that path that has been modified
-    still makes the tree dirty.
+    (resolved, or as given with only its parent resolved, so an untracked
+    symlink named as the output counts) is ignored, so a report written
+    into an audited checkout does not fail its own next run; a tracked file
+    at that path that has been modified still makes the tree dirty.
     """
     head, error = _git(repo_path, "rev-parse", "--verify", "HEAD^{commit}")
     if not error:
@@ -409,9 +441,16 @@ def check_repo_freshness(repo_path, audited_commit, own_outputs=()):
     top = os.path.realpath(repo_path)
     ignored = set()
     for path in own_outputs:
-        rel = os.path.relpath(os.path.realpath(path), top)
-        if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
-            ignored.add(rel.replace(os.sep, "/"))
+        given = os.path.abspath(path)
+        # The resolved file, and the path itself with only its parent
+        # resolved: an untracked symlink passed as --out is this run's own
+        # output path even when it points outside the repository.
+        for candidate in (os.path.realpath(given), os.path.join(
+                os.path.realpath(os.path.dirname(given)),
+                os.path.basename(given))):
+            rel = os.path.relpath(candidate, top)
+            if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
+                ignored.add(rel.replace(os.sep, "/"))
     changes = [p for code, p in _porcelain_paths(porcelain)
                if not (code == "??" and p in ignored)]
     if head != audited_commit:

@@ -526,7 +526,9 @@ class TestRequireAudit(Base):
         before = source.read_bytes()
         link = self.tmp / "link.html"
         os.symlink(str(source), str(link))
-        targets = [source, link]
+        hardlink = self.tmp / "ext.html"  # outside the repo, same inode
+        os.link(str(source), str(hardlink))
+        targets = [source, link, hardlink]
         if os.path.exists(str(repo / "SRC" / "A.PY")):  # case-insensitive fs
             targets.append(repo / "SRC" / "A.PY")
         for out in targets:
@@ -544,6 +546,52 @@ class TestRequireAudit(Base):
         result = self.cli("--require-audit", "--completion-audit", audit,
                           "--out", repo / "src" / "report.html")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_case_variant_of_a_tracked_path_is_judged_exactly(self):
+        repo = make_repo(self.tmp / "code", {"src/a.py": "x = 1\n"})
+        top = CA.git_toplevel(str(repo))
+        variant = os.path.join(top, "src", "A.py")
+        # The tracked file is gone from disk, so no inode can match: only a
+        # case-folded pathspec would refuse the distinct path src/A.py.
+        os.unlink(os.path.join(top, "src", "a.py"))
+        self.assertIsNone(CA.tracked_output_error([top], variant))
+        self.assertIsNotNone(CA.tracked_output_error(
+            [top], os.path.join(top, "src", "a.py")))
+        git(repo, "checkout", "--", "src/a.py")
+        # Present again: an existing alias (case-insensitive filesystem) is
+        # the tracked file and refuses; a distinct absent path is allowed.
+        expect = os.path.exists(variant)
+        self.assertEqual(CA.tracked_output_error([top], variant) is not None,
+                         expect)
+        self.assertIsNone(CA.tracked_output_error([None, "", top], os.path.join(
+            top, "src", "new.html")))
+
+    def test_a_code_unit_without_a_repo_refuses_without_crashing(self):
+        (self.project / "plan.json").write_text(json.dumps(
+            {"project": "p", "units": [{"id": "c1", "kind": "code"}]}))
+        out = self.tmp / "r.html"
+        result = self.cli("--require-audit", "--out", out)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("UNRESOLVABLE_REPO", out.read_text())
+        self.assertIn("completion audit refused", result.stderr)
+
+    def test_an_untracked_symlink_out_in_the_repo_passes_twice(self):
+        repo = make_repo(self.tmp / "code", {"src/a.py": "x = 1\n"})
+        self.plan([{"id": "c1", "kind": "code", "repo": "."}], where=repo)
+        git(repo, "add", "plan.json")
+        git(repo, "commit", "-q", "-m", "plan")
+        audit = self.write("v.json", verdict_for(repo))
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        os.symlink(str(elsewhere / "out.html"), str(repo / "report.html"))
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.cli("--require-audit", "--completion-audit",
+                                  audit, "--out", repo / "report.html",
+                                  project=repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((elsewhere / "out.html").is_file())
 
 if __name__ == "__main__":
     unittest.main()
