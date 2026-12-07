@@ -300,7 +300,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/literature-grounding.md', 'placement.reference-elaboration', 1),
         ('references/literature-grounding.md', 'plan.literature-grounding', 14),
         ('references/reporting-evidence.md', 'findings.bound', 3),
-        ('references/reporting-evidence.md', 'completion.codebase-audit', 6),
+        ('references/reporting-evidence.md', 'completion.codebase-audit', 7),
         ('references/reporting-evidence.md', 'findings.contract', 2),
         ('references/reporting-evidence.md', 'findings.interview', 2),
         ('references/reporting-evidence.md', 'placement.reference-elaboration', 1),

@@ -171,6 +171,11 @@ class TestVerdictValidator(unittest.TestCase):
                 "critical_bugs_found", lambda v: v["confirmed_bugs"][0].pop("votes")),
             "focused without focus": mutate(
                 "focused", lambda v: v["scope"].update(focus=[])),
+            "full with a focus": mutate(
+                "clean", lambda v: v["scope"].update(focus=["src"])),
+            "full with an outside_focus exclusion": mutate(
+                "clean", lambda v: v["scope"].update(excluded=[
+                    {"path": "src/critical.py", "reason": "outside_focus"}])),
         }
         for label, v in cases.items():
             with self.subTest(case=label):
@@ -218,8 +223,18 @@ class TestDiscoveryAndFreshness(Base):
         found = CA.discover_plan_repos(
             {"units": [{"id": "s", "kind": "slurm"}]}, str(self.project))
         self.assertEqual(found, {"applicable": False, "repos": [],
-                                 "unresolvable": []})
-        self.assertFalse(CA.discover_plan_repos({}, str(self.project))["applicable"])
+                                 "unresolvable": [], "plan_error": None})
+
+    def test_missing_or_malformed_units_are_a_plan_error(self):
+        for plan in ({}, {"units": "corrupted"}, {"units": None},
+                     {"units": [{"id": "c", "kind": "code"}, "x"]}, [], None):
+            with self.subTest(plan=plan):
+                found = CA.discover_plan_repos(plan, str(self.project))
+                self.assertTrue(found["plan_error"])
+                ca = CA.evaluate_completion_audit(plan, str(self.project))
+                self.assertIs(ca["eligible"], False)
+                self.assertEqual(ca["summary_status"], "INVALID PLAN")
+                self.assertIn(found["plan_error"], ca["errors"])
 
     def test_missing_and_non_git_repos_are_unresolvable(self):
         (self.tmp / "plain").mkdir()
@@ -257,6 +272,10 @@ class TestDiscoveryAndFreshness(Base):
         os.remove(repo / "new.py")
         (repo / "src" / "a.py").write_text("x = 3\n")
         self.assertEqual(CA.check_repo_freshness(repo, head)["freshness"], "DIRTY")
+        # A modified tracked file stays dirty even at the report's own path.
+        self.assertEqual(CA.check_repo_freshness(
+            repo, head, own_outputs=[str(repo / "src" / "a.py")])["freshness"],
+            "DIRTY")
         git(repo, "commit", "-q", "-am", "next")
         stale = CA.check_repo_freshness(repo, head)
         self.assertEqual(stale["freshness"], "STALE")
@@ -425,6 +444,26 @@ class TestRequireAudit(Base):
                 self.assertEqual(code, 1)
                 self.assertTrue(ca["errors"])
 
+    def test_full_scope_with_outside_focus_exclusion_refuses(self):
+        repo = self.one_repo()
+        v = verdict_for(repo)
+        v["scope"]["excluded"] = [{"path": "src/critical.py",
+                                   "reason": "outside_focus"}]
+        code, ca = self.gate("--completion-audit", self.write("v.json", v))
+        self.assertEqual(code, 1)
+        self.assertEqual(ca["repos"][0]["display_status"], "INVALID")
+        self.assertFalse(ca["eligible"])
+
+    def test_missing_or_corrupt_plan_refuses(self):
+        code, ca = self.gate()
+        self.assertEqual((code, ca["summary_status"]), (1, "INVALID PLAN"))
+        result = self.cli("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.project / "plan.json").write_text(json.dumps({"units": "x"}))
+        code, ca = self.gate()
+        self.assertEqual((code, ca["summary_status"]), (1, "INVALID PLAN"))
+        self.assertFalse(ca["eligible"])
+
     def test_not_applicable_and_unresolvable_plans(self):
         self.plan([{"id": "s", "kind": "slurm", "outputs": ["o"]}])
         code, ca = self.gate()
@@ -454,6 +493,21 @@ class TestRequireAudit(Base):
                           project=repo)
         self.assertEqual(result.returncode, 1)
         self.assertIn("DIRTY", result.stderr)
+
+    def test_a_dot_dot_prefixed_report_in_the_repo_passes_twice(self):
+        # "..report.html" lives inside the repo; only a ".." path component
+        # means outside it.
+        repo = make_repo(self.tmp / "code", {"src/a.py": "x = 1\n"})
+        self.plan([{"id": "c1", "kind": "code", "repo": "."}], where=repo)
+        git(repo, "add", "plan.json")
+        git(repo, "commit", "-q", "-m", "plan")
+        audit = self.write("v.json", verdict_for(repo))
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.cli("--require-audit", "--completion-audit",
+                                  audit, "--out", repo / "..report.html",
+                                  project=repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

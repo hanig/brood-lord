@@ -223,9 +223,10 @@ A run is not finished until `report.py` runs (not when the last unit reaches DON
 python3 "$P/scripts/report.py" . --out report.html            # standalone
 python3 "$P/scripts/report.py" . --fragment --out frag.html   # to publish
 python3 "$P/scripts/report.py" . --json                       # for a machine
-python3 "$P/scripts/report.py" . --completion-audit audit-verdict.json --require-audit  # completion gate
+python3 "$P/scripts/report.py" . --completion-audit audit-verdict.json --require-audit --out "$STATE/report.html"  # completion gate
+python3 "$P/scripts/report.py" . --completion-audit audit-verdict.json --require-audit --fragment --out "$STATE/frag.html"
 ```
-Repository-bearing projects finish only through the completion gate above (one `--completion-audit` per contributing repository; an owner waiver file goes in `--completion-audit-waived`); see `completion.codebase-audit`.
+Repository-bearing projects finish only through the completion gate above (one `--completion-audit` per contributing repository; an owner waiver file goes in `--completion-audit-waived`); see `completion.codebase-audit`. Under the gate write every `--out` outside the audited repositories (here `$STATE`): a report an earlier run left inside an audited checkout is an untracked file that makes the next run `DIRTY`.
 When the interview establishes publishable findings, declare and promote `findings.json` (`{"outputs": ["findings.json"], "promote_to": "/abs/path/to/the/project"}`) with shape `{"findings": [{"title": "one actionable sentence", "detail": "measured bounds and what they do NOT prove"}]}`; see [reporting evidence details](references/reporting-evidence.md).
 
 ## Adopting a half-finished repo

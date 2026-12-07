@@ -117,6 +117,11 @@ def validate_verdict(verdict):
          and all(_text(f) for f in focus)
          and (scope.get("kind") == "focused") == bool(focus),
          "scope.kind is full, or focused with a non-empty focus"),
+        (scope.get("kind") != "full" or focus == [] and not (
+            isinstance(excluded, list) and any(
+                isinstance(x, dict) and x.get("reason") == "outside_focus"
+                for x in excluded)),
+         "a full scope cannot carry a focus or an outside_focus exclusion"),
         (isinstance(excluded, list) and all(
             isinstance(x, dict) and _text(x.get("path"))
             and x.get("reason") in EXCLUDE_REASONS for x in excluded),
@@ -270,12 +275,26 @@ def discover_plan_repos(plan, project_dir):
     """The repositories plan.json's code units change, read mechanically.
 
     Returns {"applicable", "repos": [{"repo", "unit_ids"}], "unresolvable":
-    [{"unit_id", "repo", "detail"}]}. No code unit means not applicable; a
-    code unit whose repository cannot be read is never dropped silently.
+    [{"unit_id", "repo", "detail"}], "plan_error"}. A well-formed plan with no
+    code unit means not applicable; a code unit whose repository cannot be
+    read is never dropped silently. A plan that is not an object, has no
+    `units` list, or carries a unit that is not an object is a `plan_error`,
+    never "no code units": an unreadable plan cannot prove it changed no code.
     """
-    units = plan.get("units") if isinstance(plan, dict) else None
-    code = [u for u in units if isinstance(u, dict) and u.get("kind") == "code"] \
-        if isinstance(units, list) else []
+    plan_error = None
+    if not isinstance(plan, dict):
+        plan_error = "plan.json is missing or not a JSON object"
+    elif "units" not in plan:
+        plan_error = ("plan.json has no units (it is missing, unreadable "
+                      "or declares none)")
+    elif not isinstance(plan["units"], list):
+        plan_error = "plan.json units is not a list"
+    elif any(not isinstance(u, dict) for u in plan["units"]):
+        plan_error = "plan.json units contains an entry that is not an object"
+    if plan_error is not None:
+        return {"applicable": False, "repos": [], "unresolvable": [],
+                "plan_error": plan_error}
+    code = [u for u in plan["units"] if u.get("kind") == "code"]
     repos, order, unresolvable = {}, [], []
     for unit in code:
         uid = str(unit.get("id") or "?")
@@ -295,7 +314,7 @@ def discover_plan_repos(plan, project_dir):
         repos[top].append(uid)
     return {"applicable": bool(code),
             "repos": [{"repo": r, "unit_ids": repos[r]} for r in order],
-            "unresolvable": unresolvable}
+            "unresolvable": unresolvable, "plan_error": None}
 
 
 def _porcelain_paths(raw):
@@ -319,9 +338,17 @@ def _porcelain_paths(raw):
 def check_repo_freshness(repo_path, audited_commit, own_outputs=()):
     """Whether the live worktree is exactly the audited commit, clean.
 
-    OWN_OUTPUTS are absolute paths of files report.py itself is writing; an
-    entry for exactly one of them does not make the tree dirty, so a report
-    written into an audited checkout does not fail its own next run.
+    Clean means `git status --porcelain --untracked-files=all` lists nothing:
+    no uncommitted change to a tracked file and no untracked file that is not
+    ignored. `.gitignore` is respected (matching brood-conclave's snapshot
+    check), so ignored build residue such as `__pycache__`, `.venv` or
+    `wandb` does not make an honest repository dirty.
+
+    OWN_OUTPUTS are absolute paths of files report.py itself is writing in
+    this run. Only an *untracked* (`??`) entry at exactly one of those paths
+    is ignored, so a report written into an audited checkout does not fail
+    its own next run; a tracked file at that path that has been modified
+    still makes the tree dirty.
     """
     head, error = _git(repo_path, "rev-parse", "--verify", "HEAD^{commit}")
     if not error:
@@ -335,9 +362,10 @@ def check_repo_freshness(repo_path, audited_commit, own_outputs=()):
     ignored = set()
     for path in own_outputs:
         rel = os.path.relpath(os.path.realpath(path), top)
-        if not rel.startswith(os.pardir):
+        if rel != os.pardir and not rel.startswith(os.pardir + os.sep):
             ignored.add(rel.replace(os.sep, "/"))
-    changes = [p for _, p in _porcelain_paths(porcelain) if p not in ignored]
+    changes = [p for code, p in _porcelain_paths(porcelain)
+               if not (code == "??" and p in ignored)]
     if head != audited_commit:
         return {"freshness": "STALE", "head": head, "dirty": bool(changes),
                 "detail": "HEAD %s != audited commit %s" % (head, audited_commit)}
@@ -411,6 +439,8 @@ def evaluate_completion_audit(plan, project_dir, audit_paths=(),
     project_dir = os.path.abspath(str(project_dir))
     found = discover_plan_repos(plan, project_dir)
     errors, unmatched = [], []
+    if found["plan_error"] is not None:
+        errors.append(found["plan_error"])
     required = {r["repo"]: r for r in found["repos"]}
 
     waivers = []
@@ -493,7 +523,9 @@ def evaluate_completion_audit(plan, project_dir, audit_paths=(),
             blocking.append(r["display_status"])
     if errors and "INVALID" not in blocking:
         blocking.append("INVALID")
-    if not found["applicable"]:
+    if found["plan_error"] is not None:
+        summary = "INVALID PLAN"
+    elif not found["applicable"]:
         summary = "NOT APPLICABLE" if eligible else "BLOCKED (INVALID)"
     elif eligible:
         summary = ("WAIVED" if all(r["display_status"] == "WAIVED" for r in repos)
@@ -505,6 +537,7 @@ def evaluate_completion_audit(plan, project_dir, audit_paths=(),
     return {"applicable": found["applicable"], "eligible": eligible,
             "summary_status": summary, "repos": repos,
             "unresolvable": found["unresolvable"], "errors": errors,
+            "plan_error": found["plan_error"],
             "unmatched_audits": unmatched,
             "audit_files": [str(p) for p in audit_paths],
             "waiver_files": [str(p) for p in waiver_paths]}

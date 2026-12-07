@@ -1349,7 +1349,7 @@ def _completion_audit_section(a, ca):
     a("<p>%s %s</p>" % (_audit_pill(ca["summary_status"]), e(
         "eligible for completion" if ca["eligible"]
         else "not eligible for completion")))
-    if not ca["applicable"]:
+    if not ca["applicable"] and not ca.get("plan_error"):
         a('<p class="digest">plan.json declares no code unit, so no '
           "repository is required.</p>")
     if ca["repos"]:
