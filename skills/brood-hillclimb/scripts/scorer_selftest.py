@@ -15,12 +15,14 @@ Refused input exits 2. Receipts are evidence a same-UID writer could forge, not 
 import argparse
 import csv
 import datetime
+import decimal
 import hashlib
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from fractions import Fraction
@@ -31,7 +33,7 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 TRACEBACK = "Traceback (most recent call last)"
 CANT_TELL = {"cant_tell", "cannot_tell", "can't tell", "can't_tell", "cant tell", "null", ""}
 TRUTHY = {"1", "true", "yes", "y"}
-# Family tokens, never model ids: a vendor route segment or the leading word of a model leaf.
+# Family tokens, never model ids: matched against every separator-split word of a model route.
 FAMILIES = {
     "openai": ("openai", "gpt", "chatgpt", "codex", "davinci"),
     "anthropic": ("anthropic", "claude", "opus", "sonnet", "haiku", "mythos"),
@@ -48,11 +50,12 @@ FAMILIES = {
     "cohere": ("cohere",),
     "minimax": ("minimax",),
 }
-ALIAS = {token: family for family, tokens in FAMILIES.items() for token in tokens}
-# Hosts and routers serve many families; their route segment names no family.
-AGGREGATORS = {"openrouter", "bedrock", "vertex", "vertex_ai", "azure", "together", "togetherai",
-               "fireworks", "groq", "pi", "ollama", "huggingface", "hf", "litellm", "deepinfra",
-               "replicate", "nvidia", "cerebras", "models"}
+ROUTE_SEPARATORS = r"[/:\-_.@\s]+"
+# Each alias as a word sequence, so a hyphenated alias such as x-ai matches the words x, ai.
+ALIAS_WORDS = [(tuple(w for w in re.split(ROUTE_SEPARATORS, token) if w), family)
+               for family, tokens in FAMILIES.items() for token in tokens]
+# Exact margins: shortest-repr decimals of IEEE doubles need well under 1000 digits.
+EXACT = decimal.Context(prec=1000, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
 
 
 class Refusal(Exception):
@@ -85,6 +88,11 @@ def write_receipt(path, receipt):
     os.replace(tmp, path)
 
 
+def reject_constant(token):
+    """json parse_constant hook: NaN and Infinity are never numbers here."""
+    raise ValueError("non-finite constant " + token)
+
+
 def is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -99,10 +107,37 @@ def parse_range(text):
     return [low, high]
 
 
+def finite(text):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a finite number, got %r" % text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("must be a finite number, got %r" % text)
+    return value
+
+
 def non_negative(text):
-    value = float(text)
-    if not math.isfinite(value) or value < 0:
+    value = finite(text)
+    if value < 0:
         raise argparse.ArgumentTypeError("must be a finite number >= 0, got %r" % text)
+    return value
+
+
+def kappa_arg(text):
+    value = finite(text)
+    if not -1 <= value <= 1:
+        raise argparse.ArgumentTypeError("kappa must lie in [-1, 1], got %r" % text)
+    return value
+
+
+def positive_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer >= 1, got %r" % text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be an integer >= 1, got %r" % text)
     return value
 
 
@@ -150,11 +185,8 @@ def score_one(argv, fixture, timeout, key):
     lines = [line for line in out.splitlines() if line.strip()]
     if not lines:
         return None, "scorer printed nothing"
-
-    def reject(token):
-        raise ValueError("non-finite constant " + token)
     try:
-        value = json.loads(lines[-1], parse_constant=reject)
+        value = json.loads(lines[-1], parse_constant=reject_constant)
     except ValueError as exc:
         return None, "last stdout line is not finite JSON (%s)" % exc
     if isinstance(value, dict):
@@ -164,12 +196,25 @@ def score_one(argv, fixture, timeout, key):
     return float(value), None
 
 
-def margin_of(direction, good, broken):
+def exact(value):
+    """The decimal a finite float prints as; arithmetic on these never overflows to inf."""
+    return decimal.Decimal(repr(float(value)))
+
+
+def exact_margin(direction, good, broken):
     if not good or not broken or any(v is None for v in good + broken):
         return None
-    if direction == "higher":
-        return min(good) - max(broken)
-    return min(broken) - max(good)
+    high, low = (min(good), max(broken)) if direction == "higher" else (min(broken), max(good))
+    return EXACT.subtract(exact(high), exact(low))
+
+
+def margin_of(direction, good, broken):
+    """Recorded margin: a float when it is finite as a float, else its exact decimal string."""
+    margin = exact_margin(direction, good, broken)
+    if margin is None:
+        return None
+    as_float = float(margin)
+    return as_float if math.isfinite(as_float) else str(margin)
 
 
 def verdict(direction, good, broken, min_margin, good_range=None, broken_range=None):
@@ -177,22 +222,42 @@ def verdict(direction, good, broken, min_margin, good_range=None, broken_range=N
     if not good or not broken or any(v is None for v in good + broken):
         return "INCONCLUSIVE", ["a fixture produced no usable score; a crash never catches a broken fixture"]
     reasons = []
-    margin = margin_of(direction, good, broken)
+    margin = exact_margin(direction, good, broken)
     if margin <= 0:
-        reasons.append("good fixtures do not score strictly %s than every broken fixture (margin %g)"
-                       % ("higher" if direction == "higher" else "lower", margin))
-    elif margin < min_margin:
-        reasons.append("margin %g is below --min-margin %g" % (margin, min_margin))
+        reasons.append("good fixtures do not score strictly %s than every broken fixture (margin %s)"
+                       % ("higher" if direction == "higher" else "lower", margin_of(direction, good, broken)))
+    elif margin < exact(min_margin):
+        reasons.append("margin %s is below --min-margin %r" % (margin_of(direction, good, broken), min_margin))
     for name, scores, bounds in (("good", good, good_range), ("broken", broken, broken_range)):
         if bounds and any(not bounds[0] <= v <= bounds[1] for v in scores):
             reasons.append("%s scores %s fall outside %g:%g" % (name, scores, bounds[0], bounds[1]))
     return ("FAIL" if reasons else "PASS"), reasons
 
 
+def names_file(argv, path):
+    """True when an argv token resolves to path: the program via PATH, arguments via the cwd."""
+    target = os.path.realpath(path)
+    for i, token in enumerate(argv):
+        if "{fixture}" in token:
+            continue
+        if i == 0 and os.sep not in token:
+            token = shutil.which(token)
+            if token is None:
+                continue
+        if os.path.realpath(token) == target:
+            return True
+    return False
+
+
 def cmd_selftest(args):
     argv = shlex.split(args.scorer_cmd)
     if not argv:
         raise Refusal("--scorer-cmd is empty")
+    if args.scorer_file and not os.path.isfile(args.scorer_file):
+        raise Refusal("--scorer-file %s is not a readable file" % args.scorer_file)
+    if args.scorer_file and not names_file(argv, args.scorer_file):
+        raise Refusal("--scorer-file must appear in --scorer-cmd (%s is not one of its arguments)"
+                      % args.scorer_file)
     good_paths, broken_paths = fixtures(args.good, "good"), fixtures(args.broken, "broken")
     if args.scorer_file:
         scorer_sha, source = file_sha(args.scorer_file), "file"
@@ -223,20 +288,24 @@ def cmd_selftest(args):
 
 # ---------------------------------------------------------------- judge-check
 def family_of(model):
-    """Sorted family names a model route belongs to; empty when none can be named."""
-    segments = [s for s in re.split(r"[/:@\s]+", str(model).strip().lower()) if s]
-    if not segments:
-        return []
+    """Sorted recognized families named anywhere in a model route; empty when none is recognized.
+
+    Only FAMILIES tokens ever become families: an unlisted vendor or router names nothing, so a
+    route naming no recognized family is never disjoint. A word also matches by its leading letters
+    (gpt4 -> gpt). Naming an extra family can only make disjointness fail, never pass."""
+    words = [w for w in re.split(ROUTE_SEPARATORS, str(model).strip().lower()) if w]
+    candidates = []
+    for word in words:
+        lead = re.match(r"[a-z]+", word)
+        candidates.append({word, lead.group(0)} if lead else {word})
     found = set()
-    leaf = segments[-1]
-    word = re.match(r"[a-z]+", leaf)
-    if re.match(r"o\d", leaf):
+    for alias, family in ALIAS_WORDS:
+        span = len(alias)
+        if any(all(alias[k] in candidates[i + k] for k in range(span))
+               for i in range(len(words) - span + 1)):
+            found.add(family)
+    if any(re.match(r"o\d", word) for word in words):
         found.add("openai")  # the o-series reasoning line
-    elif leaf in ALIAS or (word and word.group(0) in ALIAS):
-        found.add(ALIAS.get(leaf) or ALIAS[word.group(0)])
-    for vendor in segments[:-1]:
-        if vendor not in AGGREGATORS:
-            found.add(ALIAS.get(vendor, vendor))
     return sorted(found)
 
 
@@ -351,14 +420,23 @@ JUDGE_FIELDS = ("status", "judge_model", "arm_models", "disjoint_family", "overa
                 "max_cant_tell", "min_labels", "checked_at")
 
 
+def valid_range(bounds):
+    return bounds is None or (isinstance(bounds, list) and len(bounds) == 2 and all(map(is_number, bounds))
+                              and bounds[0] <= bounds[1])
+
+
 def recheck_selftest(r):
     if r["direction"] not in ("higher", "lower") or r["scorer_sha256_source"] not in ("file", "command"):
         return ["direction or scorer_sha256_source is invalid"]
     if not HEX64.match(str(r["scorer_sha256"])):
         return ["scorer_sha256 is not 64 lowercase hex digits"]
     scores = r["good_scores"] + r["broken_scores"]
-    if not all(s is None or is_number(s) for s in scores) or not is_number(r["min_margin"]):
+    if not all(s is None or is_number(s) for s in scores):
         return ["scores must be finite numbers or null"]
+    if not is_number(r["min_margin"]) or r["min_margin"] < 0:
+        return ["min_margin must be a finite number >= 0"]
+    if not (valid_range(r.get("good_range")) and valid_range(r.get("broken_range"))):
+        return ["good_range and broken_range must be null or finite [MIN, MAX] with MIN <= MAX"]
     status, _ = verdict(r["direction"], r["good_scores"], r["broken_scores"], r["min_margin"],
                         r.get("good_range"), r.get("broken_range"))
     if status != r["status"] or r["margin"] != margin_of(r["direction"], r["good_scores"], r["broken_scores"]):
@@ -370,6 +448,12 @@ def recheck_selftest(r):
 
 
 def recheck_judge(r):
+    if not (is_number(r["min_kappa"]) and -1 <= r["min_kappa"] <= 1):
+        return ["min_kappa must be a finite number in [-1, 1]"]
+    if not (is_number(r["max_cant_tell"]) and 0 <= r["max_cant_tell"] <= 1):
+        return ["max_cant_tell must be a finite number in [0, 1]"]
+    if not (isinstance(r["min_labels"], int) and not isinstance(r["min_labels"], bool) and r["min_labels"] >= 1):
+        return ["min_labels must be an integer >= 1"]
     families = family_of(r["judge_model"])
     arms = [family_of(m) for m in r["arm_models"]]
     if disjoint_families(families, arms) != r["disjoint_family"]:
@@ -388,7 +472,7 @@ def check_receipt(path, kind, scorer_file=None):
     try:
         with open(path, "rb") as handle:
             raw = handle.read()
-        receipt = json.loads(raw.decode("utf-8"))
+        receipt = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
     except (OSError, ValueError) as exc:
         return None, ["receipt %s is unreadable: %s" % (path, exc)]
     if not isinstance(receipt, dict) or receipt.get("kind") != KINDS[kind] or receipt.get("schema_version") != 1:
@@ -474,8 +558,8 @@ def main(argv=None):
     jc.add_argument("--judge-model", required=True)
     jc.add_argument("--arm-model", required=True, action="append")
     jc.add_argument("--labels", required=True)
-    jc.add_argument("--min-labels", type=int, default=100)
-    jc.add_argument("--min-kappa", type=float, default=0.6)
+    jc.add_argument("--min-labels", type=positive_int, default=100)
+    jc.add_argument("--min-kappa", type=kappa_arg, default=0.6)
     jc.add_argument("--max-cant-tell", type=fraction_arg, default=0.15)
     jc.add_argument("--out")
     ve = sub.add_parser("verify", help="check a receipt offline")

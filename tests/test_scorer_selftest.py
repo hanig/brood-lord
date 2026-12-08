@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -181,6 +182,41 @@ class TestSelftest(Base):
         self.assertEqual(r["scorer_sha256_source"], "command")
         self.assertRegex(r["scorer_sha256"], "^[0-9a-f]{64}$")
 
+    def test_extreme_finite_scores_pass_without_overflowing_the_receipt(self):
+        code, r, text = self.selftest([{"score": 1e308}], [{"score": -1e308}])
+        self.assertEqual((code, r["status"]), (0, "PASS"), text)
+        self.assertEqual(r["margin"], "2E+308")
+        receipt = self.tmp / "extreme.json"
+        receipt.write_text(json.dumps(r))
+        self.assertEqual(run(S.main, "verify", "--receipt", str(receipt), "--scorer-file", str(self.scorer))[0], 0)
+        forged = self.tmp / "forged.json"
+        forged.write_text(json.dumps(dict(r, margin="3E+308")))
+        self.assertEqual(run(S.main, "verify", "--receipt", str(forged))[0], 1)
+        code, r, _ = self.selftest([{"score": 0.3}], [{"score": 0.1}], "--min-margin", "0.2")
+        self.assertEqual((code, r["margin"]), (0, 0.2))
+
+    def test_scorer_file_must_appear_in_scorer_cmd(self):
+        harness = self.tmp / "harness.py"
+        harness.write_text("print(1)\n")
+        out = self.tmp / "unbound.json"
+        code, text = run(S.main, "selftest", "--scorer-cmd", "%s %s {fixture}" % (sys.executable, self.scorer),
+                         "--good", self.fixture(score=0.9), "--broken", self.fixture(score=0.1),
+                         "--direction", "higher", "--scorer-file", str(harness), "--out", str(out))
+        self.assertEqual(code, 2, text)
+        self.assertIn("--scorer-file must appear in --scorer-cmd", text)
+        self.assertFalse(out.exists())
+        self.assertTrue(S.names_file([sys.executable, str(self.scorer)], str(self.scorer)))
+        self.assertFalse(S.names_file([sys.executable, str(self.scorer) + "{fixture}"], str(self.scorer)))
+        self.assertTrue(S.names_file(["sh", "-c", "true"], shutil.which("sh")))
+
+    def test_non_finite_or_out_of_range_thresholds_are_refused(self):
+        bad = [("--min-margin", "nan"), ("--min-margin", "inf"), ("--good-range", "nan:1"),
+               ("--broken-range", "0:inf"), ("--timeout", "nan")]
+        for flag, value in bad:
+            with self.subTest(flag=flag, value=value), self.assertRaises(SystemExit) as caught:
+                self.selftest([{"score": 0.9}], [{"score": 0.1}], flag, value)
+            self.assertEqual(caught.exception.code, 2)
+
     def test_missing_fixture_is_refused(self):
         code, _ = run(S.main, "selftest", "--scorer-cmd", "true", "--good", str(self.tmp / "none"),
                       "--broken", str(self.tmp / "none"), "--direction", "higher")
@@ -192,11 +228,36 @@ class TestJudgeCheck(Base):
         cases = {GPT_ARM: ["openai"], "codex/gpt-placeholder": ["openai"], "claude/placeholder": ["anthropic"],
                  "openrouter/meta/llama-placeholder": ["meta"], "meta/muse-placeholder": ["meta"],
                  "moonshotai/kimi-placeholder": ["moonshot"], "deepseek/deepseek-placeholder": ["deepseek"],
-                 "o9-placeholder": ["openai"], "acme/unlisted-placeholder": ["acme"],
-                 "mystery-placeholder": [], "claude/gpt-placeholder": ["anthropic", "openai"]}
+                 "o9-placeholder": ["openai"], "acme/unlisted-placeholder": [],
+                 "mystery-placeholder": [], "claude/gpt-placeholder": ["anthropic", "openai"],
+                 "ft:gpt-test-mini:acme:run1:abc123": ["openai"], "unknown/mystery-1": [],
+                 "custom-local": [], "acme/custom-1": [], "x-ai/placeholder": ["xai"],
+                 "vertex_ai/gemini-placeholder": ["google"], "openrouter/meta/llama3-placeholder": ["meta"]}
         for model, families in cases.items():
             with self.subTest(model=model):
                 self.assertEqual(S.family_of(model), families)
+
+    def test_fine_tune_route_shares_its_base_family(self):
+        code, r, _ = self.judge(rows_for("A", AGREE * 2), judge="ft:gpt-test-mini:acme:run1:abc123",
+                                arms=("openai/gpt-test",))
+        self.assertEqual((code, r["disjoint_family"]), (1, False))
+        code, r, _ = self.judge(rows_for("A", AGREE * 2), judge="acme/custom-1", arms=("openai/gpt-test",))
+        self.assertEqual((code, r["disjoint_family"]), (1, False))
+
+    def test_non_finite_or_out_of_range_thresholds_are_refused(self):
+        bad = [("--min-kappa", "nan"), ("--min-kappa", "inf"), ("--min-kappa", "1.5"), ("--min-kappa", "-2"),
+               ("--max-cant-tell", "nan"), ("--max-cant-tell", "1.5"), ("--min-labels", "0")]
+        for flag, value in bad:
+            with self.subTest(flag=flag, value=value), self.assertRaises(SystemExit) as caught:
+                self.judge(rows_for("A", WEAK * 3), flag, value)
+            self.assertEqual(caught.exception.code, 2)
+        _, good, _ = self.judge(rows_for("A", AGREE * 2))
+        for field, value in (("min_kappa", "NaN"), ("min_kappa", "-5"), ("max_cant_tell", "Infinity"),
+                             ("max_cant_tell", "5"), ("min_labels", "0"), ("overall_kappa", "NaN")):
+            with self.subTest(field=field, value=value):
+                path = self.tmp / "nonfinite.json"
+                path.write_text(json.dumps(dict(good, **{field: "@"})).replace('"@"', value))
+                self.assertEqual(run(S.main, "verify", "--receipt", str(path))[0], 1)
 
     def test_cohen_kappa_exact_values_and_degenerate_labels(self):
         pairs = [(h, j) for h, j, n in WEAK for _ in range(n)]

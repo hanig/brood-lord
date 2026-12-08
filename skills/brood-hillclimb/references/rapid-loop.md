@@ -214,18 +214,25 @@ unscored, and any unscored fixture makes the run `INCONCLUSIVE` (exit 3): a cras
 a broken fixture never counts as catching it. Otherwise `PASS` (exit 0) needs the
 margin, `min(good) - max(broken)` (`higher`) or `min(broken) - max(good)` (`lower`),
 to be positive and at least `--min-margin`, and every score inside `--good-range` /
-`--broken-range` when given; anything else is `FAIL` (exit 1). The
+`--broken-range` when given; anything else is `FAIL` (exit 1). The margin is computed
+exactly on the scores' decimal values, so extreme finite scores never overflow; it is
+recorded as a number, or as an exact decimal string when it exceeds the float range. The
 `brood_scorer_selftest.v1` receipt binds the command, `scorer_sha256` (of
 `--scorer-file`, else of the parsed command; `scorer_sha256_source` says which),
-direction, scores, margin and per-fixture SHA-256s.
+direction, scores, margin and per-fixture SHA-256s. `--scorer-file` is refused (exit 2)
+unless a `--scorer-cmd` token resolves to it (the program through `PATH`, arguments
+from the working directory); this shows the file is named, not that it is executed.
 
 `judge-check` reads `--labels` as a JSON list (or `{"labels": [...]}`) or a TSV with
 a header: `arm`, `item_id`, `human_label`, `judge_label`, optional `cant_tell`. A
 true `cant_tell`, or a label that is null, empty, `cant_tell` or `cannot_tell`,
-counts toward the can't-tell rate and leaves the kappa sample. Families come from
-vendor route segments and family words (`gpt`, `claude`, `gemini`, `llama`, `kimi`,
-...; routers such as `openrouter` are skipped; an unlisted vendor is its own family);
-a model with no nameable family is never disjoint. `PASS` needs disjoint families,
+counts toward the can't-tell rate and leaves the kappa sample. Families come only from
+recognized vendor and family words (`openai`, `gpt`, `claude`, `gemini`, `llama`,
+`kimi`, ...) found anywhere in the route split on `/ : - _ . @`, so a fine-tune
+prefix or suffix cannot hide its base family; unlisted vendors and routers name no
+family, and a model with no recognized family is never disjoint. Thresholds must be
+finite: `--min-kappa` in [-1, 1], `--max-cant-tell` in [0, 1], `--min-labels` >= 1,
+`--min-margin` >= 0; anything else, `nan` included, exits 2. `PASS` needs disjoint families,
 `--min-labels` (100) scored rows, exact unweighted Cohen's kappa `>= --min-kappa`
 (0.6) overall and for every arm, and a can't-tell rate `<= --max-cant-tell` (0.15).
 Constant labels give chance agreement 1 and kappa `null`, which fails.
