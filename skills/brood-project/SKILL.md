@@ -225,7 +225,10 @@ python3 "$P/scripts/report.py" . --fragment --out frag.html   # to publish
 python3 "$P/scripts/report.py" . --json                       # for a machine
 python3 "$P/scripts/report.py" . --completion-audit audit-verdict.json --require-audit --out "$STATE/report.html"  # completion gate
 python3 "$P/scripts/report.py" . --completion-audit audit-verdict.json --require-audit --fragment --out "$STATE/frag.html"
+python3 "$P/scripts/results_check.py" check --spec results-spec.json --out "$STATE/results-check.json"   # declared comparisons
+python3 "$P/scripts/report.py" . --results-check "$STATE/results-check.json" --require-results-check --out "$STATE/report.html"
 ```
+Declared comparative claims are checked by `results_check.py` against their Source Data TSVs: the preregistered baseline and candidate arms are present with finite values, `paired` designs match units exactly, each candidate carries a 95% interval for the difference that agrees with the raw rows, and every declared zero diagnostic sits beside a planted positive from the same detector id and version. `report.py --results-check` validates that `brood_results_check.v1` receipt's schema, digests and status, renders PASS, FAIL, STALE, INVALID or UNCHECKED, and labels declared claims unchecked unless the receipt is a fresh PASS; `results_check.py verify --receipt FILE` re-hashes every input.
 Repository-bearing projects finish only through the completion gate above (one `--completion-audit` per contributing repository; an owner waiver file goes in `--completion-audit-waived`); see `completion.codebase-audit`. Under the gate write every `--out` outside the audited repositories (here `$STATE`): a report an earlier run left inside an audited checkout is an untracked file that makes the next run `DIRTY`.
 When the interview establishes publishable findings, declare and promote `findings.json` (`{"outputs": ["findings.json"], "promote_to": "/abs/path/to/the/project"}`) with shape `{"findings": [{"title": "one actionable sentence", "detail": "measured bounds and what they do NOT prove"}]}`; see [reporting evidence details](references/reporting-evidence.md).
 
