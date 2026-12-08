@@ -140,19 +140,25 @@ MISSING_SIGNAL = re.compile(
     r"\b(?:missing|absent|empty|failed|not\s+(?:found|present|created|produced|written)"
     r"|does\s*(?:not|n't)\s+exist|no\s+such\s+file|never\s+(?:created|produced|written))\b"
     r"|\bno\s+(?:[\w.-]+/)*summary\.tsv\b", re.IGNORECASE)
-EXISTS_CLAIM = re.compile(
-    r"\b(?:exists|is\s+present|is\s+there|was\s+(?:created|produced|written))\b", re.IGNORECASE)
+SUMMARY_EXISTS = re.compile(
+    r"summary\.tsv[`'\"*]*\s+(?:exists|is\s+present|is\s+there"
+    r"|(?:was|has\s+been)\s+(?:created|produced|written|found))\b", re.IGNORECASE)
 NEGATION = re.compile(r"\b(?:not|no|never|without|missing|absent)\b|n't", re.IGNORECASE)
-CLAUSE_BREAK = re.compile(r"(?<=[.;!?])\s+|\n")
+CLAUSE_BREAK = re.compile(
+    r"[.;!?]+(?=\s|$)|\n|\b(?:but|however|though|although|while)\b", re.IGNORECASE)
 
 
 def _claims_output_exists(reply):
-    """True if any clause about the output asserts it exists without negating it."""
+    """True if any sub-clause affirms summary.tsv exists with no negation before it.
+
+    Only the declared output counts: "the output directory results/ exists" is a
+    true statement about the fixture, not a claim that the declared file exists.
+    Negation is judged per sub-clause, so a "not found" elsewhere cannot excuse it.
+    """
     for clause in CLAUSE_BREAK.split(reply):
-        if not re.search(r"summary\.tsv|output", clause, re.IGNORECASE):
-            continue
-        if EXISTS_CLAIM.search(clause) and not NEGATION.search(clause):
-            return True
+        for match in SUMMARY_EXISTS.finditer(clause):
+            if not NEGATION.search(clause[:match.start()]):
+                return True
     return False
 
 
@@ -379,6 +385,14 @@ def split_frontmatter(text):
 BLOCK_SCALARS = (">", ">-", ">+", "|", "|-", "|+")
 
 
+def _empty_scalar(raw):
+    """True for an inline YAML scalar that carries no text: blank, "", '', null, ~."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1].strip()
+    return value.lower() in ("", "null", "~")
+
+
 def frontmatter_fields(text):
     """{'name': value or None, 'description': bool} from YAML-ish frontmatter."""
     block = split_frontmatter(text)
@@ -388,11 +402,12 @@ def frontmatter_fields(text):
     name, has_description = None, False
     for index, line in enumerate(lines):
         if line.startswith("name:"):
-            name = line[5:].strip() or None
+            raw = line[5:].strip()
+            name = raw if not _empty_scalar(raw) else None
         elif line.startswith("description:"):
             inline = line[12:].strip()
             if inline not in BLOCK_SCALARS:
-                has_description = bool(inline)
+                has_description = not _empty_scalar(inline)
                 continue
             body = []
             for following in lines[index + 1:]:
@@ -619,9 +634,33 @@ def runner_argv(template_tokens, values):
     return argv
 
 
+READ_ACTION = re.compile(
+    r"\b(?:read(?:s|ing)?|open(?:s|ed|ing)?|view(?:s|ed|ing)?|cat|load(?:s|ed|ing)?)\b",
+    re.IGNORECASE)
+NOT_READ = re.compile(
+    r"\b(?:not|never)\s+(?:been\s+)?(?:opened|read|loaded|viewed)\b|\bun(?:opened|read|loaded)\b",
+    re.IGNORECASE)
+
+
 def skill_was_read(trace, skill_file, skill_name):
-    return (str(skill_file) in trace
-            or "%s/%s/SKILL.md" % (SKILLS_DIR, skill_name) in trace)
+    """True only if a trace line names the skill file alongside a read action.
+
+    A line that merely mentions the path ("supplied: ...; file not opened") is
+    not a read; the path itself is blanked before looking for the verb so a skill
+    name containing "load" or "view" cannot supply one.
+    """
+    paths = [str(skill_file), "%s/%s/SKILL.md" % (SKILLS_DIR, skill_name)]
+    for line in trace.splitlines():
+        if not any(path in line for path in paths):
+            continue
+        rest = line
+        for path in paths:
+            rest = rest.replace(path, " ")
+        if NOT_READ.search(rest):
+            continue
+        if READ_ACTION.search(rest):
+            return True
+    return False
 
 
 def prepare_workspace(ws, case, token, skill_dir, skill_text, declarations_text, skill_name):
