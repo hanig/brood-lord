@@ -137,7 +137,7 @@ SUP, ZS, JM, T = "cancelled_superseded_by_newer_run", "zero_step_failure_unclass
 C = lambda *r, **k: dict(runs=[run(101, "cancelled", **k)] + list(r))
 J = lambda *j: dict(jobs={"101": list(j)})
 CI_CASES = [  # (label, fixture overrides, state, a reason that must be listed)
-  ("green", GREEN, "ready", None), ("none", dict(runs=[], checks=[], statuses=[]), P, None),
+  ("green", GREEN, "ready", None), ("none", dict(runs=[], checks=[], statuses=[], suites=IDLE), P, None),
   ("zero-step", {}, Z, None),
   ("stale cancel", dict(GREEN, runs=[run(100), run(90, "cancelled", head=OLD)]), "ready", None),
   ("stale failure", C(run(90, "failure", head=OLD)), Z, None),
@@ -183,6 +183,12 @@ CI_CASES = [  # (label, fixture overrides, state, a reason that must be listed)
     suite("ci", conclusion=None, count=0), suite("ci", conclusion="stale", count=0)]), P, None),
   ("only passing suite", dict(runs=[], checks=[], statuses=[], suites=[suite("ci", count=3)]), P, None),
   ("green, empty stale", dict(GREEN, suites=[suite("ci", conclusion="stale", count=0)]), "ready", None),
+  # a cancelled Actions suite defers to workflow runs only when head has one to judge
+  ("green status, cancelled Actions suite, no runs", dict(runs=[], checks=[], statuses=GREEN["statuses"],
+   suites=[suite("github-actions", "completed", "cancelled", 0)]), F, "check_suite_cancelled"),
+  ("green status, cancelled Actions suite, stale run only", dict(runs=[run(90, "cancelled", head=OLD)], checks=[],
+   statuses=GREEN["statuses"], suites=[suite("github-actions", "completed", "cancelled", 0)]), F,
+   "check_suite_cancelled"),
 ] + [("green, %s suite" % c, dict(GREEN, suites=IDLE + [suite(a, conclusion=c, count=n)]), F,
       "check_suite_" + (c or "conclusion_missing"))
      for a, c, n in (("github-actions", "failure", 9), ("ci", "timed_out", 1), ("ci", "action_required", 0),
