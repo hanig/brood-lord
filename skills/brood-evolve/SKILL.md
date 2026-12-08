@@ -39,6 +39,13 @@ Output is JSON. Exit 0 ok, 1 verify problems, 2 refused, 3 budget exhausted.
 | `record-knowledge --tag T --text X [--node N] [--corrects S]` | Append one advice-only fact. |
 | `status`, `verify`, `recover` | Summarize; check chain and rebuild; repair a torn tail. |
 
+`init` also takes `--selftest-receipt R`, `--judge-receipt R` and
+`--require-selftest`: PASS receipts from brood-hillclimb's
+`scripts/scorer_selftest.py` (scorer self-test; cross-family judge agreement),
+verified and recorded in the lock. A file-bound scorer hash must match a frozen
+harness file and its direction the objective's; `--require-selftest` refuses
+without one. Run both checks before spending compute.
+
 Mutating commands take `--intent-key K`: the same key and payload return the
 recorded outcome and append nothing; a different payload is refused.
 

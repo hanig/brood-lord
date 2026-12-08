@@ -27,6 +27,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import hillclimb as hc  # noqa: E402
 import holdout_groups as groups  # noqa: E402
+import scorer_selftest as selftest  # noqa: E402
 import screen_fence as fence  # noqa: E402
 
 SCHEMA = "brood_hillclimb_rapid.v1"
@@ -304,7 +305,12 @@ def config_from(args):
             raise Refusal("guardrail name %s is reserved for the confirmation tier" % g["name"])
     if args.group_salt_hex is not None and not SALT_HEX.match(args.group_salt_hex):
         raise Refusal("--group-salt-hex must be 32 to 128 lowercase hex digits")
-    return {"schema": SCHEMA, "campaign_id": os.urandom(8).hex(), "files": files, "editable": list(editable), "metric": args.metric,
+    try:  # recorded only when given, so a lock frozen without receipts compares unchanged
+        receipts = selftest.bind_receipts(args.selftest_receipt, args.judge_receipt, args.require_selftest,
+                                          set(files.values()), args.direction)
+    except selftest.Refusal as exc:
+        raise Refusal(str(exc))
+    return dict(receipts, **{"schema": SCHEMA, "campaign_id": os.urandom(8).hex(), "files": files, "editable": list(editable), "metric": args.metric,
             "direction": args.direction, "min_effect": args.min_effect, "budget_seconds": args.budget_seconds,
             "budget_grace": BUDGET_GRACE, "max_attempts": args.max_attempts,
             "max_consecutive_crashes": args.max_consecutive_crashes, "fence_halt_after": FENCE_HALT_AFTER,
@@ -314,7 +320,7 @@ def config_from(args):
             "guardrails": args.guardrail,
             "base_commit": resolve_commit(args.base_commit, args.repo_dir) if args.base_commit else None,
             "noise_band": {"mad_scale": MAD_SCALE, "width": NOISE_WIDTH},
-            "group_salt": args.group_salt_hex or os.urandom(16).hex(), "require_receipts": args.require_receipts}
+            "group_salt": args.group_salt_hex or os.urandom(16).hex(), "require_receipts": args.require_receipts})
 
 
 def harness_sha256(lock):
@@ -1146,7 +1152,11 @@ def main(argv=None):
          ("--scorer-boundary", dict(default="same_uid_boundary", choices=("same_uid_boundary", "container_ro"))),
          ("--guardrail", dict(type=hc.guardrail, action="append", default=[], help="NAME:op:threshold")),
          ("--repo-dir", {}), ("--base-commit", {}), ("--group-salt-hex", {"help": "salt for group digests (default random)"}),
-         ("--require-receipts", dict(action="store_true", help="confirm-promote refuses --runs-json")), key),
+         ("--require-receipts", dict(action="store_true", help="confirm-promote refuses --runs-json")),
+         ("--selftest-receipt", {"help": "PASS scorer_selftest.py receipt; a file-bound scorer must be a harness file"}),
+         ("--judge-receipt", {"help": "PASS scorer_selftest.py judge-check receipt"}),
+         ("--require-selftest", dict(action="store_true", help="refuse init without a harness-bound PASS selftest")),
+         key),
         (cmd_check_fence, "check-fence", ("--repo-dir", req), ("--base-commit", {})),
         (cmd_record_screen, "record-screen", ("--attempt-id", req), ("--commit", req), ("--value", dict(req, type=float)),
          ("--duration-s", dict(req, type=float)), ("--repo-dir", {}), ("--base-commit", {}),

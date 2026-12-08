@@ -73,3 +73,7 @@ already revealed holdout, whatever its id, file name, row order or subset.
 checks) instead of trusting `--runs-json`. `power-check` is an advisory, seeded
 estimate of the confirm keep-rate per effect size; it writes nothing.
 Protocol, flags and limits: `references/rapid-loop.md`.
+
+Before spending compute, `scripts/scorer_selftest.py selftest` checks good fixtures beat every broken one (a crash,
+timeout, traceback or non-finite score is `SELFTEST_INCONCLUSIVE`, exit 3, never a catch); `judge-check` needs a judge
+family disjoint from every arm and Cohen's kappa `>= 0.6`; `rapid.py init` records both (`references/rapid-loop.md`).

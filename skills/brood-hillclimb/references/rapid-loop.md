@@ -8,7 +8,7 @@ confirmation results never feed back into screen state.
 
 | File | Written | Holds |
 | --- | --- | --- |
-| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit as a 40-hex SHA, `group_salt`, `require_receipts` |
+| `campaign.lock.json` | once, by `init` | schema `brood_hillclimb_rapid.v1`, random `campaign_id`, harness SHA-256s, editable allowlist, metric, direction, `min_effect`, budget, caps, `K`, runs per arm, sampling unit, claim scope, scorer mode and boundary, guardrails, optional base commit as a 40-hex SHA, `group_salt`, `require_receipts`; `selftest`, `judge_check`, `require_selftest` when given |
 | `screen.jsonl` | append-only | one event per line: `screen`, `crash`, `halt`, `seal`, `confirm_begin`, `confirm`, `slots_raised` |
 | `screen.state.json` | after each append | `[size, sha256]` of `screen.jsonl` |
 | `decision.tsv` (hillclimb state dir) | by `hillclimb.py` only | v1 rows, written during `confirm-promote` |
@@ -200,6 +200,47 @@ reports the keep-rate. `N` defaults to `n_min(K)` and must lie in `n_min(K)..30`
 `n_min(K)` it also reports the rate at `n_min(K)` and adds a note when more runs keep
 less often: the baseline-range guard widens with `N`. It is an estimate under a
 Gaussian model, not a guarantee.
+
+## Scorer self-test and judge receipts
+
+`scripts/scorer_selftest.py` runs before any compute is spent.
+
+`selftest` runs `--scorer-cmd` once per fixture (`{fixture}` is replaced, else the
+path is appended) with stdin closed and `--timeout` seconds (default 60). The score
+is the last non-empty stdout line as a JSON number, or its `--score-key` field
+(default `score`). A non-zero exit, timeout, launch error, `Traceback (most recent
+call last)` on either stream, non-JSON line or non-finite value makes that fixture
+unscored, and any unscored fixture makes the run `INCONCLUSIVE` (exit 3): a crash on
+a broken fixture never counts as catching it. Otherwise `PASS` (exit 0) needs the
+margin, `min(good) - max(broken)` (`higher`) or `min(broken) - max(good)` (`lower`),
+to be positive and at least `--min-margin`, and every score inside `--good-range` /
+`--broken-range` when given; anything else is `FAIL` (exit 1). The
+`brood_scorer_selftest.v1` receipt binds the command, `scorer_sha256` (of
+`--scorer-file`, else of the parsed command; `scorer_sha256_source` says which),
+direction, scores, margin and per-fixture SHA-256s.
+
+`judge-check` reads `--labels` as a JSON list (or `{"labels": [...]}`) or a TSV with
+a header: `arm`, `item_id`, `human_label`, `judge_label`, optional `cant_tell`. A
+true `cant_tell`, or a label that is null, empty, `cant_tell` or `cannot_tell`,
+counts toward the can't-tell rate and leaves the kappa sample. Families come from
+vendor route segments and family words (`gpt`, `claude`, `gemini`, `llama`, `kimi`,
+...; routers such as `openrouter` are skipped; an unlisted vendor is its own family);
+a model with no nameable family is never disjoint. `PASS` needs disjoint families,
+`--min-labels` (100) scored rows, exact unweighted Cohen's kappa `>= --min-kappa`
+(0.6) overall and for every arm, and a can't-tell rate `<= --max-cant-tell` (0.15).
+Constant labels give chance agreement 1 and kappa `null`, which fails.
+
+`verify --receipt R [--kind selftest|judge] [--scorer-file F]` checks the schema,
+re-derives the status from the recorded figures (a hand-edited `PASS` fails), and
+requires `PASS` plus, with `--scorer-file`, a matching file digest.
+
+`init --selftest-receipt R` records the verified receipt in `campaign.lock.json`
+under `selftest`; a file-bound `scorer_sha256` must equal a frozen harness file's
+digest and the direction must match. `--judge-receipt R` records `judge_check`.
+`--require-selftest` refuses init without a file-bound `PASS` self-test receipt. The
+fields are written only when a flag is given, so earlier locks compare unchanged,
+and a re-run of `init` must pass the same receipts. A receipt is evidence a same-UID
+writer could forge, not proof.
 
 ## Before the first screen
 
