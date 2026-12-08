@@ -101,7 +101,8 @@ CLOSED_DECLARATIONS = {
         authority.rollover authority.worker-delegation
         role.supervision delegation.whole-loop delegation.prompt
         delegation.preamble delegation.contract
-        delegation.configuration delegation.continuation retry.boundary
+        delegation.configuration delegation.continuation delegation.safety-proof
+        retry.boundary
         evidence.checkable evidence.detector-ledger evidence.authority review.panel-source
         review.author-exclusion review.claims review.counterexample-evidence
         review.premise-check watch.pr-oracle review.honesty review.cost

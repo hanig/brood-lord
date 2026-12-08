@@ -29,13 +29,19 @@ def check(cid, conclusion="success", app="github-actions", status="completed"):
   return dict(id=cid, name="t", status=status, conclusion=conclusion, head_sha=HEAD, app={"slug": app},
               details_url="d")
 
+def suite(app, status="completed", conclusion="success", count=1):
+  return dict(id=3, status=status, conclusion=conclusion, latest_check_runs_count=count, app={"slug": app},
+              head_sha=HEAD, url="s")
+
+IDLE = [suite("claude", "queued", None, 0), suite("cursor", "queued", None, 0)]  # observed on every commit
+
 def thread(tid, resolved=False):
   return dict(id=tid, isResolved=resolved, path="a.py", line=3,
               comments={"nodes": [{"author": {"login": "rev"}, "body": "nit", "url": "c"}]})
 
 def fx(**over):  # zero-step flake by default
   return dict(dict(pr=pr(), runs=[run(101, "cancelled")], jobs={"101": [job()]}, checks=[check(9, "cancelled")],
-                   statuses=[]), **over)
+                   statuses=[], suites=IDLE + [suite("github-actions", conclusion="cancelled")]), **over)
 
 GREEN = dict(runs=[run(100)], jobs={}, checks=[check(8)], statuses=[{"context": "l", "state": "success"}])
 
@@ -52,7 +58,8 @@ def route(f, argv):
   path, _, qs = args[1].partition("?")
   parts, first = path.split("/"), qs.endswith("&page=1")
   key, items = {"runs": ("workflow_runs", f["runs"]), "check-runs": ("check_runs", f["checks"]),
-                "status": ("statuses", f["statuses"])}.get(parts[-1], ("jobs", None))
+                "status": ("statuses", f["statuses"]),
+                "check-suites": ("check_suites", f["suites"])}.get(parts[-1], ("jobs", None))
   if key == "jobs":
     items = f["jobs"].get(parts[-2])
     if items is None: return 1, b"", b"HTTP 404", False
@@ -122,7 +129,7 @@ class TestOrder(unittest.TestCase):
       code, rep, fake = invoke(fx(), *extra)
       self.assertEqual((code, fake.calls), (2, []))
     code, rep, fake = invoke(fx(**dict(GREEN, runs=[run(1, None, "queued")])), *"--interval 1 --max-polls 3".split())
-    self.assertEqual((code, len(fake.calls)), (10, 3 * 5))
+    self.assertEqual((code, len(fake.calls)), (10, 3 * 6))
 
 F, P, Z = "ci_failed", "ci_pending", "ci_zero_step_flake"
 SUP, ZS, JM, T = "cancelled_superseded_by_newer_run", "zero_step_failure_unclassified", "job_data_missing", \
@@ -130,7 +137,7 @@ SUP, ZS, JM, T = "cancelled_superseded_by_newer_run", "zero_step_failure_unclass
 C = lambda *r, **k: dict(runs=[run(101, "cancelled", **k)] + list(r))
 J = lambda *j: dict(jobs={"101": list(j)})
 CI_CASES = [  # (label, fixture overrides, state, a reason that must be listed)
-  ("green", GREEN, "ready", None), ("none", dict(runs=[], checks=[], statuses=[]), P, None),
+  ("green", GREEN, "ready", None), ("none", dict(runs=[], checks=[], statuses=[], suites=IDLE), P, None),
   ("zero-step", {}, Z, None),
   ("stale cancel", dict(GREEN, runs=[run(100), run(90, "cancelled", head=OLD)]), "ready", None),
   ("stale failure", C(run(90, "failure", head=OLD)), Z, None),
@@ -161,7 +168,31 @@ CI_CASES = [  # (label, fixture overrides, state, a reason that must be listed)
   ("in progress", C(run(5, None, "in_progress", wid=2)), P, None),
   ("uncovered", dict(GREEN, checks=[check(77, "cancelled")]), F, "cancelled"),
   ("no conclusion", dict(GREEN, runs=[run(100, None)]), F, "conclusion_missing"),
-]
+  # check suites block (queued before any check-run exists) but never vouch for ready
+  ("green status, queued suite", dict(runs=[], checks=[], statuses=GREEN["statuses"],
+                                      suites=[suite("github-actions", "queued", None, 0)]), P, None),
+  ("green, queued suite", dict(GREEN, suites=[suite("github-actions", "queued", None, 0)]), P, None),
+  ("green, other app running", dict(GREEN, suites=[suite("ci", "in_progress", None, 2)]), P, None),
+  ("green, count unknown", dict(GREEN, suites=[suite("ci", "queued", None, None)]), P, None),
+  # only a queued empty suite is an idle app; an in-progress one is running even before its first check run
+  ("green status, empty running suite", dict(runs=[], checks=[], statuses=GREEN["statuses"],
+                                             suites=[suite("ci", "in_progress", None, 0)]), P, None),
+  ("green, empty running suite", dict(GREEN, suites=IDLE + [suite("ci", "in_progress", None, 0)]), P, None),
+  ("green, idle apps", dict(GREEN, suites=IDLE + [suite("github-actions")]), "ready", None),
+  ("only empty suites", dict(runs=[], checks=[], statuses=[], suites=IDLE + [
+    suite("ci", conclusion=None, count=0), suite("ci", conclusion="stale", count=0)]), P, None),
+  ("only passing suite", dict(runs=[], checks=[], statuses=[], suites=[suite("ci", count=3)]), P, None),
+  ("green, empty stale", dict(GREEN, suites=[suite("ci", conclusion="stale", count=0)]), "ready", None),
+  # a cancelled Actions suite defers to workflow runs only when head has one to judge
+  ("green status, cancelled Actions suite, no runs", dict(runs=[], checks=[], statuses=GREEN["statuses"],
+   suites=[suite("github-actions", "completed", "cancelled", 0)]), F, "check_suite_cancelled"),
+  ("green status, cancelled Actions suite, stale run only", dict(runs=[run(90, "cancelled", head=OLD)], checks=[],
+   statuses=GREEN["statuses"], suites=[suite("github-actions", "completed", "cancelled", 0)]), F,
+   "check_suite_cancelled"),
+] + [("green, %s suite" % c, dict(GREEN, suites=IDLE + [suite(a, conclusion=c, count=n)]), F,
+      "check_suite_" + (c or "conclusion_missing"))
+     for a, c, n in (("github-actions", "failure", 9), ("ci", "timed_out", 1), ("ci", "action_required", 0),
+                     ("ci", "startup_failure", 1), ("ci", "stale", 2), ("ci", "cancelled", 1), ("ci", None, 1))]
 
 class TestCi(unittest.TestCase):
   def test_classification_without_mutating_calls(self):
