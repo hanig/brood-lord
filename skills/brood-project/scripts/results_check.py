@@ -21,25 +21,33 @@ comparisons[]  A candidate arm against a preregistered baseline arm on one
                of the two arms) and judge the uncertainty interval of the
                DIFFERENCE, never two marginal intervals. `independent`
                designs never invent a pairing; they use a Welch interval.
-               A supplied summary TSV must carry, per candidate arm, a finite
-               delta inside its own ordered 95% interval that agrees with the
-               raw rows within `tol` (default 1e-4). With no summary TSV the
-               interval is computed here (Student t, 95%), which needs at
-               least two paired units (or two rows per independent arm).
+               The interval is always computed here (paired Student t or
+               Welch, 95%), which needs at least two paired units (or two
+               rows per independent arm); otherwise RESULTS_NO_INTERVAL. A
+               supplied summary TSV must carry, per candidate arm (no baseline
+               row is needed: the baseline is checked in the source TSV), a
+               finite delta inside its own ordered 95% interval; the delta
+               must agree with the raw rows within `tol` (default 1e-4) and
+               each bound with the computed interval within `ci_tol`
+               (default `tol`), else RESULTS_SUMMARY_MISMATCH or
+               RESULTS_SUMMARY_INTERVAL_MISMATCH.
 
 zero_diagnostics[]  A diagnostic declared to report zero (leakage, overlap,
                contamination). Only declared diagnostics are examined;
-               ordinary numeric zeros elsewhere are never flagged. A zero is
-               accepted only beside a planted positive: a distinct fixture
-               file on which the SAME detector id and version found at least
-               `min_detected` (default 1). Otherwise RESULTS_UNPLANTED_ZERO.
+               ordinary numeric zeros elsewhere are never flagged. A nonzero
+               observed count refutes the declared zero
+               (RESULTS_NONZERO_DIAGNOSTIC). A zero is accepted only beside a
+               planted positive: a distinct fixture file on which the SAME
+               detector id and version found at least `min_detected`
+               (default 1). Otherwise RESULTS_UNPLANTED_ZERO.
 
 What a PASS does not prove: that the declaration is the one preregistered
 (bind it by committing it before the run), that the metric is the right one,
 or that the candidate is better -- the verdict records whether the interval
 excludes zero, it does not judge the claim's direction. `receipt_sha256` is
 tamper evidence for accidental edits, not authentication: anyone can
-recompute it.
+recompute it. A receipt is bound to the spec's `project`; report.py refuses
+one whose project is not the plan's.
 
 Exit codes: check -- 0 PASS, 1 FAIL, 2 usage/schema/unreadable spec.
 verify -- 0 PASS and fresh, 1 FAIL or STALE, 2 INVALID or unreadable.
@@ -307,6 +315,10 @@ def _validate_comparison(c, where):
     if not _finite_positive(tol):
         raise SpecError("%s: tol must be a finite positive number" % where)
     out["tol"] = float(tol)
+    ci_tol = c.get("ci_tol", tol)
+    if not _finite_positive(ci_tol):
+        raise SpecError("%s: ci_tol must be a finite positive number" % where)
+    out["ci_tol"] = float(ci_tol)
     return out
 
 
@@ -493,7 +505,7 @@ def _summary_rows(inputs, comp):
     return full, header, by_arm
 
 
-def _check_summary_row(full, header, by_arm, comp, arm, estimate):
+def _check_summary_row(full, header, by_arm, comp, arm, estimate, computed):
     cols = [comp["summary_diff_column"], comp["summary_ci_low_column"],
             comp["summary_ci_high_column"]]
     _need_columns(full, header, cols)
@@ -518,6 +530,14 @@ def _check_summary_row(full, header, by_arm, comp, arm, estimate):
             "RESULTS_SUMMARY_MISMATCH",
             "%s: arm %r reports delta %r, the raw Source Data gives %r "
             "(tolerance %g)" % (full, arm, delta, estimate, comp["tol"]))
+    if (abs(low - computed["ci_low"]) > comp["ci_tol"]
+            or abs(high - computed["ci_high"]) > comp["ci_tol"]):
+        raise CheckFailure(
+            "RESULTS_SUMMARY_INTERVAL_MISMATCH",
+            "%s: arm %r reports interval [%r, %r], the raw Source Data gives "
+            "[%r, %r] by %s (tolerance %g)" % (
+                full, arm, low, high, computed["ci_low"], computed["ci_high"],
+                computed["method"], comp["ci_tol"]))
     return {"delta": delta, "ci_low": low, "ci_high": high}
 
 
@@ -572,12 +592,6 @@ def check_comparison(inputs, comp):
         if summary is not None:
             result["summary_tsv"] = summary[0]
             result["summary_sha256"] = inputs.digests[summary[0]]
-            if comp["design"] == "independent" and len(
-                    summary[2].get(comp["baseline_arm"]) or []) != 1:
-                raise CheckFailure(
-                    "RESULTS_SUMMARY_MISSING_ROW",
-                    "%s: expected exactly one summary row for the baseline "
-                    "arm %r" % (summary[0], comp["baseline_arm"]))
     except CheckFailure as exc:
         result["errors"].append({"code": exc.code, "message": exc.message})
         return result
@@ -606,16 +620,9 @@ def check_comparison(inputs, comp):
                 cand_result["mean_delta"] = estimate
                 interval = (welch_interval(b, c)
                             if len(b) >= 2 and len(c) >= 2 else None)
-            if summary is not None:
-                cand_result["reported"] = _check_summary_row(
-                    summary[0], summary[1], summary[2], comp, arm, estimate)
-                cand_result["interval_source"] = "summary_tsv"
-                low = cand_result["reported"]["ci_low"]
-                high = cand_result["reported"]["ci_high"]
-                if interval is not None:
-                    cand_result["computed"] = interval
-            if interval is None and (summary is None
-                                     or comp["design"] == "independent"):
+            if interval is None:
+                # A summary interval cannot stand in: with nothing computed
+                # to compare it to, any reported bounds would pass.
                 raise CheckFailure(
                     "RESULTS_NO_INTERVAL",
                     "arm %r: %s, so no uncertainty interval for the "
@@ -623,8 +630,15 @@ def check_comparison(inputs, comp):
                         "%d paired unit(s)" % cand_result.get("n_paired", 0))
                         if comp["design"] == "paired" else
                         "each independent arm needs at least 2 rows"))
-            if summary is None:
-                cand_result["computed"] = interval
+            cand_result["computed"] = interval
+            if summary is not None:
+                cand_result["reported"] = _check_summary_row(
+                    summary[0], summary[1], summary[2], comp, arm, estimate,
+                    interval)
+                cand_result["interval_source"] = "summary_tsv"
+                low = cand_result["reported"]["ci_low"]
+                high = cand_result["reported"]["ci_high"]
+            else:
                 cand_result["interval_source"] = "computed"
                 low, high = interval["ci_low"], interval["ci_high"]
             cand_result["ci_low"] = low
@@ -687,9 +701,13 @@ def check_diagnostic(inputs, diag):
         result["observed_count"] = observed
         result["reports_zero"] = observed == 0
         if observed != 0:
-            result["planted_positive"] = "not required: findings observed"
-        else:
-            result["planted_positive"] = _check_planted(inputs, diag, full)
+            # The declaration claims zero; the source data refutes it.
+            raise CheckFailure(
+                "RESULTS_NONZERO_DIAGNOSTIC",
+                "%s: diagnostic is declared to report zero, but %s sums to "
+                "%r over %d row(s)" % (full, diag["count_column"], observed,
+                                       len(counts)))
+        result["planted_positive"] = _check_planted(inputs, diag, full)
     except CheckFailure as exc:
         result["errors"].append({"code": exc.code, "message": exc.message})
         return result
@@ -824,12 +842,19 @@ def _shape_errors(receipt):
     return problems
 
 
-def validate_receipt(receipt, path=None):
-    """PASS | FAIL | STALE | INVALID, from schema, digests and status."""
+def validate_receipt(receipt, path=None, expected_project=None):
+    """PASS | FAIL | STALE | INVALID, from schema, digests and status.
+
+    With `expected_project`, a receipt written for any other project is
+    INVALID: a fresh PASS for one project says nothing about another."""
     out = {"path": path, "status": "INVALID", "detail": "",
            "n_comparisons": 0, "n_zero_diagnostics": 0, "claims": [],
            "errors": [], "stale": [], "notes": []}
     problems = _shape_errors(receipt)
+    if (not problems and expected_project
+            and receipt.get("project") != expected_project):
+        problems.append("receipt project %r does not match plan project %r"
+                        % (receipt.get("project"), expected_project))
     if problems:
         out["detail"] = "; ".join(problems)
         return out
@@ -881,7 +906,7 @@ def validate_receipt(receipt, path=None):
     return out
 
 
-def validate_receipt_file(path):
+def validate_receipt_file(path, expected_project=None):
     try:
         with open(path, "rb") as fh:
             receipt = json.loads(fh.read().decode("utf-8"))
@@ -889,7 +914,8 @@ def validate_receipt_file(path):
         out = validate_receipt(None, path=path)
         out["detail"] = "cannot read receipt %s: %s" % (path, exc)
         return out
-    return validate_receipt(receipt, path=path)
+    return validate_receipt(receipt, path=path,
+                            expected_project=expected_project)
 
 
 # --------------------------------------------------------------------------

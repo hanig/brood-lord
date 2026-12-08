@@ -38,6 +38,14 @@ PAIRED = [("model", "gene_id", "pearson_r"),
           ("model_v2", "g3", 0.33), ("model_v2", "g4", 0.27)]
 # Paired differences: 0.05, 0.06, 0.03, 0.07 -> mean 0.0525.
 PAIRED_MEAN = 0.0525
+# sd 0.017078, se 0.0085391, t(0.975, df=3) 3.18245 (published table):
+# the paired 95% interval is [0.025325, 0.079675].
+PAIRED_CI = (0.025325, 0.079675)
+SUMMARY_HEAD = ("arm", "delta_vs_baseline", "ci95_low", "ci95_high")
+INDEPENDENT = [("model", "pearson_r"), ("ridge", 0.1), ("ridge", 0.2),
+               ("ridge", 0.3), ("model_v2", 0.4), ("model_v2", 0.6)]
+# Welch: diff 0.3, se 0.11547, df 1.68421 -> 95% interval [-0.29770, 0.89770].
+INDEPENDENT_CI = (-0.29770, 0.89770)
 
 
 class Base(unittest.TestCase):
@@ -144,16 +152,52 @@ class TestComparisons(Base):
     def test_paired_summary_agreeing_with_raw_rows_passes(self):
         self.put("results/fig1.tsv", PAIRED)
         self.put("results/sum.tsv", [
-            ("arm", "delta_vs_baseline", "ci95_low", "ci95_high"),
-            ("model_v2", PAIRED_MEAN, 0.03, 0.08)])
+            SUMMARY_HEAD, ("model_v2", PAIRED_MEAN) + PAIRED_CI])
         self.spec([self.comparison(summary_tsv="results/sum.tsv")])
         code, r = self.check()
         self.assertEqual(code, 0, r["errors"])
         cand = r["comparisons"][0]["candidates"][0]
         self.assertEqual(cand["interval_source"], "summary_tsv")
-        self.assertEqual((cand["ci_low"], cand["ci_high"]), (0.03, 0.08))
+        self.assertEqual((cand["ci_low"], cand["ci_high"]), PAIRED_CI)
+        self.assertAlmostEqual(cand["computed"]["ci_low"], PAIRED_CI[0],
+                               places=5)
         self.assertIn(str(self.tmp / "results" / "sum.tsv"),
                       r["input_digests"])
+
+    def test_summary_interval_disagreeing_with_raw_rows_fails(self):
+        """A zero-width or narrowed interval around the right delta is not
+        the interval the raw rows give."""
+        self.put("results/fig1.tsv", PAIRED)
+        for low, high in ((0.0525, 0.0525), (0.0524, 0.0526),
+                          (PAIRED_CI[0], 0.0800), (0.0250, PAIRED_CI[1])):
+            with self.subTest(low=low, high=high):
+                self.put("results/sum.tsv", [
+                    SUMMARY_HEAD, ("model_v2", PAIRED_MEAN, low, high)])
+                self.spec([self.comparison(summary_tsv="results/sum.tsv")])
+                code, r = self.check()
+                self.assertEqual(code, 1)
+                self.assertEqual(self.codes(r),
+                                 ["RESULTS_SUMMARY_INTERVAL_MISMATCH"])
+
+    def test_ci_tol_widens_only_the_interval_comparison(self):
+        self.put("results/fig1.tsv", PAIRED)
+        self.put("results/sum.tsv", [
+            SUMMARY_HEAD, ("model_v2", PAIRED_MEAN, 0.025, 0.080)])
+        self.spec([self.comparison(summary_tsv="results/sum.tsv",
+                                   ci_tol=1e-3)])
+        code, r = self.check()
+        self.assertEqual(code, 0, r["errors"])
+        self.spec([self.comparison(summary_tsv="results/sum.tsv")])
+        code, r = self.check()
+        self.assertEqual(self.codes(r), ["RESULTS_SUMMARY_INTERVAL_MISMATCH"])
+
+    def test_one_paired_unit_with_summary_has_no_checkable_interval(self):
+        self.put("results/fig1.tsv", [PAIRED[0], ("ridge", "g1", 0.5),
+                                      ("model_v2", "g1", 0.6)])
+        self.put("results/sum.tsv", [SUMMARY_HEAD, ("model_v2", 0.1, 0.0, 0.2)])
+        self.spec([self.comparison(summary_tsv="results/sum.tsv")])
+        code, r = self.check()
+        self.assertEqual(self.codes(r), ["RESULTS_NO_INTERVAL"])
 
     def test_summary_delta_disagreeing_with_raw_rows_fails(self):
         self.put("results/fig1.tsv", PAIRED)
@@ -260,9 +304,7 @@ class TestComparisons(Base):
         self.assertEqual(self.codes(r), ["RESULTS_NO_INTERVAL"])
 
     def test_independent_design_never_pairs_and_uses_welch(self):
-        rows = [("model", "pearson_r"), ("ridge", 0.1), ("ridge", 0.2),
-                ("ridge", 0.3), ("model_v2", 0.4), ("model_v2", 0.6)]
-        self.put("results/fig1.tsv", rows)
+        self.put("results/fig1.tsv", INDEPENDENT)
         self.spec([self.comparison(design="independent", unit_column=None)])
         code, r = self.check()
         self.assertEqual(code, 0, r["errors"])
@@ -271,8 +313,8 @@ class TestComparisons(Base):
         self.assertEqual((cand["n_baseline"], cand["n_candidate"]), (3, 2))
         self.assertAlmostEqual(cand["mean_delta"], 0.3)
         self.assertTrue(cand["computed"]["method"].startswith("Welch"))
-        self.assertLess(cand["ci_low"], 0.3)
-        self.assertGreater(cand["ci_high"], 0.3)
+        self.assertAlmostEqual(cand["ci_low"], INDEPENDENT_CI[0], places=4)
+        self.assertAlmostEqual(cand["ci_high"], INDEPENDENT_CI[1], places=4)
 
     def test_independent_arm_with_one_row_has_no_interval(self):
         rows = [("model", "pearson_r"), ("ridge", 0.1), ("ridge", 0.2),
@@ -282,20 +324,32 @@ class TestComparisons(Base):
         code, r = self.check()
         self.assertEqual(self.codes(r), ["RESULTS_NO_INTERVAL"])
 
-    def test_independent_summary_needs_a_baseline_row(self):
-        rows = [("model", "pearson_r"), ("ridge", 0.1), ("ridge", 0.2),
-                ("model_v2", 0.4), ("model_v2", 0.5)]
-        self.put("results/fig1.tsv", rows)
-        head = ("arm", "delta_vs_baseline", "ci95_low", "ci95_high")
-        self.put("results/sum.tsv", [head, ("model_v2", 0.3, 0.1, 0.5)])
+    def test_independent_summary_needs_only_candidate_rows(self):
+        """The baseline is checked in the source TSV; the summary carries
+        differences, so no baseline row is demanded there."""
+        self.put("results/fig1.tsv", INDEPENDENT)
+        self.put("results/sum.tsv", [SUMMARY_HEAD,
+                                     ("model_v2", 0.3) + INDEPENDENT_CI])
         self.spec([self.comparison(design="independent", unit_column=None,
                                    summary_tsv="results/sum.tsv")])
         code, r = self.check()
-        self.assertEqual(self.codes(r), ["RESULTS_SUMMARY_MISSING_ROW"])
-        self.put("results/sum.tsv", [head, ("ridge", 0, 0, 0),
-                                     ("model_v2", 0.3, 0.1, 0.5)])
-        code, r = self.check()
         self.assertEqual(code, 0, r["errors"])
+        cand = r["comparisons"][0]["candidates"][0]
+        self.assertEqual(cand["interval_source"], "summary_tsv")
+        self.put("results/sum.tsv", [SUMMARY_HEAD,
+                                     ("model_v2", 0.3, 0.2, 0.4)])
+        code, r = self.check()
+        self.assertEqual(self.codes(r), ["RESULTS_SUMMARY_INTERVAL_MISMATCH"])
+
+    def test_independent_baseline_is_still_required_in_the_source(self):
+        self.put("results/fig1.tsv", [r for r in INDEPENDENT
+                                      if r[0] != "ridge"])
+        self.put("results/sum.tsv", [SUMMARY_HEAD,
+                                     ("model_v2", 0.3) + INDEPENDENT_CI])
+        self.spec([self.comparison(design="independent", unit_column=None,
+                                   summary_tsv="results/sum.tsv")])
+        code, r = self.check()
+        self.assertEqual(self.codes(r), ["RESULTS_MISSING_BASELINE"])
 
     def test_missing_column_and_unreadable_source_fail_the_check(self):
         self.put("results/fig1.tsv", PAIRED)
@@ -353,6 +407,8 @@ class TestSpecRefusals(Base):
             "boolean mdd": [self.comparison(min_detectable_difference=True)],
             "summary column without summary": [
                 self.comparison(summary_diff_column="d")],
+            "non-positive ci_tol": [
+                self.comparison(summary_tsv="results/fig1.tsv", ci_tol=0)],
         }
         for name, comps in cases.items():
             with self.subTest(name):
@@ -396,10 +452,9 @@ class TestZeroDiagnostics(Base):
 
     def test_the_filter_selects_the_declared_rows_only(self):
         self.planted_world()
-        self.spec([], [self.diagnostic(expected_zero_filter=None,
-                                       planted_positive=None)])
+        self.spec([], [self.diagnostic(expected_zero_filter=None)])
         code, r = self.check()
-        self.assertEqual(code, 0, r["errors"])
+        self.assertEqual(self.codes(r), ["RESULTS_NONZERO_DIAGNOSTIC"])
         self.assertEqual(r["zero_diagnostics"][0]["observed_count"], 5)
 
     def test_unplanted_zero_fails(self):
@@ -433,14 +488,22 @@ class TestZeroDiagnostics(Base):
                 self.assertEqual(code, 1)
                 self.assertEqual(self.codes(r), ["RESULTS_UNPLANTED_ZERO"])
 
-    def test_non_zero_findings_need_no_planted_positive(self):
-        self.planted_world(observed="2")
-        self.spec([], [self.diagnostic(planted_positive=None)])
-        code, r = self.check()
-        self.assertEqual(code, 0, r["errors"])
-        d = r["zero_diagnostics"][0]
-        self.assertFalse(d["reports_zero"])
-        self.assertEqual(d["observed_count"], 2)
+    def test_nonzero_count_refutes_the_declared_zero(self):
+        """With or without a valid planted positive, observing findings
+        refutes a claim of zero."""
+        for planted in (None, self.diagnostic()["planted_positive"]):
+            with self.subTest(planted=bool(planted)):
+                self.planted_world(observed="2")
+                self.spec([], [self.diagnostic(planted_positive=planted)])
+                code, r = self.check()
+                self.assertEqual(code, 1)
+                self.assertEqual(r["status"], "FAIL")
+                self.assertEqual(self.codes(r),
+                                 ["RESULTS_NONZERO_DIAGNOSTIC"])
+                d = r["zero_diagnostics"][0]
+                self.assertEqual(d["status"], "FAIL")
+                self.assertFalse(d["reports_zero"])
+                self.assertEqual(d["observed_count"], 2)
 
     def test_empty_or_invalid_counts_fail(self):
         self.put("results/leak.tsv", [("split", "overlap_count"),
@@ -556,7 +619,7 @@ class TestReportIntegration(Base):
         self.project = self.tmp / "project"
         self.project.mkdir()
         (self.project / "plan.json").write_text(json.dumps(
-            {"project": "p", "units": []}))
+            {"project": "example-study", "units": []}))
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.tmp / "defaults"),
                         HOME=str(self.tmp))
 
@@ -648,6 +711,26 @@ class TestReportIntegration(Base):
         self.assertEqual((code, rc["status"]), (1, "INVALID"))
         code, rc = self.json_report("--results-check", self.tmp / "none.json")
         self.assertEqual((code, rc["status"]), (0, "INVALID"))
+
+    def test_receipt_for_another_project_is_invalid_and_gates(self):
+        receipt = self.make_receipt()
+        code, rc = self.json_report("--results-check", receipt)
+        self.assertEqual((code, rc["status"]), (0, "PASS"))
+        for key in ("project", "name"):
+            with self.subTest(plan_key=key):
+                (self.project / "plan.json").write_text(json.dumps(
+                    {key: "project-b", "units": []}))
+                code, rc = self.json_report("--results-check", receipt,
+                                            "--require-results-check")
+                self.assertEqual((code, rc["status"]), (1, "INVALID"))
+                self.assertIn("'example-study' does not match plan project "
+                              "'project-b'", rc["detail"])
+        out = self.tmp / "r.html"
+        result = self.report("--out", out, "--results-check", receipt,
+                             "--require-results-check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("results check refused (INVALID)", result.stderr)
+        self.assertNotIn(">checked<", out.read_text())
 
     def test_report_reads_no_result_columns(self):
         """report.py validates the receipt; it parses no TSV itself."""

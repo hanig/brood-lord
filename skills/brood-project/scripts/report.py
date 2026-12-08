@@ -33,8 +33,9 @@ overwrite a file tracked in a plan repository is refused with exit 2 before
 anything is written.
 
 The Results Check section renders a brood_results_check.v1 receipt written by
-results_check.py. This file validates only that receipt's schema, digests and
-status; every column-level comparison was made there, not here. Without
+results_check.py. This file validates only that receipt's schema, digests,
+status and project (a receipt naming another project than plan.json is
+INVALID); every column-level comparison was made there, not here. Without
 --results-check the section reads UNCHECKED and the exit status is unchanged;
 under --require-results-check the report is still written, and the exit
 status is 1 unless the receipt validates as PASS against unchanged inputs.
@@ -1447,7 +1448,7 @@ def _results_check_section(a, rc):
       "<p>Declared comparative claims checked against their Source Data by "
       "<code>results_check.py</code>, read here from its "
       "<code>brood_results_check.v1</code> receipt. This report validates "
-      "the receipt's schema, input digests and status; it does not "
+      "the receipt's schema, input digests, status and project; it does not "
       "interpret result columns itself. A PASS says the declared baseline, "
       "pairing, difference interval and planted positives held, not that "
       "the claim is true.</p></div>")
@@ -1563,9 +1564,13 @@ def main(argv=None):
         audit_paths=args.completion_audit or (),
         waiver_paths=args.completion_audit_waived or (),
         own_outputs=() if args.json else (out,))
-    data["results_check"] = (RC.validate_receipt_file(args.results_check)
-                             if args.results_check
-                             else RC.unchecked_result())
+    plan = data.get("plan")
+    expected_project = ((plan.get("project") or plan.get("name"))
+                        if isinstance(plan, dict) else None)
+    data["results_check"] = (
+        RC.validate_receipt_file(args.results_check,
+                                 expected_project=expected_project)
+        if args.results_check else RC.unchecked_result())
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")
