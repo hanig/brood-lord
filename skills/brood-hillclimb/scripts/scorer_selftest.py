@@ -51,6 +51,13 @@ FAMILIES = {
     "minimax": ("minimax",),
 }
 ROUTE_SEPARATORS = r"[/:\-_.@\s]+"
+# Leading route segments that host or proxy other vendors' models; stripped before reading a vendor.
+ROUTERS = {"openrouter", "lor", "bedrock", "vertex", "vertex_ai", "vertexai", "azure", "azure_ai",
+           "together", "together_ai", "togetherai", "fireworks", "fireworks_ai", "groq", "deepinfra",
+           "replicate", "ollama", "huggingface", "hf", "litellm", "anyscale", "cloudflare", "nvidia_nim"}
+# Never a vendor even when it heads a clean vendor/model route.
+NOT_VENDORS = ROUTERS | {"ft", "unknown", "custom", "local", "default", "model", "models"}
+VENDOR = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # Each alias as a word sequence, so a hyphenated alias such as x-ai matches the words x, ai.
 ALIAS_WORDS = [(tuple(w for w in re.split(ROUTE_SEPARATORS, token) if w), family)
                for family, tokens in FAMILIES.items() for token in tokens]
@@ -94,7 +101,31 @@ def reject_constant(token):
 
 
 def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A JSON number that is finite. Python ints are always finite: never pass one to math.isfinite,
+    which converts to float and raises OverflowError past the float range."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def score_problem(value):
+    """None for a usable score, else why not. Scores stay exact (an int is never rounded to a
+    float); an int beyond the float range is refused so every margin stays exact in EXACT."""
+    if not is_number(value):
+        return "score is not a finite number: %r" % (value,)
+    if isinstance(value, int) and abs(value) > sys.float_info.max:
+        return "score magnitude unsupported (integer beyond the float range)"
+    return None
+
+
+def finite_float(text):
+    """json parse_float hook: 1e999 parses to inf without reaching parse_constant."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number " + text)
+    return value
 
 
 def parse_range(text):
@@ -187,32 +218,45 @@ def score_one(argv, fixture, timeout, key):
         return None, "scorer printed nothing"
     try:
         value = json.loads(lines[-1], parse_constant=reject_constant)
-    except ValueError as exc:
+    except ValueError as exc:  # includes ints longer than sys.get_int_max_str_digits()
         return None, "last stdout line is not finite JSON (%s)" % exc
     if isinstance(value, dict):
         value = value.get(key)
-    if not is_number(value):
-        return None, "score is not a finite number: %r" % (value,)
-    return float(value), None
+    problem = score_problem(value)
+    if problem:
+        return None, problem
+    return value, None
 
 
 def exact(value):
-    """The decimal a finite float prints as; arithmetic on these never overflows to inf."""
+    """The exact decimal of a JSON number: an int as itself, a float as the decimal it prints as.
+    Arithmetic on these never overflows to inf and never rounds two distinct ints together."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return decimal.Decimal(value)
     return decimal.Decimal(repr(float(value)))
 
 
-def exact_margin(direction, good, broken):
+def extremes(direction, good, broken):
+    """(high, low) whose difference is the margin; None while any fixture is unscored."""
     if not good or not broken or any(v is None for v in good + broken):
         return None
-    high, low = (min(good), max(broken)) if direction == "higher" else (min(broken), max(good))
-    return EXACT.subtract(exact(high), exact(low))
+    return (min(good), max(broken)) if direction == "higher" else (min(broken), max(good))
+
+
+def exact_margin(direction, good, broken):
+    pair = extremes(direction, good, broken)
+    return None if pair is None else EXACT.subtract(exact(pair[0]), exact(pair[1]))
 
 
 def margin_of(direction, good, broken):
-    """Recorded margin: a float when it is finite as a float, else its exact decimal string."""
-    margin = exact_margin(direction, good, broken)
-    if margin is None:
+    """Recorded margin: an exact int between int scores, else a float when finite as a float,
+    else its exact decimal string."""
+    pair = extremes(direction, good, broken)
+    if pair is None:
         return None
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in pair):
+        return pair[0] - pair[1]
+    margin = exact_margin(direction, good, broken)
     as_float = float(margin)
     return as_float if math.isfinite(as_float) else str(margin)
 
@@ -230,7 +274,7 @@ def verdict(direction, good, broken, min_margin, good_range=None, broken_range=N
         reasons.append("margin %s is below --min-margin %r" % (margin_of(direction, good, broken), min_margin))
     for name, scores, bounds in (("good", good, good_range), ("broken", broken, broken_range)):
         if bounds and any(not bounds[0] <= v <= bounds[1] for v in scores):
-            reasons.append("%s scores %s fall outside %g:%g" % (name, scores, bounds[0], bounds[1]))
+            reasons.append("%s scores %s fall outside %s:%s" % (name, scores, bounds[0], bounds[1]))
     return ("FAIL" if reasons else "PASS"), reasons
 
 
@@ -288,12 +332,33 @@ def cmd_selftest(args):
 
 # ---------------------------------------------------------------- judge-check
 def family_of(model):
-    """Sorted recognized families named anywhere in a model route; empty when none is recognized.
+    """Sorted families named by a model route; empty when none can be read.
 
-    Only FAMILIES tokens ever become families: an unlisted vendor or router names nothing, so a
-    route naming no recognized family is never disjoint. A word also matches by its leading letters
-    (gpt4 -> gpt). Naming an extra family can only make disjointness fail, never pass."""
-    words = [w for w in re.split(ROUTE_SEPARATORS, str(model).strip().lower()) if w]
+    FAMILIES tokens are matched first, anywhere in the route, so a fine-tune prefix or suffix
+    cannot hide its base family; a word also matches by its leading letters (gpt4 -> gpt). Only
+    when no token matches does a clean vendor/model route (after leading ROUTERS segments are
+    stripped) name its vendor segment. A bare name, a router with no vendor, or a NOT_VENDORS
+    head names nothing and is never disjoint. An extra family can only make disjointness fail."""
+    route = str(model).strip().lower()
+    found = alias_families(route)
+    return found if found else vendor_family(route)
+
+
+def vendor_family(route):
+    """[vendor] for an unlisted vendor/model route, else []."""
+    segments = route.split("/")
+    while len(segments) > 2 and segments[0] in ROUTERS:
+        segments = segments[1:]
+    if len(segments) != 2 or not segments[1].strip() or re.search(r"\s", segments[1]):
+        return []
+    vendor = segments[0]
+    if not VENDOR.match(vendor) or vendor in NOT_VENDORS:
+        return []
+    return [vendor]
+
+
+def alias_families(route):
+    words = [w for w in re.split(ROUTE_SEPARATORS, route) if w]
     candidates = []
     for word in words:
         lead = re.match(r"[a-z]+", word)
@@ -431,8 +496,8 @@ def recheck_selftest(r):
     if not HEX64.match(str(r["scorer_sha256"])):
         return ["scorer_sha256 is not 64 lowercase hex digits"]
     scores = r["good_scores"] + r["broken_scores"]
-    if not all(s is None or is_number(s) for s in scores):
-        return ["scores must be finite numbers or null"]
+    if not all(s is None or not score_problem(s) for s in scores):
+        return ["scores must be finite numbers within the float range, or null"]
     if not is_number(r["min_margin"]) or r["min_margin"] < 0:
         return ["min_margin must be a finite number >= 0"]
     if not (valid_range(r.get("good_range")) and valid_range(r.get("broken_range"))):
@@ -445,6 +510,12 @@ def recheck_selftest(r):
             len(r["broken_fixture_digests"]) != len(r["broken_scores"]):
         return ["fixture digests do not pair with scores"]
     return []
+
+
+def kappa_problem(value, where):
+    if value is not None and not (is_number(value) and -1 <= value <= 1):
+        return "%s must be null or a finite number in [-1, 1]" % where
+    return None
 
 
 def recheck_judge(r):
@@ -460,6 +531,16 @@ def recheck_judge(r):
         return ["disjoint_family disagrees with the recorded model routes"]
     if not isinstance(r["per_arm"], dict) or not all(isinstance(v, dict) for v in r["per_arm"].values()):
         return ["per_arm must map arm -> {kappa, n_scored, cant_tell}"]
+    kappas = [("overall_kappa", r["overall_kappa"])] + \
+        [("per_arm %s kappa" % arm, rec["kappa"]) for arm, rec in sorted(r["per_arm"].items())]
+    problems = [p for p in (kappa_problem(v, where) for where, v in kappas) if p]
+    if problems:
+        return problems
+    if not (is_number(r["cant_tell_rate"]) and 0 <= r["cant_tell_rate"] <= 1):
+        return ["cant_tell_rate must be a finite number in [0, 1]"]
+    counts = (r["n_scored"], r["n_labels"])
+    if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts) or counts[0] > counts[1]:
+        return ["n_scored and n_labels must be integers with 0 <= n_scored <= n_labels"]
     reasons = judge_failures(r["disjoint_family"], r["overall_kappa"], r["per_arm"], r["cant_tell_rate"],
                              r["n_scored"], r["min_kappa"], r["max_cant_tell"], r["min_labels"])
     if ("FAIL" if reasons else "PASS") != r["status"]:
@@ -472,7 +553,7 @@ def check_receipt(path, kind, scorer_file=None):
     try:
         with open(path, "rb") as handle:
             raw = handle.read()
-        receipt = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+        receipt = json.loads(raw.decode("utf-8"), parse_constant=reject_constant, parse_float=finite_float)
     except (OSError, ValueError) as exc:
         return None, ["receipt %s is unreadable: %s" % (path, exc)]
     if not isinstance(receipt, dict) or receipt.get("kind") != KINDS[kind] or receipt.get("schema_version") != 1:
@@ -482,7 +563,7 @@ def check_receipt(path, kind, scorer_file=None):
         return receipt, ["receipt lacks " + ", ".join(missing)]
     try:
         problems = (recheck_selftest if kind == "selftest" else recheck_judge)(receipt)
-    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+    except (TypeError, ValueError, AttributeError, KeyError, OverflowError, decimal.InvalidOperation) as exc:
         problems = ["receipt fields are malformed: %s" % exc]
     if receipt["status"] != "PASS":
         problems.append("receipt status is %s, not PASS" % receipt["status"])

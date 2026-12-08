@@ -195,6 +195,34 @@ class TestSelftest(Base):
         code, r, _ = self.selftest([{"score": 0.3}], [{"score": 0.1}], "--min-margin", "0.2")
         self.assertEqual((code, r["margin"]), (0, 0.2))
 
+    def test_distinct_large_integer_scores_keep_an_exact_margin(self):
+        code, r, text = self.selftest([{"score": 9007199254740993}], [{"score": 9007199254740992}])
+        self.assertEqual((code, r["status"], r["margin"]), (0, "PASS", 1), text)
+        self.assertEqual(r["good_scores"], [9007199254740993])
+        receipt = self.tmp / "bigint.json"
+        receipt.write_text(json.dumps(r))
+        self.assertEqual(run(S.main, "verify", "--receipt", str(receipt), "--scorer-file", str(self.scorer))[0], 0)
+        self.assertEqual(self.selftest([{"score": 9007199254740992}], [{"score": 9007199254740993}])[0], 1)
+
+    def test_integer_beyond_the_float_range_is_inconclusive_not_a_crash(self):
+        for good, broken in (([{"score": 10 ** 400}], [{"score": 0}]), ([{"score": 1}], [{"score": -10 ** 400}])):
+            with self.subTest(good=good):
+                code, r, text = self.selftest(good, broken)
+                self.assertEqual((code, r["status"], r["margin"]), (3, "INCONCLUSIVE", None), text)
+                self.assertIn("SELFTEST_INCONCLUSIVE", text)
+                self.assertIn("magnitude unsupported", r["inconclusive"][0]["reason"])
+        _, r, _ = self.selftest([{"score": 0.9}], [{"score": 0.1}])
+        # A forged huge score is refused; huge range bounds compare exactly and never overflow.
+        for change, expect in (({"good_scores": [10 ** 400]}, 1), ({"good_range": [-10 ** 400, 10 ** 400]}, 0),
+                               ({"good_range": [10 ** 400, 10 ** 401]}, 1)):
+            with self.subTest(change=change):
+                forged = self.tmp / "huge.json"
+                forged.write_text(json.dumps(dict(r, **change)))
+                code, text = run(S.main, "verify", "--receipt", str(forged))
+                self.assertEqual(code, expect, text)
+                self.assertNotIn("Traceback", text)
+                self.assertNotIn("malformed", text)  # re-judged, not swallowed by an exception
+
     def test_scorer_file_must_appear_in_scorer_cmd(self):
         harness = self.tmp / "harness.py"
         harness.write_text("print(1)\n")
@@ -228,10 +256,13 @@ class TestJudgeCheck(Base):
         cases = {GPT_ARM: ["openai"], "codex/gpt-placeholder": ["openai"], "claude/placeholder": ["anthropic"],
                  "openrouter/meta/llama-placeholder": ["meta"], "meta/muse-placeholder": ["meta"],
                  "moonshotai/kimi-placeholder": ["moonshot"], "deepseek/deepseek-placeholder": ["deepseek"],
-                 "o9-placeholder": ["openai"], "acme/unlisted-placeholder": [],
+                 "o9-placeholder": ["openai"], "acme/unlisted-placeholder": ["acme"],
                  "mystery-placeholder": [], "claude/gpt-placeholder": ["anthropic", "openai"],
                  "ft:gpt-test-mini:acme:run1:abc123": ["openai"], "unknown/mystery-1": [],
-                 "custom-local": [], "acme/custom-1": [], "x-ai/placeholder": ["xai"],
+                 "custom-local": [], "acme/custom-1": ["acme"], "x-ai/placeholder": ["xai"],
+                 "vendor-a/model-x": ["vendor-a"], "openrouter/vendor-a/model-x": ["vendor-a"],
+                 "openrouter/unknown-x": [], "unlisted-local": [], "ft/model-x": [], "local/model-x": [],
+                 "vendor-a/two/segments": [], "Vendor_A/model-x": [],
                  "vertex_ai/gemini-placeholder": ["google"], "openrouter/meta/llama3-placeholder": ["meta"]}
         for model, families in cases.items():
             with self.subTest(model=model):
@@ -241,7 +272,18 @@ class TestJudgeCheck(Base):
         code, r, _ = self.judge(rows_for("A", AGREE * 2), judge="ft:gpt-test-mini:acme:run1:abc123",
                                 arms=("openai/gpt-test",))
         self.assertEqual((code, r["disjoint_family"]), (1, False))
-        code, r, _ = self.judge(rows_for("A", AGREE * 2), judge="acme/custom-1", arms=("openai/gpt-test",))
+        for judge in ("unlisted-local", "custom-local", "openrouter/unknown-x"):
+            with self.subTest(judge=judge):
+                code, r, _ = self.judge(rows_for("A", AGREE * 2), judge=judge, arms=("openai/gpt-test",))
+                self.assertEqual((code, r["disjoint_family"], r["judge_families"]), (1, False, []))
+
+    def test_unlisted_vendor_route_names_its_vendor(self):
+        code, r, text = self.judge(rows_for("A", AGREE * 2), judge="vendor-a/model-x", arms=("openai/gpt-test",))
+        self.assertEqual((code, r["disjoint_family"], r["judge_families"]), (0, True, ["vendor-a"]), text)
+        receipt = self.tmp / "vendor.json"
+        receipt.write_text(json.dumps(r))
+        self.assertEqual(run(S.main, "verify", "--receipt", str(receipt))[0], 0)
+        code, r, _ = self.judge(rows_for("A", AGREE * 2), judge="vendor-a/model-x", arms=("vendor-a/model-y",))
         self.assertEqual((code, r["disjoint_family"]), (1, False))
 
     def test_non_finite_or_out_of_range_thresholds_are_refused(self):
@@ -253,11 +295,25 @@ class TestJudgeCheck(Base):
             self.assertEqual(caught.exception.code, 2)
         _, good, _ = self.judge(rows_for("A", AGREE * 2))
         for field, value in (("min_kappa", "NaN"), ("min_kappa", "-5"), ("max_cant_tell", "Infinity"),
-                             ("max_cant_tell", "5"), ("min_labels", "0"), ("overall_kappa", "NaN")):
+                             ("max_cant_tell", "5"), ("min_labels", "0"), ("overall_kappa", "NaN"),
+                             ("overall_kappa", "1e999"), ("overall_kappa", "-1e999"), ("overall_kappa", "1.5"),
+                             ("overall_kappa", "10" + "0" * 400), ("overall_kappa", "true"),
+                             ("cant_tell_rate", "-1"), ("n_scored", "-1"), ("n_scored", "999"),
+                             ("checked_at", "1e999")):
             with self.subTest(field=field, value=value):
                 path = self.tmp / "nonfinite.json"
                 path.write_text(json.dumps(dict(good, **{field: "@"})).replace('"@"', value))
-                self.assertEqual(run(S.main, "verify", "--receipt", str(path))[0], 1)
+                code, text = run(S.main, "verify", "--receipt", str(path))
+                self.assertEqual(code, 1, text)
+                self.assertNotIn("Traceback", text)
+        for value in ("1e999", "2", "-1.01"):
+            with self.subTest(per_arm_kappa=value):
+                path = self.tmp / "arm.json"
+                per_arm = {"A": dict(good["per_arm"]["A"], kappa="@")}
+                path.write_text(json.dumps(dict(good, per_arm=per_arm)).replace('"@"', value))
+                code, text = run(S.main, "verify", "--receipt", str(path))
+                self.assertEqual(code, 1, text)
+                self.assertIn("non-finite" if value == "1e999" else "per_arm A kappa", text)
 
     def test_cohen_kappa_exact_values_and_degenerate_labels(self):
         pairs = [(h, j) for h, j, n in WEAK for _ in range(n)]
