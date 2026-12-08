@@ -174,17 +174,34 @@ def judge_status(st):
   if state in ("success", "pending"): return dict(item, verdict="pass" if state == "success" else "pending")
   return dict(item, verdict="failed", reason="non_actions_status_%s" % state)
 
+def judge_suite(suite):
+  """A check suite only blocks, never vouches: an idle app's empty suite can't make ready.
+
+  Installed apps that run nothing leave a queued suite with zero check runs on every
+  commit, so only that exact shape is ignored; an Actions suite stays pending until done."""
+  status, conclusion, count = suite.get("status"), suite.get("conclusion"), suite.get("latest_check_runs_count")
+  app = suite.get("app") if isinstance(suite.get("app"), dict) else {}
+  actions, empty = app.get("slug") == "github-actions", type(count) is int and count == 0
+  item = dict(kind="check_suite", id=suite.get("id"), name=app.get("slug"), url=suite.get("url"))
+  if status != "completed": return None if empty and not actions else dict(item, verdict="pending")
+  if conclusion in PASSING: return None
+  if conclusion == "cancelled" and actions: return None  # judged per run (zero-step flakes)
+  if conclusion in (None, "stale") and empty: return None  # nothing ran
+  return dict(item, verdict="failed", reason="check_suite_%s" % (conclusion or "conclusion_missing"))
+
 def evaluate_ci(runner, repo, head):
   """Classify CI on head: failed > pending > zero-step flake > ready."""
   runs = paged(runner, "repos/%s/actions/runs?head_sha=%s" % (repo, head), "workflow_runs")
   checks = paged(runner, "repos/%s/commits/%s/check-runs" % (repo, head), "check_runs")
   statuses = paged(runner, "repos/%s/commits/%s/status" % (repo, head), "statuses")
+  suites = paged(runner, "repos/%s/commits/%s/check-suites" % (repo, head), "check_suites")
   current = [r for r in runs if isinstance(r, dict) and r.get("head_sha") == head]
   zero_step_jobs = set()
   items = [judge_run(runner, repo, head, r, current, zero_step_jobs) for r in current]
   items += [judge_check(c, zero_step_jobs) for c in checks
             if isinstance(c, dict) and c.get("head_sha") == head]
   items += [judge_status(s) for s in statuses if isinstance(s, dict)]
+  items += [i for i in (judge_suite(s) for s in suites if isinstance(s, dict)) if i]
   verdicts = {i["verdict"] for i in items}
   if not items: return "ci_pending", ["no checks reported on the current head"], items, []
   state = ("ci_failed" if "failed" in verdicts else "ci_pending" if "pending" in verdicts
