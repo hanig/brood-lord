@@ -183,7 +183,7 @@ def judge_suite(suite):
   app = suite.get("app") if isinstance(suite.get("app"), dict) else {}
   actions, empty = app.get("slug") == "github-actions", type(count) is int and count == 0
   item = dict(kind="check_suite", id=suite.get("id"), name=app.get("slug"), url=suite.get("url"))
-  if status != "completed": return None if empty and not actions else dict(item, verdict="pending")
+  if status != "completed": return None if status == "queued" and empty and not actions else dict(item, verdict="pending")
   if conclusion in PASSING: return None
   if conclusion == "cancelled" and actions: return None  # judged per run (zero-step flakes)
   if conclusion in (None, "stale") and empty: return None  # nothing ran

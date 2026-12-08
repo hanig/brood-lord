@@ -174,6 +174,10 @@ CI_CASES = [  # (label, fixture overrides, state, a reason that must be listed)
   ("green, queued suite", dict(GREEN, suites=[suite("github-actions", "queued", None, 0)]), P, None),
   ("green, other app running", dict(GREEN, suites=[suite("ci", "in_progress", None, 2)]), P, None),
   ("green, count unknown", dict(GREEN, suites=[suite("ci", "queued", None, None)]), P, None),
+  # only a queued empty suite is an idle app; an in-progress one is running even before its first check run
+  ("green status, empty running suite", dict(runs=[], checks=[], statuses=GREEN["statuses"],
+                                             suites=[suite("ci", "in_progress", None, 0)]), P, None),
+  ("green, empty running suite", dict(GREEN, suites=IDLE + [suite("ci", "in_progress", None, 0)]), P, None),
   ("green, idle apps", dict(GREEN, suites=IDLE + [suite("github-actions")]), "ready", None),
   ("only empty suites", dict(runs=[], checks=[], statuses=[], suites=IDLE + [
     suite("ci", conclusion=None, count=0), suite("ci", conclusion="stale", count=0)]), P, None),
