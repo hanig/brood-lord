@@ -22,6 +22,7 @@ Usage: report.py [PROJECT] [--state-dir DIR] [--root RUNS]
                  [--fragment] [--json]
                  [--completion-audit FILE]... [--completion-audit-waived FILE]...
                  [--require-audit]
+                 [--results-check FILE] [--require-results-check]
 
 The Completion Codebase Audit section is informational unless
 --require-audit is given; then the report is still written, and the exit
@@ -30,6 +31,14 @@ units changed audited clean at its exact clean HEAD, or owner-waived, or the
 plan has no code unit at all. Under --require-audit an --out that would
 overwrite a file tracked in a plan repository is refused with exit 2 before
 anything is written.
+
+The Results Check section renders a brood_results_check.v1 receipt written by
+results_check.py. This file validates only that receipt's schema, digests,
+status and project (a receipt naming another project than plan.json is
+INVALID); every column-level comparison was made there, not here. Without
+--results-check the section reads UNCHECKED and the exit status is unchanged;
+under --require-results-check the report is still written, and the exit
+status is 1 unless the receipt validates as PASS against unchanged inputs.
 
 Explicit state and run directories use the shared coordinator path policy:
 relative paths are resolved from the invocation directory, user homes and
@@ -49,6 +58,7 @@ import sys
 from pathlib import Path
 
 import completion_audit as CA
+import results_check as RC
 import tracker_audit as TA
 
 from skill_paths import sibling_skill_root
@@ -1200,6 +1210,7 @@ def render(data, title=None):
         a("</ul></div></section>")
 
     _completion_audit_section(a, data.get("completion_audit"))
+    _results_check_section(a, data.get("results_check"))
 
     # tracker
     a("<section>")
@@ -1421,6 +1432,61 @@ def _completion_audit_section(a, ca):
     a("</section>")
 
 
+def _results_pill(status):
+    cls = ("p-DONE" if status in ("PASS", "checked")
+           else "p-OTHER" if status in ("UNCHECKED", "unchecked")
+           else "p-BAD")
+    return '<span class="pill %s">%s</span>' % (cls, e(status))
+
+
+def _results_check_section(a, rc):
+    """Render results_check.py's receipt; this file reads no TSV column."""
+    if not rc:
+        return
+    a("<section>")
+    a('<div class="sec-head"><h2>Results Check</h2>'
+      "<p>Declared comparative claims checked against their Source Data by "
+      "<code>results_check.py</code>, read here from its "
+      "<code>brood_results_check.v1</code> receipt. This report validates "
+      "the receipt's schema, input digests, status and project; it does not "
+      "interpret result columns itself. A PASS says the declared baseline, "
+      "pairing, difference interval and planted positives held, not that "
+      "the claim is true.</p></div>")
+    a("<p>%s %s</p>" % (_results_pill(rc["status"]), e(rc.get("detail"))))
+    if rc.get("path"):
+        a('<p class="digest">receipt <code>%s</code>%s</p>' % (
+            e(rc["path"]), (" &middot; sha256 <code>%s</code>"
+                            % e(str(rc["receipt_sha256"])[:12]))
+            if rc.get("receipt_sha256") else ""))
+    if rc["status"] not in ("UNCHECKED", "INVALID"):
+        a('<p class="digest">%d comparison(s), %d zero diagnostic(s) '
+          "declared.</p>" % (rc["n_comparisons"], rc["n_zero_diagnostics"]))
+    if rc["claims"]:
+        a('<div class="tablewrap"><table><thead><tr>')
+        for h in ("check", "kind", "claim", "label", "codes"):
+            a("<th>%s</th>" % h)
+        a("</tr></thead><tbody>")
+        for c in rc["claims"]:
+            checked = rc["status"] == "PASS" and c["status"] == "PASS"
+            a("<tr>")
+            a('<td class="mono">%s</td>' % e(c["id"]))
+            a("<td>%s</td>" % e(c["kind"]))
+            a('<td class="wrap-cell">%s</td>' % e(c.get("claim") or ""))
+            a("<td>%s</td>" % _results_pill(
+                "checked" if checked else "unchecked"))
+            a('<td class="mono">%s</td>' % e(", ".join(
+                str(x) for x in c["codes"] if x) or "-"))
+            a("</tr>")
+        a("</tbody></table></div>")
+    items = (["%s %s: %s" % (x.get("code"), x.get("check_id"),
+                             x.get("message")) for x in rc["errors"]]
+             + ["stale: %s" % x for x in rc["stale"]] + list(rc["notes"]))
+    if items:
+        a('<div class="note" style="margin-top:12px"><ul>%s</ul></div>'
+          % "".join("<li>%s</li>" % e(x) for x in items))
+    a("</section>")
+
+
 def wrap_standalone(body, title):
     return ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,'
@@ -1476,6 +1542,12 @@ def main(argv=None):
                          "has a fresh, full, ratified clean completion audit, "
                          "an applicable valid owner waiver, or the plan has "
                          "no code units")
+    ap.add_argument("--results-check", default=None, metavar="FILE",
+                    help="path to a brood_results_check.v1 receipt written "
+                         "by results_check.py")
+    ap.add_argument("--require-results-check", action="store_true",
+                    help="still write the report, then exit non-zero unless "
+                         "the results-check receipt validates as PASS")
     args = ap.parse_args(argv)
 
     if not os.path.isdir(args.project):
@@ -1492,6 +1564,22 @@ def main(argv=None):
         audit_paths=args.completion_audit or (),
         waiver_paths=args.completion_audit_waived or (),
         own_outputs=() if args.json else (out,))
+    plan = data.get("plan")
+    expected_project = ((plan.get("project") or plan.get("name"))
+                        if isinstance(plan, dict) else None)
+    if not args.results_check:
+        data["results_check"] = RC.unchecked_result()
+    elif isinstance(expected_project, str) and expected_project.strip():
+        data["results_check"] = RC.validate_receipt_file(
+            args.results_check, expected_project=expected_project)
+    else:
+        # No project to bind to: skipping the match would let any
+        # project's PASS receipt stand for this plan.
+        data["results_check"] = RC.validate_receipt(
+            None, path=args.results_check)
+        data["results_check"]["detail"] = (
+            "plan declares no project or name to match results-check "
+            "receipt")
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")
@@ -1502,10 +1590,11 @@ def main(argv=None):
         json.dump({"schema_version": SCHEMA, "verdict": v, "why": why,
                    "units": rows, "gaps": evidence_gaps(rows),
                    "tracker_section": data["tracker_section"],
-                   "completion_audit": data["completion_audit"]},
+                   "completion_audit": data["completion_audit"],
+                   "results_check": data["results_check"]},
                   sys.stdout, indent=1, default=str)
         sys.stdout.write("\n")
-        return _audit_exit(args, data)
+        return _gate_exit(args, data)
 
     if args.require_audit:
         clobber = CA.tracked_output_error(
@@ -1526,7 +1615,24 @@ def main(argv=None):
     rows = unit_rows(data)
     v, _ = verdict(rows)
     sys.stderr.write("wrote %s (%s, %d unit(s))\n" % (out, v, len(rows)))
-    return _audit_exit(args, data)
+    return _gate_exit(args, data)
+
+
+def _gate_exit(args, data):
+    """Both opt-in gates are evaluated; either refusing exits 1."""
+    audit = _audit_exit(args, data)
+    results = _results_exit(args, data)
+    return 1 if 1 in (audit, results) else 0
+
+
+def _results_exit(args, data):
+    """0 unless --require-results-check was asked for and is not PASS."""
+    rc = data["results_check"]
+    if not args.require_results_check or rc["status"] == "PASS":
+        return 0
+    sys.stderr.write("results check refused (%s): %s\n"
+                     % (rc["status"], rc.get("detail")))
+    return 1
 
 
 def _audit_exit(args, data):
