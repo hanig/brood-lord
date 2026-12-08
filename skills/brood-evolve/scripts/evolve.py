@@ -648,6 +648,28 @@ def drift(lock, cfg):
     return bad
 
 
+def receipt_fields(args, harness_digests, direction):
+    """Validated --selftest-receipt/--judge-receipt lock fields; {} when no flag is given."""
+    if not (args.selftest_receipt or args.judge_receipt or args.require_selftest):
+        return {}
+    import importlib.util
+    from pathlib import Path
+    import skill_paths as SKP
+    try:
+        root = SKP.sibling_skill_root(Path(os.path.dirname(os.path.abspath(__file__))).parent, "brood-evolve", "brood-hillclimb")
+    except SKP.SkillPathError as exc:
+        raise Refusal("receipt checks need brood-hillclimb: %s" % exc)
+    spec = importlib.util.spec_from_file_location("_evolve_scorer_selftest",
+                                                  str(root / "scripts" / "scorer_selftest.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        return module.bind_receipts(args.selftest_receipt, args.judge_receipt, args.require_selftest,
+                                    harness_digests, direction)
+    except module.Refusal as exc:
+        raise Refusal(str(exc))
+
+
 def cmd_init(args, state_dir):
     if os.path.lexists(J(state_dir, LOCK)):
         raise Refusal("state dir is already initialized")
@@ -667,8 +689,9 @@ def cmd_init(args, state_dir):
         cfg = P.normalize_config(raw)
     except P.ConfigError as exc:
         raise Refusal(str(exc))
-    data = (json.dumps({"schema": SCHEMA, "harness_root": root, "config": cfg},
-                       sort_keys=True, indent=1) + "\n").encode()
+    lock = dict(receipt_fields(args, set(cfg["harness"].values()), cfg["objective"]["direction"]),
+                schema=SCHEMA, harness_root=root, config=cfg)
+    data = (json.dumps(lock, sort_keys=True, indent=1) + "\n").encode()
     fd = os.open(J(state_dir, LOCK), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
@@ -870,6 +893,11 @@ def parser():
             if name == "record-knowledge" and flag == "--node":
                 extra = {"default": "base"}
             cmd.add_argument(flag, required=required, **extra)
+        if name == "init":
+            cmd.add_argument("--selftest-receipt", help="PASS scorer self-test receipt (brood-hillclimb)")
+            cmd.add_argument("--judge-receipt", help="PASS cross-family judge-check receipt")
+            cmd.add_argument("--require-selftest", action="store_true",
+                             help="refuse init without a harness-bound PASS self-test receipt")
         if name not in ("init", "status", "verify", "recover"):
             cmd.add_argument("--intent-key", default=None)
     return top
