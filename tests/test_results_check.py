@@ -9,6 +9,7 @@ import ast
 import contextlib
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -282,6 +283,46 @@ class TestComparisons(Base):
         self.spec([self.comparison()])
         code, r = self.check()
         self.assertEqual(self.codes(r), ["RESULTS_DUPLICATE_UNIT"])
+
+    def test_empty_unit_ids_are_not_paired_with_each_other(self):
+        self.put("results/fig1.tsv", PAIRED + [("ridge", "", 0),
+                                               ("model_v2", "", 0.1)])
+        self.spec([self.comparison()])
+        code, r = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.codes(r), ["RESULTS_MISSING_UNIT"])
+
+    def test_welch_df_survives_variances_that_underflow_when_squared(self):
+        self.put("results/ind.tsv", [("model", "pearson_r"),
+                                     ("ridge", 0), ("ridge", 1e-100),
+                                     ("model_v2", 0), ("model_v2", 2e-100)])
+        self.spec([self.comparison(source_tsv="results/ind.tsv",
+                                   design="independent", unit_column=None)])
+        code, r = self.check()
+        self.assertEqual(code, 0, r["errors"])
+        cand = r["comparisons"][0]["candidates"][0]
+        self.assertTrue(math.isfinite(cand["computed"]["df"]))
+        self.assertTrue(math.isfinite(cand["ci_low"]))
+        self.assertTrue(math.isfinite(cand["ci_high"]))
+        self.assertLess(cand["ci_low"], 5e-101)
+        self.assertGreater(cand["ci_high"], 5e-101)
+
+    def test_tolerance_jitter_cannot_make_an_interval_exclude_zero(self):
+        """The raw rows give [-0.000077, 0.000177]; a reported [0.00001,
+        0.00018] is within ci_tol but must not claim zero is excluded."""
+        self.put("results/fig1.tsv", [PAIRED[0],
+                                      ("ridge", "g1", 0), ("ridge", "g2", 0),
+                                      ("model_v2", "g1", 0.00004),
+                                      ("model_v2", "g2", 0.00006)])
+        self.put("results/sum.tsv", [
+            SUMMARY_HEAD, ("model_v2", 0.00005, 0.00001, 0.00018)])
+        self.spec([self.comparison(summary_tsv="results/sum.tsv")])
+        code, r = self.check()
+        self.assertEqual(code, 0, r["errors"])
+        cand = r["comparisons"][0]["candidates"][0]
+        self.assertLess(cand["computed"]["ci_low"], 0)
+        self.assertEqual((cand["ci_low"], cand["ci_high"]), (0.00001, 0.00018))
+        self.assertIs(cand["interval_excludes_zero"], False)
 
     def test_paired_units_that_do_not_all_match_fail(self):
         disjoint = [PAIRED[0]] + [
@@ -731,6 +772,15 @@ class TestReportIntegration(Base):
         self.assertEqual(result.returncode, 1)
         self.assertIn("results check refused (INVALID)", result.stderr)
         self.assertNotIn(">checked<", out.read_text())
+
+    def test_plan_without_project_or_name_refuses_a_receipt(self):
+        receipt = self.make_receipt()
+        (self.project / "plan.json").write_text(json.dumps({"units": []}))
+        code, rc = self.json_report("--results-check", receipt,
+                                    "--require-results-check")
+        self.assertEqual((code, rc["status"]), (1, "INVALID"))
+        self.assertEqual(rc["detail"], "plan declares no project or name to "
+                         "match results-check receipt")
 
     def test_report_reads_no_result_columns(self):
         """report.py validates the receipt; it parses no TSV itself."""

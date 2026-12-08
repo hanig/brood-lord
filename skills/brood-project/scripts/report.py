@@ -1567,10 +1567,19 @@ def main(argv=None):
     plan = data.get("plan")
     expected_project = ((plan.get("project") or plan.get("name"))
                         if isinstance(plan, dict) else None)
-    data["results_check"] = (
-        RC.validate_receipt_file(args.results_check,
-                                 expected_project=expected_project)
-        if args.results_check else RC.unchecked_result())
+    if not args.results_check:
+        data["results_check"] = RC.unchecked_result()
+    elif isinstance(expected_project, str) and expected_project.strip():
+        data["results_check"] = RC.validate_receipt_file(
+            args.results_check, expected_project=expected_project)
+    else:
+        # No project to bind to: skipping the match would let any
+        # project's PASS receipt stand for this plan.
+        data["results_check"] = RC.validate_receipt(
+            None, path=args.results_check)
+        data["results_check"]["detail"] = (
+            "plan declares no project or name to match results-check "
+            "receipt")
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")

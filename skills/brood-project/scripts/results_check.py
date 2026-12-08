@@ -225,11 +225,14 @@ def welch_interval(base, cand):
     diff = mc - mb
     wb, wc = vb / nb, vc / nc
     se = math.sqrt(wb + wc)
-    if se == 0.0:
+    scale = max(wb, wc)
+    if scale == 0.0:
         return {"method": "Welch t, 95% (zero variance: degenerate)",
                 "estimate": diff, "se": 0.0, "df": None,
                 "ci_low": diff, "ci_high": diff}
-    df = (wb + wc) ** 2 / (wb * wb / (nb - 1) + wc * wc / (nc - 1))
+    # Normalize before squaring: tiny variances underflow to 0 when squared.
+    a, b = wb / scale, wc / scale
+    df = (a + b) ** 2 / (a * a / (nb - 1) + b * b / (nc - 1))
     q = t_quantile(0.5 + CONFIDENCE / 2.0, df)
     return {"method": "Welch t, 95%", "estimate": diff, "se": se, "df": df,
             "ci_low": diff - q * se, "ci_high": diff + q * se}
@@ -472,6 +475,11 @@ def _pairs(base, cand, cand_arm):
     def index(values, arm):
         seen = {}
         for unit, value in values:
+            if not unit.strip():
+                # "" == "" would pair two unidentified rows as one unit.
+                raise CheckFailure(
+                    "RESULTS_MISSING_UNIT",
+                    "arm %r has a row with an empty unit id" % arm)
             if unit in seen:
                 raise CheckFailure(
                     "RESULTS_DUPLICATE_UNIT",
@@ -643,7 +651,12 @@ def check_comparison(inputs, comp):
                 low, high = interval["ci_low"], interval["ci_high"]
             cand_result["ci_low"] = low
             cand_result["ci_high"] = high
-            cand_result["interval_excludes_zero"] = low > 0 or high < 0
+            # Both must agree: ci_tol jitter in a reported bound cannot
+            # turn an interval the raw rows say spans zero into one that
+            # excludes it.
+            cand_result["interval_excludes_zero"] = (
+                (low > 0 or high < 0)
+                and (interval["ci_low"] > 0 or interval["ci_high"] < 0))
             cand_result["status"] = "PASS"
         except CheckFailure as exc:
             cand_result["status"] = "FAIL"
