@@ -12,9 +12,14 @@ closed, before any deletion:
           destination, the state and run roots overlap, --state-dir, --root,
           a default project/state/run directory or lease.lock is a symlink
           (CLEANUP_REFUSED_PATH_POLICY); a cleanup root or target is, or
-          contains, a forbidden root: /, system directories, home and its
-          ancestors, the shared state bases, the temporary directory or the
-          project itself (CLEANUP_REFUSED_FORBIDDEN_ROOT); or plan.json /
+          contains, a forbidden container (/, /Users, /tmp, /private, home
+          and its ancestors, the shared state bases and their family and
+          projects directories, the temporary directory or the project
+          itself; a project directory below one stays valid), or is,
+          contains or lies inside a forbidden subtree (/Applications,
+          /System, /Library, /usr, /etc, /opt, /bin, /sbin, /lib, /dev,
+          /proc, /sys, /boot, /Users/Shared)
+          (CLEANUP_REFUSED_FORBIDDEN_ROOT); or plan.json /
           swarm-state.json exists but cannot be read. Unreadable state is
           never deleted.
   exit 1  a state dir or run root has files but no swarm-state.json with a
@@ -48,7 +53,10 @@ exists. No other project directory is ever considered.
 
 Deletion never follows a symlink: links are unlinked, never traversed, and
 every entry deleted, recursively, must have a real parent inside the real
-state dir or run root it was chosen from and must not be a forbidden root. --prune-worktrees runs `git worktree prune` (with --dry-run unless
+state dir or run root it was chosen from, must be reached from that root
+through no symlinked directory, and must not be a forbidden container or lie
+in a forbidden subtree. --prune-worktrees runs `git worktree prune` (with
+--dry-run unless
 --apply) in each plan repository and the project checkout; it removes only
 administrative entries whose worktree directory is already gone.
 
@@ -87,10 +95,13 @@ KEEP_IF_SMALL = ("evidence.md", "test-output.txt")
 SMALL = 1 << 20
 STATE_SCRATCH = ("cli-runs", "codex-homes")
 PROJECT_DIR_NAME = re.compile(r"^.+-[0-9a-f]{12}$")
-SYSTEM_ROOTS = ("/", "/Applications", "/System", "/Library", "/Users",
-                "/Users/Shared", "/opt", "/usr", "/etc", "/var", "/tmp",
-                "/private", "/private/tmp", "/private/var", "/bin", "/sbin",
-                "/home")
+# A cleanup root may lie below one, never be or contain one.
+FORBIDDEN_CONTAINERS = ("/", "/Users", "/home", "/tmp", "/var", "/private",
+                        "/private/tmp", "/private/var")
+# A cleanup root may not be, contain or lie inside one.
+FORBIDDEN_SUBTREES = ("/Applications", "/System", "/Library", "/usr", "/etc",
+                      "/opt", "/bin", "/sbin", "/lib", "/dev", "/proc",
+                      "/sys", "/boot", "/Users/Shared")
 LEASE = "lease.lock"
 
 
@@ -253,14 +264,50 @@ def _measure(path):
     return files, size
 
 
-def _forbidden_roots(project=None):
-    """Real (and literal) paths cleanup never deletes and never cleans from.
+class Forbidden(object):
+    """Real (and literal) forbidden containers and subtrees."""
 
-    System and home roots, every ancestor of home, the shared state bases and
-    their family/projects directories, the temporary directory, and the
-    project checkout itself.
+    def __init__(self, containers=(), subtrees=()):
+        self.containers = frozenset(containers)
+        self.subtrees = frozenset(subtrees)
+
+    def subtree(self, path):
+        """The forbidden subtree path is, contains or lies inside, or None."""
+        for root in sorted(self.subtrees):
+            if _within(path, root) or _within(root, path):
+                return root
+        return None
+
+    def hit(self, path):
+        """The forbidden root path is or contains, or the subtree it is in.
+
+        path is real. A path strictly below a container is permitted.
+        """
+        for root in sorted(self.containers):
+            if _within(root, path):
+                return root
+        return self.subtree(path)
+
+
+def _absolute_variants(raw):
+    out = set()
+    for path in raw:
+        text = os.path.expanduser(str(path))
+        if not os.path.isabs(text):
+            continue
+        out.add(os.path.normpath(text))
+        out.add(_real(text))
+    return out
+
+
+def _forbidden_roots(project=None):
+    """The roots cleanup never deletes and never cleans from.
+
+    Containers: system containers, home and every ancestor of it, the shared
+    state bases with their family/projects directories, the temporary
+    directory and the project checkout. Subtrees: FORBIDDEN_SUBTREES.
     """
-    raw = list(SYSTEM_ROOTS)
+    raw = list(FORBIDDEN_CONTAINERS)
     home = Path.home()
     raw.append(str(home))
     raw.extend(str(a) for a in home.parents)
@@ -279,21 +326,27 @@ def _forbidden_roots(project=None):
                 raw.append(os.path.join(base, sub, "projects"))
     if project is not None:
         raw.append(str(project))
-    out = set()
-    for path in raw:
-        text = os.path.expanduser(str(path))
-        if not os.path.isabs(text):
-            continue
-        out.add(os.path.normpath(text))
-        out.add(_real(text))
-    return frozenset(out)
+    return Forbidden(_absolute_variants(raw),
+                     _absolute_variants(FORBIDDEN_SUBTREES))
 
 
-def _forbidden_hit(path, forbidden):
-    """The forbidden root path equals or contains, or None. Both real."""
-    for root in sorted(forbidden):
-        if path == root or _within(root, path):
-            return root
+def _linked_parent(path, boundary):
+    """Why path's unresolved parents below boundary are unsafe, or None.
+
+    path must be spelled as boundary plus plain components; every directory
+    between boundary and path's parent must not be a symlink.
+    """
+    prefix = boundary.rstrip(os.sep) + os.sep
+    if not path.startswith(prefix):
+        return "is not spelled below %s" % boundary
+    parts = path[len(prefix):].split(os.sep)
+    if any(part in ("", ".", "..") for part in parts):
+        return "has an empty, . or .. component"
+    current = boundary
+    for part in parts[:-1]:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            return "is reached through symlinked directory %s" % current
     return None
 
 
@@ -302,15 +355,18 @@ def _remove(path, boundary_root, errors, skip_names=(), forbidden=None):
 
     Every step, recursive children included, re-checks that the entry's real
     parent lies inside the real boundary_root (or that the entry is that root
-    itself and not a link) and that the entry is not a forbidden root. A
-    symlink is unlinked, never listed. Direct children named in skip_names
-    are left in place, and then the directory itself is kept.
+    itself and not a link), that no directory between boundary_root and the
+    entry is a symlink, that the entry is not a forbidden container and that
+    it is not in a forbidden subtree. A symlink is unlinked, never listed.
+    Direct children named in skip_names are left in place, and then the
+    directory itself is kept.
     """
     if forbidden is None:
         forbidden = _forbidden_roots()
     path = str(path)
     boundary = str(boundary_root)
-    if _real(boundary) != boundary or boundary in forbidden:
+    if _real(boundary) != boundary or boundary in forbidden.containers \
+            or forbidden.subtree(boundary):
         errors.append("%s: boundary %s is not a real, permitted cleanup "
                       "root; refusing to delete" % (path, boundary))
         return 0
@@ -334,9 +390,15 @@ def _remove(path, boundary_root, errors, skip_names=(), forbidden=None):
             errors.append("%s: real parent %s is outside %s; refusing to "
                           "delete" % (path, parent_real, boundary))
             return 0
-    if not is_link and _real(path) in forbidden:
-        errors.append("%s: forbidden root; refusing to delete" % path)
-        return 0
+        linked = _linked_parent(path, boundary)
+        if linked:
+            errors.append("%s: %s; refusing to delete" % (path, linked))
+            return 0
+    if not is_link:
+        real = _real(path)
+        if real in forbidden.containers or forbidden.subtree(real):
+            errors.append("%s: forbidden root; refusing to delete" % path)
+            return 0
     if is_link:
         try:
             os.unlink(path)
@@ -599,10 +661,11 @@ def _run(report, locks, project, state_dir, root, apply, full,
     for sd, rr in _locations(state, runs, explicit):
         sd, rr = _real(sd), _real(rr)
         for path in (sd, rr):
-            hit = _forbidden_hit(path, forbidden)
+            hit = forbidden.hit(path)
             if hit:
                 raise Refusal("CLEANUP_REFUSED_FORBIDDEN_ROOT",
-                              "%s is or contains forbidden root %s; nothing "
+                              "%s is, contains or lies in forbidden root "
+                              "%s; nothing "
                               "was deleted" % (path, hit), 2)
         if _within(sd, rr) or _within(rr, sd):
             raise Refusal("CLEANUP_REFUSED_PATH_POLICY",
@@ -671,10 +734,10 @@ def _run(report, locks, project, state_dir, root, apply, full,
     for path, boundary, whole_root in sorted(targets):
         here = os.path.join(_real(os.path.dirname(path)),
                             os.path.basename(path))
-        if not os.path.islink(path) and _real(path) in forbidden:
+        if not os.path.islink(path) and forbidden.hit(_real(path)):
             raise Refusal("CLEANUP_REFUSED_FORBIDDEN_ROOT",
-                          "target %s is a forbidden root; nothing was "
-                          "deleted" % path, 2)
+                          "target %s is or contains a forbidden root; "
+                          "nothing was deleted" % path, 2)
         clash = [p for p in protected
                  if _within(p, here) or _within(here, p)]
         if clash:
@@ -710,7 +773,7 @@ def _run(report, locks, project, state_dir, root, apply, full,
                               if os.path.dirname(sd) == os.path.dirname(rr)}):
             if (PROJECT_DIR_NAME.match(os.path.basename(parent))
                     and os.path.basename(os.path.dirname(parent)) == "projects"
-                    and parent not in forbidden):
+                    and forbidden.hit(parent) is None):
                 try:
                     os.rmdir(parent)
                 except OSError:

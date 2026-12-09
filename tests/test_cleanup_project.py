@@ -30,7 +30,9 @@ import report as REPORT  # noqa: E402
 import coordinator_paths as CP  # noqa: E402
 
 BIG = CL.SMALL + 1
-SYSTEM_ROOTS = CL.SYSTEM_ROOTS  # captured before any test patches it
+# Captured before any test patches them.
+FORBIDDEN_CONTAINERS = CL.FORBIDDEN_CONTAINERS
+FORBIDDEN_SUBTREES = CL.FORBIDDEN_SUBTREES
 
 
 def _write(path, data=b"x"):
@@ -418,11 +420,15 @@ class TestForbiddenRoots(Base):
     def setUp(self):
         Base.setUp(self)
         self.fake_root = self.tmp / "fake-root"
+        self.fake_system = self.tmp / "fake-system"
         self.fake_home = self.tmp / "fake-users" / "someone"
         self.fake_home.mkdir(parents=True)
-        roots = mock.patch.object(CL, "SYSTEM_ROOTS", (str(self.fake_root),))
+        roots = mock.patch.object(CL, "FORBIDDEN_CONTAINERS",
+                                  (str(self.fake_root),))
+        subtrees = mock.patch.object(CL, "FORBIDDEN_SUBTREES",
+                                     (str(self.fake_system),))
         home = mock.patch.object(Path, "home", return_value=self.fake_home)
-        for patch in (roots, home):
+        for patch in (roots, subtrees, home):
             patch.start()
             self.addCleanup(patch.stop)
         self.runs_elsewhere = self.tmp / "elsewhere-runs"
@@ -445,7 +451,11 @@ class TestForbiddenRoots(Base):
                 self.assertEqual(_tree(self.tmp), before)
 
     def test_forbidden_roots_cover_system_home_and_state_bases(self):
-        got = CL._forbidden_roots(str(self.project))
+        forbidden = CL._forbidden_roots(str(self.project))
+        got = forbidden.containers
+        self.assertEqual(forbidden.subtrees,
+                         {os.path.realpath(str(self.fake_system)),
+                          os.path.normpath(str(self.fake_system))})
         for path in (self.fake_root, self.fake_home, self.fake_home.parent,
                      self.fake_home / ".local" / "state",
                      self.fake_home / ".local" / "state" / "brood-swarm",
@@ -457,16 +467,39 @@ class TestForbiddenRoots(Base):
         self.assertIn(os.path.realpath(tempfile.gettempdir()), got)
 
     def test_system_roots_constant_names_every_host_root(self):
-        # String comparison against the unpatched constant; nothing touched.
+        # String comparison against the unpatched constants; nothing touched.
         self.assertLessEqual(
-            {"/", "/Applications", "/System", "/Library", "/Users",
-             "/Users/Shared", "/opt", "/usr", "/etc", "/var", "/tmp",
-             "/private", "/private/tmp", "/private/var"},
-            set(SYSTEM_ROOTS))
+            {"/", "/Users", "/tmp", "/private", "/private/tmp",
+             "/private/var"}, set(FORBIDDEN_CONTAINERS))
+        self.assertLessEqual(
+            {"/Applications", "/System", "/Library", "/usr", "/etc", "/opt",
+             "/bin", "/sbin", "/lib", "/dev", "/proc", "/sys", "/boot",
+             "/Users/Shared"}, set(FORBIDDEN_SUBTREES))
+        self.assertFalse(set(FORBIDDEN_CONTAINERS) & set(FORBIDDEN_SUBTREES))
 
     def test_fake_system_root_is_refused(self):
         self.owned(self.fake_root)
         self.assertForbidden(self.fake_root)
+
+    def test_root_below_a_container_is_permitted(self):
+        # A container only forbids itself and its ancestors: a project
+        # directory below it is the ordinary case.
+        state = self.fake_root / "projects" / "p" / "state"
+        self.owned(state)
+        code, rep = self.run_cli("--state-dir", str(state), "--root",
+                                 str(self.fake_root / "projects" / "p" /
+                                     "runs"))
+        self.assertEqual((code, rep["status"]), (0, "DRY_RUN"), rep)
+
+    def test_root_inside_a_forbidden_subtree_is_refused(self):
+        for path in (self.fake_system, self.fake_system / "app" / "state"):
+            self.owned(path)
+            self.assertForbidden(path)
+        self.assertForbidden(self.tmp / "state",
+                             root=self.fake_system / "deep" / "runs")
+        # A root containing the subtree is refused too.
+        self.owned(self.tmp / "outer" / "state")
+        self.assertForbidden(self.tmp / "outer" / "state", root=self.tmp)
 
     def test_home_and_its_ancestors_are_refused(self):
         for path in (self.fake_home, self.fake_home.parent):
@@ -491,14 +524,45 @@ class TestForbiddenRoots(Base):
         victim = _write(boundary / "keep" / "file", "keep")
         errors = []
         CL._remove(str(victim.parent), str(boundary), errors,
-                   forbidden=frozenset({str(victim.parent)}))
+                   forbidden=CL.Forbidden({str(victim.parent)}))
         self.assertTrue(victim.exists())
         self.assertIn("forbidden root", errors[0])
         errors = []
         CL._remove(str(boundary), str(boundary), errors,
-                   forbidden=frozenset({str(boundary)}))
+                   forbidden=CL.Forbidden({str(boundary)}))
         self.assertTrue(victim.exists())
         self.assertTrue(errors)
+
+    def test_remove_refuses_every_step_in_a_forbidden_subtree(self):
+        boundary = self.tmp / "b"
+        victim = _write(boundary / "sys" / "deep" / "file", "keep")
+        other = _write(boundary / "plain" / "file", "gone")
+        subtree = str(boundary / "sys")
+        # A boundary containing or inside a subtree refuses before touching
+        # anything.
+        for root in (boundary, victim.parent):
+            errors = []
+            CL._remove(str(root), str(root), errors,
+                       forbidden=CL.Forbidden((), {subtree}))
+            self.assertIn("not a real, permitted cleanup root", errors[0])
+            self.assertTrue(victim.exists())
+            self.assertTrue(other.exists())
+
+        class InsideOnly(CL.Forbidden):
+            # Blind to containment, so only the per-step check can refuse.
+            def subtree(self, path):
+                return next((r for r in self.subtrees
+                             if CL._within(path, r)), None)
+
+        errors = []
+        CL._remove(str(boundary), str(boundary), errors,
+                   forbidden=InsideOnly((), {subtree}))
+        self.assertTrue(victim.exists())
+        self.assertFalse(other.exists())
+        # The refusal, then the boundary's rmdir failing on the kept entry.
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("%s: forbidden root" % subtree, errors[0])
+        self.assertEqual(_tree(boundary), ["sys", "sys/deep", "sys/deep/file"])
 
 
 class TestCoordinatorOwnership(Base):
@@ -579,6 +643,26 @@ class TestRemoveBoundary(Base):
         self.assertEqual(_tree(self.outside),
                          ["precious.txt", "sub", "sub/deep.txt"])
         self.assertTrue(errors)
+
+    def test_refuses_an_intermediate_link_inside_the_boundary(self):
+        # runs/a -> runs/real_a: the real parent stays inside the boundary,
+        # but the spelled path crosses a symlinked directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp).resolve() / "runs"
+            kept = _write(runs / "real_a" / "file", "keep")
+            os.symlink(str(runs / "real_a"), str(runs / "a"))
+            errors = []
+            CL._remove(str(runs / "a" / "file"), str(runs), errors)
+            self.assertTrue(kept.exists())
+            self.assertEqual(kept.read_text(), "keep")
+            self.assertEqual(len(errors), 1)
+            self.assertIn("symlinked directory", errors[0])
+            errors = []
+            CL._remove(str(runs / "a" / "." / "file"), str(runs), errors)
+            CL._remove(str(runs / "real_a" / ".." / "real_a" / "file"),
+                       str(runs), errors)
+            self.assertTrue(kept.exists())
+            self.assertEqual(len(errors), 2)
 
     def test_unlinks_a_link_without_touching_its_target(self):
         os.symlink(str(self.outside), str(self.boundary / "data"))

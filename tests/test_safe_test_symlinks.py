@@ -8,9 +8,10 @@ test's own temporary directory.
 This scans every tests/test_*.py with ``ast``: each ``os.symlink(src, dst)``
 and ``<expr>.symlink_to(target)`` call is refused when its target or its link
 location is, or is built from, a host root, a system directory or the home
-directory. A bare name is followed to the values assigned to it in the
-enclosing function and at module level, so one level of indirection cannot
-hide a literal.
+directory. A bare name is followed to the value it holds at the call (a
+reassignment replaces it; branches and loops keep every value they may
+leave), else to every value the enclosing functions and module assign it.
+An f-string is judged by its leading literal and formatted expressions.
 """
 import ast
 import unittest
@@ -21,21 +22,27 @@ TESTS = Path(__file__).resolve().parent
 # A string literal naming one of these, or any path below it, is a real host
 # location, never a test sentinel.
 BANNED_PREFIXES = ("/Applications", "/System", "/Library", "/Users", "/etc",
-                   "/usr", "/opt", "/home", "/root", "/Volumes")
-# Host directories a test may link a single read-only executable from (a
-# fake PATH entry such as /bin/sh) but never link to as a whole.
+                   "/usr", "/opt", "/home", "/root", "/Volumes", "/lib",
+                   "/dev", "/proc", "/sys", "/boot", "/var/log")
+# A test may link to a single read-only executable below these (a fake PATH
+# entry such as /bin/sh) but never create a link anywhere below them.
+LINK_BANNED_PREFIXES = ("/bin", "/sbin", "/var", "/tmp", "/private")
+# Never linked to as a whole, nor created as a link.
 BANNED_EXACT = ("/", "/bin", "/sbin", "/var", "/private", "/tmp",
                 "/private/tmp", "/private/var")
 # os.environ / os.getenv keys naming the operator's home.
 BANNED_ENV = ("HOME", "USERPROFILE")
+ROLES = ("target", "link")
 
 
-def _dangerous_literal(text):
+def _dangerous_literal(text, role="target"):
     stripped = text.rstrip("/") or "/"
     if stripped in BANNED_EXACT or text.startswith("~") or \
             text.startswith("//"):
         return True
-    for prefix in BANNED_PREFIXES:
+    prefixes = BANNED_PREFIXES + (
+        LINK_BANNED_PREFIXES if role == "link" else ())
+    for prefix in prefixes:
         if stripped == prefix or text.startswith(prefix + "/"):
             return True
     return False
@@ -57,11 +64,27 @@ BANNED_DOTTED = ("Path.home", "pathlib.Path.home", "os.sep", "os.path.sep",
                  "os.altsep", "os.path.expanduser", "posixpath.expanduser")
 
 
-def _danger(node):
-    """A reason the expression reaches a host root, or None."""
-    for sub in ast.walk(node):
+def _walk(node):
+    """ast.walk; an f-string yields only its leading literal and fields."""
+    stack = [node]
+    while stack:
+        sub = stack.pop()
+        yield sub
+        if isinstance(sub, ast.JoinedStr):
+            for index, part in enumerate(sub.values):
+                if isinstance(part, ast.FormattedValue):
+                    stack.append(part.value)
+                elif index == 0:
+                    stack.append(part)
+            continue
+        stack.extend(ast.iter_child_nodes(sub))
+
+
+def _danger(node, role="target"):
+    """A reason the expression itself reaches a host root, or None."""
+    for sub in _walk(node):
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            if _dangerous_literal(sub.value):
+            if _dangerous_literal(sub.value, role):
                 return "host path literal %r" % sub.value
             if sub.value in BANNED_ENV:
                 return "environment %s" % sub.value
@@ -87,7 +110,7 @@ def _names(target):
 
 
 def _assignments(scope):
-    """{name: [value nodes]} for plain assignments directly in scope."""
+    """{name: [value nodes]} for every plain assignment in scope."""
     out = {}
     for node in ast.walk(scope):
         if isinstance(node, ast.Assign):
@@ -97,19 +120,33 @@ def _assignments(scope):
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
             if isinstance(node.target, ast.Name) and node.value is not None:
                 out.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            for name in _names(node.target):
+                out.setdefault(name, []).append(node.iter)
+        elif isinstance(node, ast.withitem) and node.optional_vars:
+            for name in _names(node.optional_vars):
+                out.setdefault(name, []).append(node.context_expr)
     return out
 
 
-def _resolved_danger(node, scopes, seen):
-    reason = _danger(node)
+def _resolved_danger(node, role, env, scopes, seen=frozenset()):
+    """Why node reaches a host root as `role`, or None. env maps local
+    names to {role: reason}; other names resolve through scopes."""
+    reason = _danger(node, role)
     if reason:
         return reason
-    for sub in ast.walk(node):
+    for sub in _walk(node):
         if not isinstance(sub, ast.Name) or sub.id in seen:
+            continue
+        if env is not None and sub.id in env:
+            reason = env[sub.id][role]
+            if reason:
+                return "%s via %s" % (reason, sub.id)
             continue
         for scope in scopes:
             for value in scope.get(sub.id, ()):
-                reason = _resolved_danger(value, scopes, seen | {sub.id})
+                reason = _resolved_danger(value, role, None, scopes,
+                                          seen | {sub.id})
                 if reason:
                     return "%s via %s" % (reason, sub.id)
     return None
@@ -139,6 +176,129 @@ def _symlink_operands(call):
     return []
 
 
+def _merge(*envs):
+    """Bindings after alternative paths: any dangerous value wins."""
+    out = {}
+    for env in envs:
+        for name, reasons in env.items():
+            have = out.get(name, {role: None for role in ROLES})
+            out[name] = {role: have[role] or reasons[role] for role in ROLES}
+    return out
+
+
+class _Scan(object):
+    """Walks statements in order, carrying each scope's local bindings."""
+
+    def __init__(self, filename):
+        self.filename = filename
+        self.findings = []
+
+    def reasons(self, node, env, scopes):
+        return {role: _resolved_danger(node, role, env, scopes)
+                for role in ROLES}
+
+    def bind(self, target, value, env, scopes):
+        reasons = self.reasons(value, env, scopes)
+        for name in _names(target):
+            env[name] = reasons
+
+    def expr(self, node, env, scopes):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                for role, operand in _symlink_operands(sub):
+                    reason = _resolved_danger(operand, role, env, scopes)
+                    if reason:
+                        self.findings.append(
+                            (self.filename, sub.lineno, role, reason))
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.NamedExpr):
+                self.bind(sub.target, sub.value, env, scopes)
+
+    def block(self, stmts, env, scopes, inner):
+        for stmt in stmts:
+            self.stmt(stmt, env, scopes, inner)
+
+    def branches(self, bodies, env, scopes, inner, keep_entry):
+        """Run each body from a copy of env, then merge them into env."""
+        outs = []
+        for body in bodies:
+            branch = dict(env)
+            self.block(body, branch, scopes, inner)
+            outs.append(branch)
+        merged = _merge(*(([dict(env)] if keep_entry else []) + outs))
+        env.clear()
+        env.update(merged)
+
+    def stmt(self, stmt, env, scopes, inner):
+        """inner: the fallback scopes a function defined here would see."""
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in stmt.decorator_list + stmt.args.defaults + [
+                    d for d in stmt.args.kw_defaults if d is not None]:
+                self.expr(node, env, scopes)
+            own = [_assignments(stmt)] + inner
+            self.block(stmt.body, {}, inner, own)
+        elif isinstance(stmt, ast.ClassDef):
+            for node in stmt.decorator_list + stmt.bases + [
+                    kw.value for kw in stmt.keywords]:
+                self.expr(node, env, scopes)
+            self.block(stmt.body, {}, scopes, inner)
+        elif isinstance(stmt, ast.Assign):
+            self.expr(stmt.value, env, scopes)
+            for target in stmt.targets:
+                self.expr(target, env, scopes)
+                self.bind(target, stmt.value, env, scopes)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                self.expr(stmt.value, env, scopes)
+                self.bind(stmt.target, stmt.value, env, scopes)
+        elif isinstance(stmt, ast.AugAssign):
+            self.expr(stmt.value, env, scopes)
+            if isinstance(stmt.target, ast.Name):
+                combined = ast.BinOp(left=ast.Name(id=stmt.target.id,
+                                                   ctx=ast.Load()),
+                                     op=stmt.op, right=stmt.value)
+                self.bind(stmt.target, combined, env, scopes)
+        elif isinstance(stmt, ast.If):
+            self.expr(stmt.test, env, scopes)
+            self.branches([stmt.body, stmt.orelse], env, scopes, inner,
+                          keep_entry=False)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            self.expr(stmt.iter, env, scopes)
+            self.bind(stmt.target, stmt.iter, env, scopes)
+            self.branches([stmt.body, stmt.orelse], env, scopes, inner,
+                          keep_entry=True)
+        elif isinstance(stmt, ast.While):
+            self.expr(stmt.test, env, scopes)
+            self.branches([stmt.body, stmt.orelse], env, scopes, inner,
+                          keep_entry=True)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                self.expr(item.context_expr, env, scopes)
+                if item.optional_vars is not None:
+                    self.bind(item.optional_vars, item.context_expr, env,
+                              scopes)
+            self.block(stmt.body, env, scopes, inner)
+        elif isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+            body = dict(env)
+            self.block(stmt.body, body, scopes, inner)
+            self.block(stmt.orelse, body, scopes, inner)
+            outs = [body]
+            for handler in stmt.handlers:
+                branch = _merge(env, body)
+                self.block(handler.body, branch, scopes, inner)
+                outs.append(branch)
+            env.clear()
+            env.update(_merge(*outs))
+            self.block(stmt.finalbody, env, scopes, inner)
+        else:
+            # Simple statements and match: children in order.
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    self.stmt(child, env, scopes, inner)
+                elif isinstance(child, ast.AST):
+                    self.expr(child, env, scopes)
+
+
 def dangerous_symlinks(source, filename="<snippet>"):
     """[(filename, line, role, reason)] for every unsafe symlink call."""
     tree = ast.parse(source, filename)
@@ -146,34 +306,51 @@ def dangerous_symlinks(source, filename="<snippet>"):
         n for n in tree.body if not isinstance(
             n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))],
         type_ignores=[]))
+    scan = _Scan(filename)
+    scan.block(tree.body, {}, [module_scope], [module_scope])
+    return scan.findings
+
+
+# (file, literal): a dangling link whose resolved path must look like another
+# user's home venv, because the code under test classifies exactly that
+# shape. Nothing deletes through it. Each entry must still be found
+# (test_every_exemption_is_still_needed), so a stale one fails.
+KNOWN_DANGLING_HOST_LINKS = (
+    ("test_dedicated_env_plan.py", "/home/alice/.venv"),
+)
+
+
+def _exempt(finding):
+    filename, _line, _role, reason = finding
+    return any(filename == name and reason.startswith(
+        "host path literal %r" % literal)
+        for name, literal in KNOWN_DANGLING_HOST_LINKS)
+
+
+def _scan_tests():
+    files = sorted(TESTS.glob("test_*.py"))
     findings = []
-
-    def visit(node, scopes):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                             ast.Lambda)):
-            scopes = [_assignments(node)] + scopes
-        if isinstance(node, ast.Call):
-            for role, operand in _symlink_operands(node):
-                reason = _resolved_danger(operand, scopes, frozenset())
-                if reason:
-                    findings.append((filename, node.lineno, role, reason))
-        for child in ast.iter_child_nodes(node):
-            visit(child, scopes)
-
-    visit(tree, [module_scope])
-    return findings
+    for path in files:
+        findings.extend(dangerous_symlinks(
+            path.read_text(encoding="utf-8"), path.name))
+    return files, findings
 
 
 class TestEveryTestSymlinkStaysInATemporaryDirectory(unittest.TestCase):
     def test_no_test_file_links_to_a_host_root(self):
-        files = sorted(TESTS.glob("test_*.py"))
+        files, findings = _scan_tests()
         self.assertGreater(len(files), 50)
-        findings = []
-        for path in files:
-            findings.extend(dangerous_symlinks(
-                path.read_text(encoding="utf-8"), path.name))
+        findings = [f for f in findings if not _exempt(f)]
         self.assertEqual(findings, [], "\n".join(
             "%s:%d %s %s" % f for f in findings))
+
+    def test_every_exemption_is_still_needed(self):
+        _files, findings = _scan_tests()
+        for name, literal in KNOWN_DANGLING_HOST_LINKS:
+            with self.subTest(name=name, literal=literal):
+                self.assertTrue([f for f in findings
+                                 if f[0] == name and _exempt(f)
+                                 and literal in f[3]])
 
     def test_the_scan_sees_real_symlink_calls(self):
         # Guard against a scan that silently matches nothing.
@@ -216,6 +393,41 @@ class TestCheckerRejectsHostRoots(unittest.TestCase):
         'def f():\n    target = Path("/")\n    os.symlink(target, dst)',
         'def f():\n    t = Path.home()\n    u = t\n    p.symlink_to(u)',
         'ROOT = "/"\ndef f():\n    os.symlink(ROOT, dst)',
+        # f-strings: the leading literal and every formatted expression.
+        'os.symlink(f"/Applications/{app}", dst)',
+        'os.symlink(f"/etc/{f}", dst)',
+        'os.symlink(f"/{name}", dst)',
+        'os.symlink(f"{Path.home()}/x", dst)',
+        'os.symlink(f"{os.environ[\'HOME\']}/x", dst)',
+        # System trees added in round 2.
+        'os.symlink("/var/log", dst)',
+        'os.symlink("/var/log/system.log", dst)',
+        'os.symlink("/lib", dst)',
+        'os.symlink("/dev", dst)',
+        'os.symlink("/proc/self", dst)',
+        'os.symlink("/sys", dst)',
+        'os.symlink("/boot", dst)',
+        # A link is never created anywhere below a host directory.
+        'os.symlink("x", "/bin/evil")',
+        'os.symlink("x", "/sbin/evil")',
+        'os.symlink("x", "/var/log/x")',
+        'os.symlink("x", "/var/tmp/x")',
+        'os.symlink("x", "/tmp/x")',
+        'os.symlink("x", "/lib/foo")',
+        'Path("/bin/evil").symlink_to(self.tmp / "t")',
+        # Sequential tracking: the value at the call is what counts.
+        'def f():\n    target = self.tmp / "t"\n    target = Path("/")\n'
+        '    os.symlink(target, dst)',
+        'def f():\n    t = Path.home()\n    u = t\n    t = self.tmp\n'
+        '    p.symlink_to(u)',
+        'def f():\n    t = self.tmp\n    if c:\n        t = Path("/")\n'
+        '    os.symlink(t, dst)',
+        'def f():\n    t = self.tmp\n    for x in y:\n'
+        '        t = Path("/")\n    os.symlink(t, dst)',
+        'def f():\n    for t in (self.tmp, "/"):\n        os.symlink(t, d)',
+        'def f():\n    t = self.tmp\n    t += "/"\n    os.symlink("x", t)',
+        'def f():\n    try:\n        t = Path("/")\n    except E:\n'
+        '        t = self.tmp\n    os.symlink(t, dst)',
     )
     ACCEPTED = (
         'os.symlink(str(self.outside), dst)',
@@ -227,6 +439,18 @@ class TestCheckerRejectsHostRoots(unittest.TestCase):
         'def f():\n    target = self.tmp / "t"\n    os.symlink(target, dst)',
         'os.readlink("/")',
         'path.is_symlink()',
+        # An f-string's "/" separators are not paths.
+        'os.symlink(f"{self.tmp}/{name}", dst)',
+        'os.symlink(f"{self.tmp}/a/b", f"{self.tmp}/link")',
+        # A read-only executable target is allowed; its location is not.
+        'os.symlink("/bin/sh", str(self.bin / "sh"))',
+        '(self.bin / "sleep").symlink_to("/bin/sleep")',
+        # A reassignment replaces the earlier value.
+        "def f():\n    target = Path('/')\n"
+        "    target = self.tmp / 'sentinel'\n"
+        "    os.symlink(target, self.tmp / 'link')",
+        'def f():\n    t = Path.home()\n    t = self.tmp\n    u = t\n'
+        '    p.symlink_to(u)',
     )
 
     def test_rejects_every_host_root_form(self):
@@ -238,6 +462,27 @@ class TestCheckerRejectsHostRoots(unittest.TestCase):
         for snippet in self.ACCEPTED:
             with self.subTest(snippet=snippet):
                 self.assertEqual(dangerous_symlinks(snippet), [], snippet)
+
+    def test_fstring_separator_is_not_a_finding(self):
+        self.assertEqual(
+            dangerous_symlinks('os.symlink(f"{self.tmp}/{name}", dst)'), [])
+        self.assertTrue(
+            dangerous_symlinks('os.symlink(f"/Applications/{app}", dst)'))
+
+    def test_link_role_bans_more_than_target_role(self):
+        self.assertEqual(dangerous_symlinks('os.symlink("/bin/sh", d)'), [])
+        found = dangerous_symlinks('os.symlink("x", "/bin/evil")')
+        self.assertEqual([role for _f, _l, role, _r in found], ["link"])
+        found = dangerous_symlinks('os.symlink("/var/log", d)')
+        self.assertEqual([role for _f, _l, role, _r in found], ["target"])
+        found = dangerous_symlinks('os.symlink("x", "/lib/foo")')
+        self.assertEqual([role for _f, _l, role, _r in found], ["link"])
+
+    def test_overwritten_assignment_is_not_a_finding(self):
+        self.assertEqual(dangerous_symlinks(
+            "def f():\n    target = Path('/')\n"
+            "    target = self.tmp / 'sentinel'\n"
+            "    os.symlink(target, self.tmp / 'link')\n"), [])
 
     def test_reports_role_and_line(self):
         found = dangerous_symlinks('x = 1\nos.symlink("/", dst)\n')
