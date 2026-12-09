@@ -815,7 +815,10 @@ def drain_lock_path(workspace, project):
     # UUIDs in production; restrict path components without rewriting ids.
     if any(not re.fullmatch('[A-Za-z0-9-]+', v) for v in (workspace, project)):
         raise ValueError('invalid workspace or project lock id')
-    return Path.home() / '.local/state/hanig-swarm' / ('linear-drain-%s-%s.lock' % (workspace, project))
+    name = 'linear-drain-%s-%s.lock' % (workspace, project)
+    base = Path.home() / '.local/state'
+    # Keyed on the lock file itself so writers never split across spellings.
+    return TA.prefer_brood_path(base / 'brood-swarm' / name, base / 'hanig-swarm' / name)
 
 
 @contextmanager
@@ -1225,7 +1228,7 @@ def main(argv=None):
             org, project, teams = binding_read(Reader(client), args.project)
             if not project or project['id'] != args.project or len(teams) != 1:
                 raise ValueError('binding requires an exact project id with one team')
-            path = root / '.hanig/linear-binding.json'
+            path = TA.default_binding(root)
             path.parent.mkdir(parents=True, exist_ok=True)
             value = {'schema_version': 1, 'repository': args.repository, 'workspace': org,
                      'team': teams[0], 'project': {'id': project['id'], 'name': project['name']}}

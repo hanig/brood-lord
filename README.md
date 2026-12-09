@@ -474,10 +474,14 @@ physical root, verification state, shared consumers, actions and conflicts.
   retires a sibling `hanig-<suffix>` only when it carries this repository's
   exact recorded ownership. An unowned sibling stays untouched with a warning,
   and `--dry-run` reports `would-retire-legacy`.
-- **Runtime state keeps its names** so live projects continue without
-  migration: `~/.local/state/hanig-swarm`, `~/.local/state/hanig-review-gate`,
-  `~/.hanig-committee`, `~/.local/state/hanig-conclave` and `.hanig/`, plus
-  Git refs under `refs/hanig-swarm*`. Review seat Slurm jobs are now named
+- **New runtime state uses brood- names; existing legacy state keeps
+  working without migration.** Defaults are `~/.local/state/brood-swarm`,
+  `~/.local/state/brood-review-gate`, `~/.brood-committee`,
+  `~/.local/state/brood-conclave` and `.brood/`. When only the legacy
+  `hanig-` spelling (`hanig-swarm`, `hanig-review-gate`, `.hanig-committee`,
+  `hanig-conclave`, `.hanig/`) exists on disk it is used in place and never
+  moved; explicit flags and `BROOD_*`/`HANIG_*` settings still win. Git refs
+  stay under `refs/hanig-swarm*`. Review seat Slurm jobs are now named
   `brood-rev-*`; a seat still running under the legacy `hanig-rev-*` name is
   recognized as a seat, never as an agent host.
 

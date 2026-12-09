@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(os.path.realpath(self.tmp.name))
         self.repo = make_repo(self.root)
-        state = self.root / "state" / "hanig-conclave"
+        state = self.root / "state" / "brood-conclave"
         state.mkdir(parents=True)
         routes = {"openai": ["codex"], "google": ["agy", "opencode"],
                   "anthropic": ["claude", "lor"], "meta": ["pi", "opencode"]}

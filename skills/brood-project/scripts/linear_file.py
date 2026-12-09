@@ -365,7 +365,7 @@ class Filing:
     def __init__(self, args, draft, spec, path, client, sync, org, team):
         self.args, self.draft, self.spec, self.path = args, draft, spec, path
         self.client, self.sync, self.org, self.team = client, sync, org, team
-        self.binding_path = Path(args.draft).parent / '.hanig/linear-binding.json'
+        self.binding_path = TA.default_binding(Path(args.draft).parent)
         self.binding = {'schema_version': 1, 'repository': spec['repository'], 'workspace': org,
                         'team': team, 'project': {'id': spec['project'], 'name': spec['project_desired']['name']}}
 

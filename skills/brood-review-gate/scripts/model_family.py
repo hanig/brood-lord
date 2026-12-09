@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = 1
-STATE_DIR = ("hanig-review-gate", "routing")
+STATE_SUBDIR = "routing"
 LISTINGS = ("openai", "openrouter", "anthropic")
 PASEO_PREFIX = "paseo:"
 FAMILY_FIELDS = ("listing", "vendor", "prefix", "separator", "suffix", "major",
@@ -229,8 +229,16 @@ def state_home():
     return Path.home() / ".local" / "state"
 
 
+def gate_state_dir(base):
+    """review_ledger.gate_state_dir's selection (tests/test_brood_state_dirs.py)."""
+    new, legacy = Path(base) / "brood-review-gate", Path(base) / "hanig-review-gate"
+    if not os.path.lexists(str(new)) and os.path.lexists(str(legacy)):
+        return legacy
+    return new
+
+
 def snapshot_dir():
-    return state_home().joinpath(*STATE_DIR)
+    return gate_state_dir(state_home()) / STATE_SUBDIR
 
 
 def ensure_snapshot_dir():

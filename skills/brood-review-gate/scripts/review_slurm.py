@@ -180,6 +180,14 @@ def tools_problem(environ=None):
     return None
 
 
+def gate_state_dir(base):
+    """review_ledger.gate_state_dir's selection (tests/test_brood_state_dirs.py)."""
+    new, legacy = Path(base) / "brood-review-gate", Path(base) / "hanig-review-gate"
+    if not os.path.lexists(str(new)) and os.path.lexists(str(legacy)):
+        return legacy
+    return new
+
+
 def stage_root(environ=None):
     """Shared-state staging root; never derived from TMPDIR or /tmp."""
     env = _env(environ)
@@ -192,7 +200,7 @@ def stage_root(environ=None):
     else:
         home = (env.get("HOME") or "").strip() or os.path.expanduser("~")
         base = Path(home) / ".local" / "state"
-    return base / "hanig-review-gate" / "slurm-seats"
+    return gate_state_dir(base) / "slurm-seats"
 
 
 def _private_dir(root):

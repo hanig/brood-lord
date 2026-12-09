@@ -66,7 +66,7 @@ class TestRoundReservations(unittest.TestCase):
         return review.reserve_round(identity or review.change_identity(), number, profile, fresh)
 
     def markers(self):
-        return sorted((self.state / "hanig-review-gate/rounds").glob("*/*.json"))
+        return sorted((self.state / "brood-review-gate/rounds").glob("*/*.json"))
 
     def invoke(self, number=1, extra=(), fail_journal=False, mode="pass"):
         calls, records = [], []
@@ -512,7 +512,7 @@ with open(sys.argv[1], 'r+') as stream:
             self.reserve(1)
             with self.assertRaises(ValueError):
                 self.reserve(1)
-        self.assertEqual(len(list(actual.glob("hanig-review-gate/rounds/*/*.json"))), 1)
+        self.assertEqual(len(list(actual.glob("brood-review-gate/rounds/*/*.json"))), 1)
 
     def test_exclusive_marker_rejects_a_precreated_concurrent_winner(self):
         """Inject a winner after the ledger scan, at the O_EXCL boundary.
@@ -644,7 +644,7 @@ except (ValueError, OSError):
         self.assertEqual(self.invoke()[0], 4)
 
     def test_reservations_never_read_or_modify_journal_bytes(self):
-        journal = self.state / "hanig-review-gate" / review.JOURNAL_NAME / "record.jsonl"
+        journal = self.state / review.JOURNAL_DIR / review.JOURNAL_NAME / "record.jsonl"
         journal.parent.mkdir(parents=True)
         journal.write_bytes(b"unparseable audit history\n")
         before = journal.stat()
@@ -694,7 +694,7 @@ class TestClosedRoundGrammar(unittest.TestCase):
 
     def marker(self, cycle, number, profile="standard", predecessor=None):
         identity = review.change_identity()
-        directory = self.state / "hanig-review-gate/rounds" / identity
+        directory = self.state / "brood-review-gate/rounds" / identity
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "cycle-{}-round-{}.json".format(cycle, number)
         path.write_text(json.dumps(dict(identity=identity, cycle=cycle,

@@ -1270,9 +1270,15 @@ def print_pending_close(args, plan):
             script = shlex.quote(str(project_dir / 'scripts' / 'linear_sync.py'))
         except Exception:
             script = '"$HANIG_PROJECT_DIR/scripts/linear_sync.py"'
-        binding = Path(args.plan).absolute().parent / '.hanig/linear-binding.json'
+        binding = _default_binding(Path(args.plan).absolute().parent)
         print(shlex.quote(sys.executable) + ' ' + script + ' drain ' +
               shlex.join(['--binding', str(binding), '--state-dir', args.state_dir]))
+
+
+def _default_binding(root):
+    """ROOT/.brood/linear-binding.json, or an existing legacy .hanig/ binding."""
+    return CP.prefer_brood_path(Path(root) / '.brood/linear-binding.json',
+                                Path(root) / '.hanig/linear-binding.json')
 
 
 def print_tracker_drain(args):
@@ -1285,7 +1291,7 @@ def print_tracker_drain(args):
         sys.path.insert(0, str(project_dir / 'scripts'))
         import linear_api as LINEAR_API
 
-        binding = Path(args.plan).absolute().parent / '.hanig/linear-binding.json'
+        binding = _default_binding(Path(args.plan).absolute().parent)
         if not binding.is_file():
             print('Tracker drain: UNAVAILABLE (no binding)')
             return
@@ -1321,7 +1327,7 @@ def print_tracker_audit(args):
 
         root = Path(args.plan).absolute().parent
         draft = root / 'tickets.json'
-        binding = root / '.hanig' / 'linear-binding.json'
+        binding = _default_binding(root)
         if draft.is_file():
             sources = {'draft': str(draft), 'plan': str(Path(args.plan).absolute()),
                        'state_dir': args.state_dir}

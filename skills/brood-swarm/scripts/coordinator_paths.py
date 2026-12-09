@@ -141,13 +141,28 @@ def project_context(cwd=None):
     return git_top(here) or here
 
 
+def prefer_brood_path(new_path, legacy_path):
+    """The brood- path unless only its legacy hanig- spelling exists on disk.
+
+    Nothing is moved: an in-flight project keeps reading its legacy location
+    until a brood- path appears. lexists keeps a symlink at either spelling
+    visible to the caller's own refusal rather than silently skipping it.
+    """
+    new_path, legacy_path = Path(new_path), Path(legacy_path)
+    if not os.path.lexists(new_path) and os.path.lexists(legacy_path):
+        return legacy_path
+    return new_path
+
+
 def _external_base(worktrees):
     candidates = []
     xdg = os.environ.get("XDG_STATE_HOME")
     if xdg and os.path.isabs(os.path.expanduser(xdg)):
         candidates.append(_resolved(xdg))
     candidates.append(_resolved(Path.home() / ".local" / "state"))
-    candidates.append(_resolved(Path(tempfile.gettempdir()) / "hanig-swarm-state"))
+    temporary = Path(tempfile.gettempdir())
+    candidates.append(_resolved(prefer_brood_path(
+        temporary / "brood-swarm-state", temporary / "hanig-swarm-state")))
     for candidate in candidates:
         if not any(_inside(candidate, wt) for wt in worktrees):
             return candidate
@@ -162,8 +177,9 @@ def default_paths(cwd=None, worktrees=()):
     digest = hashlib.sha256(os.fsencode(context)).hexdigest()[:12]
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", context.name).strip("-.")
     slug = slug or "project"
-    project = _external_base(worktrees) / "hanig-swarm" / "projects"
-    project = project / f"{slug}-{digest}"
+    base, name = _external_base(worktrees), f"{slug}-{digest}"
+    project = prefer_brood_path(base / "brood-swarm" / "projects" / name,
+                                base / "hanig-swarm" / "projects" / name)
     return project / "state", project / "runs"
 
 

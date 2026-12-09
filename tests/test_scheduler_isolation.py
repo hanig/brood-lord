@@ -117,8 +117,8 @@ raise SystemExit(not result.wasSuccessful())
             # Retain the exact fixture-project checks, and reject every other
             # project too: no projects are allowed in these owned fallback homes.
             for base in (state, home / ".local" / "state",
-                         temporary / "hanig-swarm-state"):
-                projects = base / "hanig-swarm" / "projects"
+                         temporary / "brood-swarm-state"):
+                projects = base / "brood-swarm" / "projects"
                 watched = {projects / name for name in names}
                 self.assertFalse(any(path.exists() for path in watched),
                                  "test fixtures created real state-home projects")
@@ -156,10 +156,10 @@ raise SystemExit(not result.wasSuccessful())
                 self.assertNotEqual(Path(env["HOME"]), caller_home)
                 self.assertNotEqual(Path(env["XDG_STATE_HOME"]), caller_state)
                 allowed_listings.update(
-                    base / "hanig-swarm" / "projects" for base in (
+                    base / "brood-swarm" / "projects" for base in (
                         Path(env["XDG_STATE_HOME"]),
                         Path(env["HOME"]) / ".local" / "state",
-                        Path(env["TMPDIR"]) / "hanig-swarm-state"))
+                        Path(env["TMPDIR"]) / "brood-swarm-state"))
                 program = command[2]
                 if mode[0] == "leak":
                     # Mutation: restore the report fixture's original shared
@@ -176,7 +176,7 @@ raise SystemExit(not result.wasSuccessful())
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if mode[0] == "concurrent":
                     for name in names | {"unrelated"}:
-                        (caller_state / "hanig-swarm" / "projects" / name).mkdir()
+                        (caller_state / "brood-swarm" / "projects" / name).mkdir()
                 return result
 
             def owned_listing(path):
@@ -191,7 +191,7 @@ raise SystemExit(not result.wasSuccessful())
                 # Establish the exact names using the actual fixtures, then
                 # pre-create stale projects before invoking the guard again.
                 self.test_dispatch_and_report_fixtures_leave_real_state_home_unchanged()
-                projects = caller_state / "hanig-swarm" / "projects"
+                projects = caller_state / "brood-swarm" / "projects"
                 for name in observed[0]:
                     (projects / name).mkdir(parents=True)
                 self.test_dispatch_and_report_fixtures_leave_real_state_home_unchanged()

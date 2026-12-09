@@ -229,7 +229,7 @@ class SlurmHost(unittest.TestCase):
                 for x in path.read_text().splitlines()] if path.exists() else []
 
     def stage_base(self):
-        return self.state / "hanig-review-gate" / "slurm-seats"
+        return self.state / "brood-review-gate" / "slurm-seats"
 
     def assert_cleaned(self, cancelled):
         self.assertEqual(list(self.stage_base().iterdir()) if self.stage_base().exists() else [], [],
@@ -376,7 +376,7 @@ class TestSlurmExecution(SlurmHost):
         self.assertTrue(sub["stdin_exists"])
         self.assert_cleaned([result["slurm_job_id"]])
         with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative/state"}):
-            self.assertEqual(SL.stage_root(), self.home / ".local/state/hanig-review-gate/slurm-seats")
+            self.assertEqual(SL.stage_root(), self.home / ".local/state/brood-review-gate/slurm-seats")
         with mock.patch.dict(os.environ, {"HANIG_REVIEW_SLURM_STAGE_DIR": str(self.home / "s")}):
             self.assertEqual(SL.stage_root(), self.home / "s")
 
@@ -635,7 +635,7 @@ class TestPlanSlurmReceipts(SlurmHost):
             self.assertEqual([(u["route"], u["slurm_job_id"]) for u in usages],
                              [("cli_slurm", i) for i in ids])
         self.assertEqual(sorted(self.log("scancel.log")), sorted(sum(jobs.values(), [])))
-        self.assertEqual(list((state / "hanig-review-gate" / "slurm-seats").iterdir()), [])
+        self.assertEqual(list((state / "brood-review-gate" / "slurm-seats").iterdir()), [])
 
     def test_plan_job_ids_come_from_usage_or_a_failed_turns_error(self):
         ids = R._cli.plan_slurm_job_ids

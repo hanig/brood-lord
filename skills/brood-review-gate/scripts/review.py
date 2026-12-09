@@ -203,7 +203,7 @@ PLANNING_CHARS = 100_000
 # so. Sized for the answer AFTER the thinking.
 DEFAULT_MAX_OUTPUT_TOKENS = 64_000
 
-JOURNAL_DIR = "hanig-review-gate"
+JOURNAL_DIR = "brood-review-gate"  # legacy hanig-review-gate: _ledger.gate_state_dir
 JOURNAL_CHILD_ARG = "--_append-review-journal"
 JOURNAL_TIMEOUT_SECONDS = 5
 JOURNAL_DIAGNOSTIC_TIMEOUT_SECONDS = 0.25
@@ -441,15 +441,17 @@ def review_journal_path(files=()):
         # its target before _open_directory_chain could refuse it.
         candidates.append(Path(os.path.abspath(os.path.expanduser(xdg))))
     candidates.append(_resolved(Path.home() / ".local" / "state"))
-    candidates.append(_resolved(Path(tempfile.gettempdir()) /
-                                "hanig-review-gate-state"))
+    temporary = Path(tempfile.gettempdir())
+    candidates.append(_resolved(_ledger.prefer_brood_path(
+        temporary / "brood-review-gate-state",
+        temporary / "hanig-review-gate-state")))
     base = next((candidate for candidate in candidates
                  if not any(_inside(candidate, worktree)
                             for worktree in worktrees)), None)
     if base is None:
         raise OSError("no review journal state location is available outside "
                       "the operated Git worktrees")
-    path = base / JOURNAL_DIR / JOURNAL_NAME
+    path = _ledger.gate_state_dir(base) / JOURNAL_NAME
     resolved_path = _resolved(path)
     for worktree in worktrees:
         if _inside(resolved_path, worktree):

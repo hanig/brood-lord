@@ -561,7 +561,7 @@ class TestProbes(unittest.TestCase):
 class TestSnapshotStorage(StateHome):
     def test_snapshot_lives_under_the_state_home_and_is_written_atomically(self):
         path = MF.write_snapshot(self.project, self.snapshot())
-        self.assertEqual(path.parent, self.state / "hanig-review-gate" / "routing")
+        self.assertEqual(path.parent, self.state / "brood-review-gate" / "routing")
         self.assertEqual(json.loads(path.read_text())["project_key"],
                          MF.project_key(self.project))
         self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
@@ -1256,7 +1256,7 @@ class TestResolveEndToEnd(StateHome):
         report, probe = self.run_resolver("--dry-run")
         self.assertIsNone(report["snapshot"])
         self.assertFalse(probe.called)
-        self.assertFalse((self.state / "hanig-review-gate").exists())
+        self.assertFalse((self.state / "brood-review-gate").exists())
 
     def exit_code(self, **patches):
         argv = ["resolve_models.py", "--project", str(self.project)]

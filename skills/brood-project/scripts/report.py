@@ -1506,7 +1506,7 @@ def tracker_sources(project, state_dir):
     if (root / 'tickets.json').is_file():
         return {'draft': root / 'tickets.json', 'plan': root / 'plan.json',
                 'state_dir': state_dir}
-    return {'binding': root / '.hanig' / 'linear-binding.json'}
+    return {'binding': TA.default_binding(root)}
 
 
 def main(argv=None):
