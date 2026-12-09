@@ -1,17 +1,13 @@
 """No test may create a symlink that points at, or lives at, a real host root.
 
-A test that links a fixture to "/" or to the operator's home turns any later
-mutation check of a no-follow deletion guard into deletion of real host
-files (2026-12-08). Every test symlink must target a sentinel inside the
-test's own temporary directory.
-
-This scans every tests/test_*.py with ``ast``: each ``os.symlink(src, dst)``
-and ``<expr>.symlink_to(target)`` call is refused when its target or its link
-location is, or is built from, a host root, a system directory or the home
-directory. A bare name is followed to the value it holds at the call (a
-reassignment replaces it; branches and loops keep every value they may
-leave), else to every value the enclosing functions and module assign it.
-An f-string is judged by its leading literal and formatted expressions.
+Linking a fixture to "/" or home turns a later mutation check of a no-follow
+deletion guard into deletion of real host files (2026-12-08). An ``ast`` scan
+of tests/test_*.py refuses each ``os.symlink(src, dst)`` and
+``<expr>.symlink_to(target)`` whose target or location is, or is built from,
+a host root, system directory or home. A bare name is followed to its value
+at the call (branches and loops keep every value), else to every value its
+enclosing scopes assign. An f-string is judged by its leading literal and
+formatted expressions.
 """
 import ast
 import unittest
@@ -19,13 +15,11 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 
-# A string literal naming one of these, or any path below it, is a real host
-# location, never a test sentinel.
+# A literal naming one of these, or a path below it, is a real host location.
 BANNED_PREFIXES = ("/Applications", "/System", "/Library", "/Users", "/etc",
                    "/usr", "/opt", "/home", "/root", "/Volumes", "/lib",
                    "/dev", "/proc", "/sys", "/boot", "/var/log")
-# A test may link to a single read-only executable below these (a fake PATH
-# entry such as /bin/sh) but never create a link anywhere below them.
+# A test may link to one executable below these (/bin/sh), never create one.
 LINK_BANNED_PREFIXES = ("/bin", "/sbin", "/var", "/tmp", "/private")
 # Never linked to as a whole, nor created as a link.
 BANNED_EXACT = ("/", "/bin", "/sbin", "/var", "/private", "/tmp",
@@ -80,14 +74,35 @@ def _walk(node):
         stack.extend(ast.iter_child_nodes(sub))
 
 
+def _const_str(node):
+    """A str constant, folding constant '+' ('/us' + 'r'), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_str(node.left), _const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+ENV_READERS = ("os.environ.get", "environ.get", "os.getenv", "getenv")
+
+
 def _danger(node, role="target"):
     """A reason the expression itself reaches a host root, or None."""
     for sub in _walk(node):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            if _dangerous_literal(sub.value, role):
-                return "host path literal %r" % sub.value
-            if sub.value in BANNED_ENV:
-                return "environment %s" % sub.value
+        text = _const_str(sub)
+        if text is not None and _dangerous_literal(text, role):
+            return "host path literal %r" % text
+        key = None
+        if isinstance(sub, ast.Subscript) and _dotted(sub.value) in (
+                "os.environ", "environ"):
+            key = _const_str(sub.slice)
+        elif isinstance(sub, ast.Call) and sub.args and \
+                _dotted(sub.func) in ENV_READERS:
+            key = _const_str(sub.args[0])
+        if key in BANNED_ENV:
+            return "environment %s" % key
         if isinstance(sub, ast.Attribute):
             if _dotted(sub) in BANNED_DOTTED:
                 return _dotted(sub)
@@ -311,10 +326,9 @@ def dangerous_symlinks(source, filename="<snippet>"):
     return scan.findings
 
 
-# (file, literal): a dangling link whose resolved path must look like another
-# user's home venv, because the code under test classifies exactly that
-# shape. Nothing deletes through it. Each entry must still be found
-# (test_every_exemption_is_still_needed), so a stale one fails.
+# (file, literal): a dangling link shaped like another user's home venv,
+# which the code under test classifies; nothing deletes through it. A stale
+# entry fails test_every_exemption_is_still_needed.
 KNOWN_DANGLING_HOST_LINKS = (
     ("test_dedicated_env_plan.py", "/home/alice/.venv"),
 )
@@ -386,6 +400,8 @@ class TestCheckerRejectsHostRoots(unittest.TestCase):
         'os.symlink(os.environ["HOME"], dst)',
         'os.symlink(os.environ.get("HOME"), dst)',
         'os.symlink(os.getenv("HOME"), dst)',
+        'os.symlink(os.environ["HO" + "ME"], dst)',
+        "os.symlink('/us' + 'r', dst)",
         'os.symlink(os.sep, dst)',
         'os.symlink(Path(tmp).anchor, dst)',
         'os.symlink(str(self.outside), "/usr/local/bin/x")',
@@ -438,6 +454,7 @@ class TestCheckerRejectsHostRoots(unittest.TestCase):
         'os.symlink("target", self.root / "link")',
         'def f():\n    target = self.tmp / "t"\n    os.symlink(target, dst)',
         'os.readlink("/")',
+        "os.symlink(self.tmp / 'HOME', self.tmp / 'link')",
         'path.is_symlink()',
         # An f-string's "/" separators are not paths.
         'os.symlink(f"{self.tmp}/{name}", dst)',

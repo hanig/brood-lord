@@ -5,62 +5,40 @@ Usage: cleanup_project.py [PROJECT] [--state-dir DIR] [--root RUNS]
                           [--apply] [--full] [--prune-worktrees]
                           [--force-terminal] [--json]
 
-Dry run by default: nothing is deleted without --apply. Every refusal fails
-closed, before any deletion:
+Dry run unless --apply. Every refusal fails closed, before any deletion:
 
-  exit 2  a path resolves inside an operated Git worktree or a promote_to
-          destination, the state and run roots overlap, --state-dir, --root,
-          a default project/state/run directory or lease.lock is a symlink
-          (CLEANUP_REFUSED_PATH_POLICY); a cleanup root or target is, or
-          contains, a forbidden container (/, /Users, /tmp, /private, home
-          and its ancestors, the shared state bases and their family and
-          projects directories, the temporary directory or the project
-          itself; a project directory below one stays valid), or is,
-          contains or lies inside a forbidden subtree (/Applications,
-          /System, /Library, /usr, /etc, /opt, /bin, /sbin, /lib, /dev,
-          /proc, /sys, /boot, /Users/Shared)
-          (CLEANUP_REFUSED_FORBIDDEN_ROOT); or plan.json /
-          swarm-state.json exists but cannot be read. Unreadable state is
-          never deleted.
-  exit 1  a state dir or run root has files but no swarm-state.json with a
-          units object (CLEANUP_REFUSED_NO_COORDINATOR_STATE; always required
-          for --full with explicit paths), a unit is not terminal (any LIVE
-          state, NOT STARTED, an unknown
-          state, or INCOMPLETE / NEEDS_HUMAN without --force-terminal), the
-          coordinator lease is held, --full would remove a retained code
-          worktree, a promote_to destination, an unrecorded unit's runs or
-          an undrained tracker outbox, or an applied deletion failed
-          part-way.
+  exit 2  CLEANUP_REFUSED_PATH_POLICY: a path is inside an operated Git
+          worktree or promote_to destination, state and run roots overlap,
+          or --state-dir, --root, a default directory or lease.lock is a
+          symlink. CLEANUP_REFUSED_FORBIDDEN_ROOT: a root or target is or
+          contains a forbidden container (/, /Users, /tmp, /private, home
+          and its ancestors, the shared state bases with their family and
+          projects dirs, the temporary dir, the project), or is, contains or
+          lies in a FORBIDDEN_SUBTREES entry. Or plan.json / swarm-state.json
+          exists but is unreadable (never deleted).
+  exit 1  no swarm-state.json units object (NO_COORDINATOR_STATE), a unit
+          not terminal (LIVE, NOT STARTED, unknown, or INCOMPLETE /
+          NEEDS_HUMAN without --force-terminal), the lease is held, --full
+          would remove a retained worktree, promote_to destination,
+          unrecorded unit's runs or undrained outbox, or a deletion failed.
   exit 0  dry run reported, or every target was removed.
 
 Scopes:
-  default  keep_receipts: inside each runs/<unit>/<attempt> delete every entry
-           except receipt.json (and evidence.md / test-output.txt up to 1 MiB),
-           and delete STATE/cli-runs and STATE/codex-homes. swarm-state.json,
-           the outbox, recovery snapshots, verifier output and retained code
-           worktrees are kept, so report.py can still regenerate the report.
-  --full   remove the whole state dir and run root, then the shared
-           <slug>-<digest> parent if it is left empty. The state dir is
-           emptied except lease.lock under the held flock; the lock is then
-           released, lease.lock unlinked and the dir removed (an open,
-           unlinked lease leaves an NFS .nfs* file that blocks rmdir). Use
-           only after the final report is published outside both.
+  default  in each runs/<unit>/<attempt> keep only receipt.json (and
+           evidence.md / test-output.txt up to 1 MiB); delete STATE/cli-runs
+           and STATE/codex-homes. State, outbox, snapshots, verifier output
+           and retained worktrees stay, so report.py still regenerates.
+  --full   remove state dir and run root, then their <slug>-<digest> parent
+           if empty. The state dir is emptied but for lease.lock under the
+           held flock, then the lock is released, the lease unlinked and the
+           dir removed (an open unlinked lease leaves an NFS .nfs* file).
+           Use only after the final report is published elsewhere.
 
-Without --state-dir/--root the per-project default is resolved through the
-shared coordinator path policy, and the same <slug>-<digest> directory under
-both brood-swarm/projects and legacy hanig-swarm/projects is cleaned if it
-exists. No other project directory is ever considered.
-
-Deletion never follows a symlink: links are unlinked, never traversed, and
-every entry deleted, recursively, must have a real parent inside the real
-state dir or run root it was chosen from, must be reached from that root
-through no symlinked directory, and must not be a forbidden container or lie
-in a forbidden subtree. --prune-worktrees runs `git worktree prune` (with
---dry-run unless
---apply) in each plan repository and the project checkout; it removes only
-administrative entries whose worktree directory is already gone.
-
-stdlib only, like the rest of the repo.
+By default the same <slug>-<digest> under brood-swarm/projects and legacy
+hanig-swarm/projects is cleaned; no other project directory is considered.
+Deletion never follows a symlink (see _remove). --prune-worktrees runs `git
+worktree prune` (--dry-run unless --apply) in each plan repository and the
+project checkout.
 """
 import argparse
 import errno
@@ -103,6 +81,8 @@ FORBIDDEN_SUBTREES = ("/Applications", "/System", "/Library", "/usr", "/etc",
                       "/opt", "/bin", "/sbin", "/lib", "/dev", "/proc",
                       "/sys", "/boot", "/Users/Shared")
 LEASE = "lease.lock"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_DIR = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW
 
 
 class Refusal(Exception):
@@ -226,8 +206,8 @@ def _lease_free(state_dir):
         raise Refusal("CLEANUP_REFUSED_PATH_POLICY",
                       "refusing symlinked lease %s" % path, 2)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-                     | getattr(os, "O_NOFOLLOW", 0))
+        # Writable: NFS flock(LOCK_EX) on a read-only fd fails with EBADF.
+        fd = os.open(path, os.O_RDWR | _NOFOLLOW)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -350,16 +330,34 @@ def _linked_parent(path, boundary):
     return None
 
 
+def _open_parent(path, boundary):
+    """(fd on path's parent, name), walked down from boundary one O_NOFOLLOW
+    component at a time, so a parent swapped for a link is never crossed."""
+    if os.path.abspath(path) == boundary:
+        start, parts = os.path.dirname(boundary), [os.path.basename(boundary)]
+    else:
+        start, parts = boundary, path[len(boundary):].lstrip(os.sep).split(
+            os.sep)
+    fd = os.open(start, _DIR)
+    try:
+        for part in parts[:-1]:
+            fd, old = os.open(part, _DIR, dir_fd=fd), fd
+            os.close(old)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
 def _remove(path, boundary_root, errors, skip_names=(), forbidden=None):
     """Delete path bottom-up inside boundary_root; never follow a symlink.
 
-    Every step, recursive children included, re-checks that the entry's real
-    parent lies inside the real boundary_root (or that the entry is that root
-    itself and not a link), that no directory between boundary_root and the
-    entry is a symlink, that the entry is not a forbidden container and that
-    it is not in a forbidden subtree. A symlink is unlinked, never listed.
-    Direct children named in skip_names are left in place, and then the
-    directory itself is kept.
+    Each step, children included, re-checks the entry's real parent is in
+    the real boundary_root (or it is that root, not a link), no directory on
+    its spelled path below boundary_root is a link, and it is not forbidden;
+    it is then removed relative to a parent fd from _open_parent. Links are
+    unlinked, never listed. Direct children in skip_names, and so the
+    directory, are kept.
     """
     if forbidden is None:
         forbidden = _forbidden_roots()
@@ -399,19 +397,22 @@ def _remove(path, boundary_root, errors, skip_names=(), forbidden=None):
         if real in forbidden.containers or forbidden.subtree(real):
             errors.append("%s: forbidden root; refusing to delete" % path)
             return 0
-    if is_link:
-        try:
-            os.unlink(path)
-        except OSError as exc:
-            errors.append("%s: %s" % (path, exc))
+    try:
+        pfd, leaf = _open_parent(path, boundary)
+    except OSError as exc:
+        errors.append("%s: %s" % (path, exc))
         return 0
-    if stat.S_ISDIR(st.st_mode):
-        freed = 0
+    freed = 0
+    try:
+        st = os.lstat(leaf, dir_fd=pfd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.unlink(leaf, dir_fd=pfd)
+            return st.st_size if stat.S_ISREG(st.st_mode) else 0
+        dfd = os.open(leaf, _DIR, dir_fd=pfd)
         try:
-            names = sorted(os.listdir(path))
-        except OSError as exc:
-            errors.append("%s: %s" % (path, exc))
-            return 0
+            names = sorted(os.listdir(dfd))
+        finally:
+            os.close(dfd)
         kept = False
         for name in names:
             if name in skip_names:
@@ -419,19 +420,13 @@ def _remove(path, boundary_root, errors, skip_names=(), forbidden=None):
                 continue
             freed += _remove(os.path.join(path, name), boundary, errors,
                              forbidden=forbidden)
-        if kept:
-            return freed
-        try:
-            os.rmdir(path)
-        except OSError as exc:
-            errors.append("%s: %s" % (path, exc))
-        return freed
-    try:
-        os.unlink(path)
+        if not kept:
+            os.rmdir(leaf, dir_fd=pfd)
     except OSError as exc:
         errors.append("%s: %s" % (path, exc))
-        return 0
-    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+    finally:
+        os.close(pfd)
+    return freed
 
 
 def _protected_paths(plan, project):
@@ -677,9 +672,7 @@ def _run(report, locks, project, state_dir, root, apply, full,
     protected = sorted(set(worktrees) | set(promoted))
     for sd, rr in locations:
         for path in (sd, rr):
-            # A cleanup root inside a protected path refuses outright; a
-            # protected path inside a cleanup root is kept (default) or
-            # refuses (--full) below.
+            # Root inside a protected path: refuse. The reverse: see below.
             hit = [p for p in protected if _within(path, p)]
             if hit:
                 raise Refusal("CLEANUP_REFUSED_PATH_POLICY",

@@ -1,8 +1,7 @@
 """End-of-project cleanup: dry run by default, fail closed, never escape.
 
-Each test builds a project whose coordinator state lives at the real
-per-project default (under the module's isolated XDG_STATE_HOME), runs the
-cleanup through its public entry points, and inspects the filesystem it left.
+State lives at the real per-project default under the module's isolated
+XDG_STATE_HOME; tests drive public entry points and inspect the result.
 """
 import contextlib
 import fcntl
@@ -317,9 +316,7 @@ class TestRefusals(Base):
 class TestFullRemoval(Base):
     def test_full_removes_state_runs_and_empty_project_dir(self):
         self.finished()
-        # Every link target in this module is a sentinel inside the test's
-        # own temporary directory. A link to "/" here once turned a mutation
-        # check of the no-follow rule into deletion of real host files.
+        # Link targets are sentinels in the test's temporary directory only.
         sentinel = _write(self.tmp / "sentinel" / "keep.txt", "keep")
         os.symlink(str(sentinel.parent), str(self.state / "a-link"))
         code, rep = self.run_cli("--apply", "--full")
@@ -538,8 +535,7 @@ class TestForbiddenRoots(Base):
         victim = _write(boundary / "sys" / "deep" / "file", "keep")
         other = _write(boundary / "plain" / "file", "gone")
         subtree = str(boundary / "sys")
-        # A boundary containing or inside a subtree refuses before touching
-        # anything.
+        # A boundary containing or inside a subtree refuses up front.
         for root in (boundary, victim.parent):
             errors = []
             CL._remove(str(root), str(root), errors,
@@ -693,6 +689,24 @@ class TestRemoveBoundary(Base):
         self.assertEqual(_tree(self.outside),
                          ["precious.txt", "sub", "sub/deep.txt"])
 
+    def test_parent_swapped_for_a_link_mid_call_is_not_crossed(self):
+        victim = _write(self.outside / "victim", "keep")
+        _write(self.boundary / "d" / "victim", "x")
+        real = CL._linked_parent
+
+        def swap(path, boundary):
+            found = real(path, boundary)
+            os.rename(str(self.boundary / "d"), str(self.boundary / "old"))
+            os.symlink(str(self.outside), str(self.boundary / "d"))
+            return found
+
+        errors = []
+        with mock.patch.object(CL, "_linked_parent", side_effect=swap):
+            CL._remove(str(self.boundary / "d" / "victim"),
+                       str(self.boundary), errors)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertTrue(errors)
+
     def test_skip_names_keeps_the_entry_and_its_directory(self):
         _write(self.boundary / "lease.lock", "")
         _write(self.boundary / "gone" / "x", "x")
@@ -809,11 +823,17 @@ class TestFullLeaseOrdering(Base):
         with mock.patch.object(CL, "_release", side_effect=release):
             code, rep = self.run_cli("--apply", "--full")
         self.assertEqual((code, rep["status"]), (0, "CLEANED"), rep)
-        # The lock was held while everything else in the state dir went,
-        # and the lease file was still present when it was released.
+        # Lock held while the rest went; lease still present at release.
         self.assertEqual(seen, [(True, ["lease.lock"]),
                                 (False, ["lease.lock"])])
         self.assertFalse(self.home.exists())
+
+    def test_lease_is_opened_writable_for_nfs_flock(self):
+        _write(self.state / "lease.lock", "")
+        fd = CL._lease_free(str(self.state))
+        self.addCleanup(os.close, fd)
+        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE,
+                         os.O_RDWR)
 
     def test_lease_held_by_cleanup_while_contents_are_removed(self):
         self.finished({"a": "DONE"})
