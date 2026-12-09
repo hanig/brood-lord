@@ -55,13 +55,33 @@ def change_identity(target="origin/main", plan_name=None, unit=None, facade=None
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
+def gate_state_dir(base):
+    """BASE/brood-review-gate, or BASE/hanig-review-gate when only it exists.
+
+    Every review-gate state reader selects at this one level, so the journal,
+    round ledger, Slurm seats and routing snapshots never split across
+    spellings; nothing is moved. lexists leaves a symlink for the caller to
+    refuse rather than skipping past it.
+    """
+    return prefer_brood_path(Path(base) / "brood-review-gate",
+                             Path(base) / "hanig-review-gate")
+
+
+def prefer_brood_path(new_path, legacy_path):
+    """The brood- path unless only its legacy hanig- spelling exists on disk."""
+    new_path, legacy_path = Path(new_path), Path(legacy_path)
+    if not os.path.lexists(str(new_path)) and os.path.lexists(str(legacy_path)):
+        return legacy_path
+    return new_path
+
+
 def round_ledger_root():
     """Enforcing state has one location and no audit-journal fallback."""
     configured = os.environ.get("XDG_STATE_HOME")
     base = Path(configured) if configured else Path.home() / ".local" / "state"
     if not base.is_absolute():
         raise ValueError("round ledger requires an absolute XDG_STATE_HOME or HOME")
-    return (base / "hanig-review-gate" / "rounds").resolve()
+    return (gate_state_dir(base) / "rounds").resolve()
 
 
 def round_marker_name(cycle, number):

@@ -167,11 +167,13 @@ def write_json(path, data):
 
 
 def state_dir():
-    # Live state keeps its hanig- spelling across the brood- skill rename, like
-    # every other authored skill's state directory.
-    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
-        "~/.local/state")
-    path = Path(base) / "hanig-conclave"
+    # New state is brood-conclave; an existing legacy hanig-conclave directory
+    # keeps being used (never moved) while no brood-conclave exists.
+    base = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
+        "~/.local/state"))
+    path = base / "brood-conclave"
+    if not os.path.lexists(path) and os.path.lexists(base / "hanig-conclave"):
+        path = base / "hanig-conclave"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

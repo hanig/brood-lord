@@ -537,7 +537,7 @@ class LorRoute(unittest.TestCase):
                 self.assertNotIn("--if-idle", calls[-1])
                 self.assertIn("lor web search", (tmp / "task.md").read_text())
                 self.assertEqual(json.loads(
-                    (tmp / "state" / "hanig-conclave" / "lor_ids.json")
+                    (tmp / "state" / "brood-conclave" / "lor_ids.json")
                     .read_text()), {"anthropic/claude-opus-5.5":
                                     "anthropic/claude-opus-5-5"})
                 meta = json.loads((tmp / "board" / "r0" / "work" /
@@ -558,7 +558,7 @@ class LorRoute(unittest.TestCase):
             fake = tmp / "bin" / "lor"
             fake.write_text(FAKE_LOR)
             fake.chmod(0o755)
-            state = tmp / "state" / "hanig-conclave"
+            state = tmp / "state" / "brood-conclave"
             state.mkdir(parents=True)
             # Cached roster with only non-lor harness to prove --lor synthesizes
             # lor and never falls back to claude/pi.
@@ -661,12 +661,11 @@ class StateDir(unittest.TestCase):
         self.addCleanup(restore)
         self.addCleanup(self.tmp.cleanup)
 
-    def test_live_state_keeps_its_legacy_name(self):
-        # Rename convention: skills are brood-*, live state stays hanig-*,
-        # so a cached roster, doctor result and lor ids survive the rename.
-        self.assertEqual(C.state_dir(), self.base / "hanig-conclave")
-        self.assertTrue((self.base / "hanig-conclave").is_dir())
-        self.assertFalse((self.base / "brood-conclave").exists())
+    def test_fresh_state_uses_brood_name(self):
+        # Legacy hanig-conclave fallback: tests/test_brood_state_dirs.py.
+        self.assertEqual(C.state_dir(), self.base / "brood-conclave")
+        self.assertTrue((self.base / "brood-conclave").is_dir())
+        self.assertFalse((self.base / "hanig-conclave").exists())
 
 
 class AllowRules(unittest.TestCase):

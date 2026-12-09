@@ -293,7 +293,10 @@ def run_sandbox(module_path, module_name, timeout=REVIEW_TIMEOUT):
     home, state, tmp = root / "home", root / "state", root / "tmp"
     for path in (home, state, tmp):
         path.mkdir()
-    protected = [home / ".local/state/hanig-review-gate",
+    protected = [home / ".local/state/brood-review-gate",
+                 state / "brood-review-gate",
+                 tmp / "brood-review-gate-state/brood-review-gate",
+                 home / ".local/state/hanig-review-gate",
                  state / "hanig-review-gate",
                  tmp / "hanig-review-gate-state/hanig-review-gate"]
     for namespace in protected:

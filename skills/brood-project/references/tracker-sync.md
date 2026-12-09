@@ -17,7 +17,7 @@ session, never on the shared login-node coordinator. <!-- declaration: tracker.c
 The owner sees the project, every issue title, and the count before one named
 approval. No project or issue may be created while approval remains required. <!-- declaration: tracker.approval -->
 
-After approval, run `linear_sync.py file --draft tickets.json`; use `--preview` to run checks without writes and `replay OPERATION_ID --draft tickets.json` after a crash. The binding file is `.hanig/linear-binding.json` beside the draft. <!-- declaration: tracker.apply -->
+After approval, run `linear_sync.py file --draft tickets.json`; use `--preview` to run checks without writes and `replay OPERATION_ID --draft tickets.json` after a crash. The binding file is `.brood/linear-binding.json` beside the draft (an existing legacy `.hanig/linear-binding.json` is used when no `.brood/` binding exists). <!-- declaration: tracker.apply -->
 
 The digest covers project name, slug, summary, description, team and repository, plus each unit, title, body and `blocked_by`. Progress identifiers, URLs and read-back do not change it. Old approvals without a digest need one re-approval. <!-- declaration: tracker.approval -->
 
@@ -62,7 +62,7 @@ Receipts record read-back at a time, not present synchronization. Already-receip
 
 ## Read-only audit <!-- declaration: tracker.check -->
 
-`linear_sync.py bind --project ID --repository OWNER/REPO` writes `.hanig/linear-binding.json` in the repository root. Multi-team projects are ambiguous and refused. Names are descriptive; identity comparisons use exact ids. Legacy drafts resolve their exact team key or name from the project's teams, and obtain workspace identity from the viewer when the draft lacks it. <!-- declaration: tracker.check -->
+`linear_sync.py bind --project ID --repository OWNER/REPO` writes `.brood/linear-binding.json` (or an existing legacy `.hanig/` binding) in the repository root. Multi-team projects are ambiguous and refused. Names are descriptive; identity comparisons use exact ids. Legacy drafts resolve their exact team key or name from the project's teams, and obtain workspace identity from the viewer when the draft lacks it. <!-- declaration: tracker.check -->
 
 Run `linear_sync.py audit --binding .hanig/linear-binding.json --out audit.json`, or `audit --draft tickets.json --plan plan.json --state-dir DIR --out audit.json`, then quote `linear_sync.py section --audit audit.json` with the same source arguments. <!-- declaration: tracker.check -->
 
@@ -80,6 +80,6 @@ Request accounting uses `coverage.requests`, which counts transport calls includ
 
 An operation records each touched issue's before and desired values before writing. A new issue's server-assigned identifier fills a recorded template bound to its derived ID. Marked counterparts retain their prose, operation and approver and gain `swarm-deps-by`; marked counterparts outside the project refuse. Every trailer precedes relation changes. Read-back checks the full edge sets and repeats the graph cycle check; drift is reported without undo. Exits: 0 confirmed, 3 incomplete or divergent, 2 pre-mutation refusal/configuration error. <!-- declaration: tracker.apply -->
 
-Records live at `~/.local/state/hanig-swarm/linear-ops/WORKSPACE/PROJECT/OPERATION.json`, with an append-only fsynced `.progress.jsonl`. `HANIG_LINEAR_OPS_DIR` relocates the record root for testing or another external state directory; a Git worktree location refuses. `issue replay OPERATION --binding FILE` verifies the specification digest, then only verifies a confirmed operation, or resumes an incomplete one where live managed values still match before or desired. Deleted confirmed issues are never recreated. A fresh `new` invocation is a new operation; recovery uses the printed operation ID. <!-- declaration: tracker.apply -->
+Records live at `~/.local/state/brood-swarm/linear-ops/WORKSPACE/PROJECT/OPERATION.json` (legacy `hanig-swarm/linear-ops` when only it exists), with an append-only fsynced `.progress.jsonl`. `HANIG_LINEAR_OPS_DIR` relocates the record root for testing or another external state directory; a Git worktree location refuses. `issue replay OPERATION --binding FILE` verifies the specification digest, then only verifies a confirmed operation, or resumes an incomplete one where live managed values still match before or desired. Deleted confirmed issues are never recreated. A fresh `new` invocation is a new operation; recovery uses the printed operation ID. <!-- declaration: tracker.apply -->
 
 The audit's `declared_edges` check needs no local record; `op_incomplete` additionally names local unconfirmed operations and their replay command. Local record and journal changes invalidate an earlier audit section. Issue writes share drain's project lock on this host. Two hosts can still close a cycle concurrently; post-write checking and the audit report that race. A refusal during the locked graph read can leave the shared lock file, but no operation record or remote write. <!-- declaration: tracker.apply -->

@@ -1164,7 +1164,7 @@ class TestRangeDivergence(unittest.TestCase):
                 "    case.setUp()",
                 "    result = case.range_cli('HEAD~1..HEAD')",
                 "    state = Path(os.environ['XDG_STATE_HOME'])",
-                "    records = [json.loads(p.read_text()) for p in state.glob('hanig-review-gate/review-rounds/*/record.jsonl')]",
+                "    records = [json.loads(p.read_text()) for p in state.glob('brood-review-gate/review-rounds/*/record.jsonl')]",
                 "    print(json.dumps({'code': result.returncode, 'stderr': result.stderr, 'records': records}))",
                 "finally:",
                 "    case.doCleanups()",

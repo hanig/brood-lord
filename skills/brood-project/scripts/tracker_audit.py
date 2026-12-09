@@ -13,13 +13,30 @@ VERDICTS = {'CLEAN', 'DRIFT', 'UNKNOWN'}
 STATE_SOURCES = ('swarm-state.json', 'outbox.jsonl', 'outbox-receipts.jsonl')
 
 
+def prefer_brood_path(new_path, legacy_path):
+    """The brood- path unless only its legacy hanig- spelling exists on disk."""
+    new_path, legacy_path = Path(new_path), Path(legacy_path)
+    if not os.path.lexists(new_path) and os.path.lexists(legacy_path):
+        return legacy_path
+    return new_path
+
+
+def default_binding(root):
+    """ROOT/.brood/linear-binding.json, or an existing legacy .hanig/ binding."""
+    root = Path(root)
+    return prefer_brood_path(root / '.brood/linear-binding.json',
+                             root / '.hanig/linear-binding.json')
+
+
 def operation_directory(workspace, project):
     if any(not isinstance(v, str) or not re.fullmatch('[A-Za-z0-9-]+', v)
            for v in (workspace, project)):
         raise ValueError('invalid operation workspace or project id')
     primary = os.environ.get('BROOD_LINEAR_OPS_DIR')  # rename shim: BROOD_ wins when non-blank
-    root = Path(primary if (primary or '').strip() else os.environ.get(
-        'HANIG_LINEAR_OPS_DIR', str(Path.home() / '.local/state/hanig-swarm/linear-ops')))
+    legacy = os.environ.get('HANIG_LINEAR_OPS_DIR')
+    root = Path(primary if (primary or '').strip() else legacy if legacy is not None
+                else prefer_brood_path(Path.home() / '.local/state/brood-swarm/linear-ops',
+                                       Path.home() / '.local/state/hanig-swarm/linear-ops'))
     return root / workspace / project
 
 

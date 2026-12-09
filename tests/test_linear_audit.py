@@ -986,7 +986,7 @@ class TestAudit(AuditCase):
             os.chdir(str(self.root))
             (self.root / '.git').mkdir()
             self.assertEqual(self.cli('bind', '--project', 'project', '--repository', 'owner/repo'), 0)
-            bound = json.loads((self.root / '.hanig/linear-binding.json').read_text())
+            bound = json.loads((self.root / '.brood/linear-binding.json').read_text())
             self.assertEqual(bound['team']['id'], 'team')
         finally:
             os.chdir(old)
@@ -1040,7 +1040,7 @@ class TestAudit(AuditCase):
                     self.assertEqual(self.cli(*args), result.returncode)
                 self.assertEqual(self.stdout, result.stdout)
                 self.assertEqual(self.stderr_raw, result.stderr)
-        self.assertFalse((self.root / '.hanig/linear-binding.json').exists())
+        self.assertFalse((self.root / '.brood/linear-binding.json').exists())
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(API, 'load_key') as load:
             self.assertEqual(self.cli(*commands[-1]), 0)
             self.assertIn('Linear consistent', self.stdout)

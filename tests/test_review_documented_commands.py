@@ -136,7 +136,7 @@ class TestDocumentedReviewCommands(unittest.TestCase):
             with self.assertRaises(SystemExit) as stopped:
                 guarded_main(review.main)
         markers = [json.loads(p.read_text()) for p in state.glob(
-            'hanig-review-gate/rounds/*/*.json')]
+            'brood-review-gate/rounds/*/*.json')]
         return stopped.exception.code, err.getvalue(), calls, markers
 
     def test_every_documented_command_parses_and_derives_identity(self):

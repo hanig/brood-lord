@@ -272,8 +272,8 @@ so the command matches the rule's prefix.
 - `templates/`: the round-0, cross-examination, devil's-advocate and
   ratification prompts
 - `scripts/audit.py`, `templates/audit_*.md`: code-audit mode
-- state: `${XDG_STATE_HOME:-~/.local/state}/hanig-conclave/` (`roster.json`,
-  `doctor.json`, `lor_ids.json`; live state keeps its `hanig-` name)
+- state: `${XDG_STATE_HOME:-~/.local/state}/brood-conclave/` (`roster.json`,
+  `doctor.json`, `lor_ids.json`), falling back to legacy `hanig-conclave/`
 - board: `brief.md`, `board.json`, `roster.json`, `r<k>/` (posts, meta,
   packets, logs, labels), `r<k>-cruxes.json`, `statement.md`, `votes/p<n>/`,
   `transcript.md`

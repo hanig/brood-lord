@@ -593,7 +593,7 @@ class TestMergeUnit(unittest.TestCase):
         command = shlex.split(line)
         self.assertEqual(command, [sys.executable,
                                   str(SCRIPTS.parents[1] / 'brood-project/scripts/linear_sync.py'), 'drain',
-                                  '--binding', str(self.plan_path.parent / '.hanig/linear-binding.json'),
+                                  '--binding', str(self.plan_path.parent / '.brood/linear-binding.json'),
                                   '--state-dir', str(self.state_dir)])
         # The compatibility receipt remains usable after external confirmation.
         command = [sys.executable, str(SCRIPTS / 'swarm.py'), 'outbox',

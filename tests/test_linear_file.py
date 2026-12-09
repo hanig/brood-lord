@@ -930,7 +930,7 @@ class FileCase(IssueCase):
         before = len(self.fake.mutations)
         self.assertEqual(self.file(), 0, self.stdout + self.stderr)
         self.assertEqual(len(self.fake.mutations), before)
-        self.assertTrue((self.root / '.hanig/linear-binding.json').exists())
+        self.assertTrue((self.root / '.brood/linear-binding.json').exists())
         self.assertEqual(self.replay_file(), 0, self.stdout + self.stderr)
 
     def test_02_crash_after_each_step_and_after_each_mutation(self):
@@ -1583,7 +1583,7 @@ class FileCase(IssueCase):
         iid = '12345678-1234-1234-1234-123456789abc'
         self.fake.add(iid, project='external')['identifier'] = 'ARC-99'
         self.fake.edge(iid, ids['u1'])
-        binding = self.root / '.hanig/linear-binding.json'
+        binding = self.root / '.brood/linear-binding.json'
         identifier = self.fake.issues[ids['u1']]['identifier']
         for _ in range(2):
             self.assertEqual(self.cli('issue', 'edit', identifier, '--binding', str(binding),
