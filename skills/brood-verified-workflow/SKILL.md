@@ -169,6 +169,45 @@ contract and every receipt, and carries weaker assurance — criteria chosen aft
 seeing results are not the same as criteria declared before. Use it to document
 history, never to claim a run was validated.
 
+## Promoted provenance (opt-in)
+
+A run whose results are promoted (phase findings, checkpoints, benchmark
+tables) declares `init --promoted --phase-id ID --script PATH`. The lock is
+persisted in `contract.json` and digested, so `submit`, `record` and `check`
+enforce it without flags, and it cannot be dropped to downgrade the contract.
+Every breach is exit `4` `CONTRACT_VIOLATED`, never a pass.
+
+```bash
+python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
+  --output out/model.ckpt --provenance-output checkpoint=out/model.ckpt \
+  --promoted --phase-id demo-phase --script src/train.py \
+  --provenance-input dataset=data/train.tsv \
+  --expected-bounds '{"n_rows":{"min":5000},"n_folds":{"equals":5}}'
+```
+
+- **Committed driver.** `--script` (and `--wrapper`) must be a regular file
+  inside the repository, tracked at `HEAD` (not a mode-`120000` symlink, not a
+  link out of the repository), byte-identical to `HEAD`, with no tracked file
+  dirty or staged. The command's argv must invoke it. `check` re-hashes it, so
+  an edit after `init` is a violation even if committed.
+- **`--legacy-pinned`** is the narrow escape for an uncommitted driver: it
+  needs both `--script-sha256 <64-hex>` and `--legacy-pin-reason TEXT`, and is
+  recorded as `entrypoint.mode: legacy_pinned`.
+- **Digests without bulk login-node reads.** Files up to 2 MiB are hashed
+  directly. Larger inputs take compute-node `{"role","path","size_bytes",
+  "sha256","source_run_id"}` metadata via `--provenance-input JSON`; larger
+  outputs need `python3 "$C" digest <run-dir>` run at the end of the job (on
+  the compute node), or `check --hash-large` as an explicit opt-in. Sizes
+  are always compared with `stat`.
+- **Observed counts.** The job writes `<run-dir>/observed_counts.json` (or
+  `--observed-counts-file`), a non-empty object of non-negative numbers. It
+  is required, never filled from declared values, and every
+  `--expected-bounds` `min`/`max`/`equals` is enforced against it.
+
+`check` writes the frozen `provenance` block (`provenance_schema_version: 1`)
+into `verification.json`. Contracts declared without `--promoted` are
+unchanged.
+
 ## Cluster notes
 
 Measured 2026-08-25 on all three; `contract.py` passes its suite on each.

@@ -15,6 +15,11 @@ Usage:
     contract.py record <run-dir> --exit-code N     # a run not made via submit
     contract.py check  <run-dir> [--json]
     contract.py calibrate --contract FILE --good DIR --empty DIR --wrong DIR
+    contract.py init <run-dir> --promoted --phase-id ID --script PATH ...
+    contract.py digest <run-dir>   # compute node: hash promoted outputs
+
+`--promoted` (opt-in, provenance.py) locks the committed driver, input and
+output digests and the job's observed counts; any breach is exit 4.
 
 Exit codes from `calibrate`: 0 CALIBRATED, 1 CALIBRATION_FAILED, 2 refused.
 
@@ -548,10 +553,18 @@ DIGESTED_FIELDS = (
 )
 
 
+# Digested only when PRESENT: a contract written before promoted provenance
+# existed keeps the digest it was written with, while deleting these keys from
+# a promoted contract changes the digest and so cannot pass.
+OPTIONAL_DIGESTED_FIELDS = ("promoted", "provenance_contract")
+
+
 def criteria_digest(contract):
     """Stable fingerprint of every field that decides the verdict."""
-    payload = json.dumps({k: (contract or {}).get(k) for k in DIGESTED_FIELDS},
-                         sort_keys=True, default=str)
+    c = contract or {}
+    fields = {k: c.get(k) for k in DIGESTED_FIELDS}
+    fields.update({k: c[k] for k in OPTIONAL_DIGESTED_FIELDS if k in c})
+    payload = json.dumps(fields, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -1125,7 +1138,48 @@ def squeue_active(job_id, declared_at=None, bound_at=None):
 
 # --- commands ---------------------------------------------------------------
 
+def _provenance():
+    """The sibling provenance module, loaded only for promoted contracts.
+
+    By file location under a private name: the skill directory is not on
+    sys.path when contract.py is imported rather than run, and a bare
+    `import provenance` could pick up an unrelated module of that name."""
+    name = "_brood_verified_workflow_provenance"
+    mod = sys.modules.get(name)
+    if mod is None:
+        path = Path(__file__).parent / "provenance.py"
+        mod = type(sys)(name)
+        mod.__file__ = str(path)
+        sys.modules[name] = mod
+        try:
+            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"),
+                 mod.__dict__)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return mod
+
+
+PROMOTED_ONLY = ("phase_id", "script", "wrapper", "argv_json",
+                 "provenance_input", "provenance_inputs", "provenance_output",
+                 "observed_counts_file", "output_digests_file",
+                 "expected_bounds", "legacy_pinned", "script_sha256",
+                 "legacy_pin_reason", "hash_large")
+
+
+def promoted_refusal(msg):
+    print(f"CONTRACT_VIOLATED: {msg}", file=sys.stderr)
+    sys.exit(STATES["CONTRACT_VIOLATED"])
+
+
 def cmd_init(args):
+    if not args.promoted:
+        stray = [k for k in PROMOTED_ONLY if getattr(args, k, None)]
+        if stray:
+            sys.stderr.write("error: --{} appl{} only with --promoted\n".format(
+                ", --".join(k.replace("_", "-") for k in stray),
+                "ies" if len(stray) == 1 else "y"))
+            sys.exit(2)
     run_dir = Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     cpath = run_dir / CONTRACT
@@ -1154,6 +1208,15 @@ def cmd_init(args):
     if not predicates:
         sys.exit("error: a contract with no predicates cannot verify anything; "
                  "pass --output or --predicate")
+
+    provenance_contract = None
+    if args.promoted:
+        P = _provenance()
+        try:
+            provenance_contract = P.build(
+                args, Path(args.cwd or os.getcwd()).resolve(), run_dir)
+        except P.ProvenanceError as e:
+            promoted_refusal(str(e))
 
     contract = {
         "schema_version": SCHEMA_VERSION,
@@ -1208,6 +1271,11 @@ def cmd_init(args):
         # Filled in below, once the fields it covers exist.
         "criteria_digest": None,
     }
+    if provenance_contract is not None:
+        # Persisted, so submit/record/check enforce it without flags, and
+        # digested, so it cannot be dropped to downgrade the contract.
+        contract["promoted"] = True
+        contract["provenance_contract"] = provenance_contract
     contract["criteria_digest"] = criteria_digest(contract)
     cpath.write_text(json.dumps(contract, indent=2) + "\n")
     if contract["retrospective"]:
@@ -1346,6 +1414,14 @@ def cmd_submit(args):
     if shape:
         sys.exit("error: unusable contract: " + "; ".join(shape[:3])
                  + ". Re-declare it with `init --force`.")
+
+    if contract.get("promoted") is True:
+        P = _provenance()
+        pc = contract["provenance_contract"]
+        breaches = P.verify_entrypoint(pc) + P.verify_inputs(pc, False)
+        if breaches:
+            promoted_refusal("refusing to submit a promoted run: "
+                             + "; ".join(breaches))
 
     if not shutil.which("sbatch"):
         sys.exit("error: sbatch not found on PATH. Run this on a node with "
@@ -1501,6 +1577,13 @@ def cmd_record(args):
         sys.exit(f"error: no contract at {run_dir / CONTRACT}. Run `init "
                  f"{run_dir}` first.")
     contract = _load_contract_for_record(run_dir)
+    if contract.get("promoted") is True and isinstance(
+            contract.get("provenance_contract"), dict):
+        # Warn, never refuse: the exit code is honest evidence either way,
+        # and `check` turns the breach into CONTRACT_VIOLATED.
+        for b in _provenance().verify_entrypoint(
+                contract["provenance_contract"]):
+            print(f"WARNING: promoted provenance: {b}", file=sys.stderr)
     attempt = {
         "contract_id": contract.get("contract_id"),
         "attempt": _next_attempt(run_dir),
@@ -1538,6 +1621,8 @@ CONTRACT_TYPES = {
     "schema_version": (int, type(None)),
     "created_at": (str, type(None)),
     "created_at_epoch": (int, float, type(None)),
+    "promoted": (bool,),
+    "provenance_contract": (dict, type(None)),
 }
 
 
@@ -1571,6 +1656,15 @@ def contract_problems(contract):
         for i, rec in enumerate(contract["inputs"]):
             if not isinstance(rec, dict):
                 problems.append(f"input record {i} is not an object")
+    if "promoted" in contract or "provenance_contract" in contract:
+        promoted = contract.get("promoted")
+        pc = contract.get("provenance_contract")
+        if promoted is True and not isinstance(pc, dict):
+            problems.append("'promoted' is true but provenance_contract is "
+                            "missing")
+        elif pc is not None and promoted is not True:
+            problems.append("provenance_contract is present but 'promoted' "
+                            "is not true")
     return problems
 
 
@@ -1586,6 +1680,7 @@ def cmd_check(args):
     arm_watchdog(getattr(args, "watchdog", 600), _timed_out)
     cpath = run_dir / CONTRACT
     if not cpath.exists():
+        disarm_watchdog()
         sys.exit(f"error: no contract at {cpath}. Run `init "
                  f"{cpath.parent}` first.")
     try:
@@ -1615,6 +1710,9 @@ def cmd_check(args):
         write_receipt(run_dir / VERIFICATION, verification)
         print(f"CONTRACT_VIOLATED  ({run_dir})")
         print(f"  - contract unreadable or malformed: {e}")
+        # Every exit disarms: a pending alarm outlives the verdict in any
+        # caller that runs main() in-process.
+        disarm_watchdog()
         sys.exit(STATES["CONTRACT_VIOLATED"])
 
     # Needed by both the scheduler block and the provenance block below.
@@ -1988,6 +2086,24 @@ def cmd_check(args):
                            "criteria were fitted to the result; re-declare "
                            "before the run, or mark it --retrospective")
 
+    # Promoted provenance, last, so nothing after it can restore a pass. The
+    # driver and inputs are always re-verified; outputs and observed counts
+    # only once the job is terminal. A breach outranks every verdict except
+    # a scheduler FAILED, mirroring input drift above.
+    provenance_block = None
+    if contract.get("promoted") is True:
+        terminal = state not in ("RUNNING", "PREEMPTED", "FAILED")
+        provenance_block, breaches = _provenance().check(
+            contract, base_dir, declared_epoch, terminal,
+            bool(getattr(args, "hash_large", False)))
+        if not terminal and state != "FAILED":
+            reasons.append("provenance: outputs and observed counts are "
+                           "verified once the job is terminal")
+        if breaches:
+            reasons.extend(f"provenance: {b}" for b in breaches)
+            if state != "FAILED":
+                state = "CONTRACT_VIOLATED"
+
     for n in ordering_notes:
         reasons.append(f"note: {n}")
 
@@ -2020,6 +2136,8 @@ def cmd_check(args):
         "evidence": evidence,
         "predicates": results,
     }
+    if provenance_block is not None:
+        verification["provenance"] = provenance_block
     werr = write_receipt(run_dir / VERIFICATION, verification)
     if werr:
         # The verdict must still reach the caller even when it cannot be
@@ -2219,6 +2337,27 @@ def cmd_calibrate(args):
     sys.exit(CALIBRATION_STATES[state])
 
 
+def cmd_digest(args):
+    """Write output_digests.json for a promoted contract's outputs.
+
+    Run inside the job, on the compute node, so multi-GB outputs are hashed
+    where they were written and never on a login node."""
+    run_dir = Path(args.run_dir).resolve()
+    contract = _load_contract_for_record(run_dir)
+    if contract.get("promoted") is not True or not isinstance(
+            contract.get("provenance_contract"), dict):
+        sys.exit(f"error: {run_dir / CONTRACT} is not a promoted contract")
+    path, payload = _provenance().write_digests(
+        contract, contract.get("cwd") or str(run_dir))
+    if not isinstance(path, str) or not path:
+        sys.exit(f"error: {run_dir / CONTRACT} declares no output digests "
+                 f"file; re-declare it with `init --promoted --force`")
+    werr = write_receipt(Path(path), payload)
+    if werr:
+        sys.exit(f"error: cannot write {path}: {werr}")
+    print(f"wrote {path} ({len(payload['outputs'])} output digest(s))")
+
+
 # --- cli --------------------------------------------------------------------
 
 def main():
@@ -2253,6 +2392,42 @@ def main():
     p.add_argument("--retrospective", action="store_true",
                    help="criteria declared after the run; weaker assurance")
     p.add_argument("--force", action="store_true")
+    g = p.add_argument_group(
+        "promoted provenance (opt-in; any breach exits 4 CONTRACT_VIOLATED)")
+    g.add_argument("--promoted", action="store_true",
+                   help="lock driver, input/output digests and observed "
+                        "counts for a promoted phase result")
+    g.add_argument("--phase-id", default=None, help="required with --promoted")
+    g.add_argument("--script", default=None,
+                   help="the driver the job executes; must be committed, "
+                        "clean, and invoked by the command's argv")
+    g.add_argument("--wrapper", default=None,
+                   help="wrapper script, locked like --script")
+    g.add_argument("--argv-json", default=None,
+                   help="JSON list argv (default: --command split by shlex)")
+    g.add_argument("--provenance-input", action="append", default=[],
+                   help='ROLE=PATH or JSON {"role","path","size_bytes",'
+                        '"sha256","source_run_id"}; repeatable')
+    g.add_argument("--provenance-inputs", default=None,
+                   help="JSON file holding a list of input objects")
+    g.add_argument("--provenance-output", action="append", default=[],
+                   help="ROLE=PATH; repeatable (default: each --output)")
+    g.add_argument("--observed-counts-file", default=None,
+                   help="JSON counts the job writes (default: "
+                        "<run-dir>/observed_counts.json)")
+    g.add_argument("--output-digests-file", default=None,
+                   help="compute-node output digests (default: "
+                        "<run-dir>/output_digests.json)")
+    g.add_argument("--expected-bounds", default=None,
+                   help='JSON or file, e.g. {"n_rows":{"min":5000}}')
+    g.add_argument("--legacy-pinned", action="store_true",
+                   help="uncommitted driver pinned by --script-sha256 and "
+                        "--legacy-pin-reason")
+    g.add_argument("--script-sha256", default=None)
+    g.add_argument("--legacy-pin-reason", default=None)
+    g.add_argument("--hash-large", action="store_true",
+                   help="hash files over 2 MiB here instead of requiring a "
+                        "compute-node digest")
     p.set_defaults(fn=cmd_init)
 
     p = sub.add_parser("submit", help="sbatch run_dir/job.sbatch and record it")
@@ -2279,7 +2454,15 @@ def main():
                         "this many seconds (0 disables); guards against an "
                         "unresponsive filesystem, which no open() flag can")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--hash-large", action="store_true",
+                   help="promoted contracts: hash outputs and inputs over "
+                        "2 MiB here instead of requiring compute-node digests")
     p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("digest", help="promoted contracts: write compute-node "
+                                      "output digests (run inside the job)")
+    p.add_argument("run_dir")
+    p.set_defaults(fn=cmd_digest)
 
     p = sub.add_parser("calibrate",
                        help="prove the predicates pass good output and cleanly "
