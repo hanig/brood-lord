@@ -54,8 +54,12 @@ CITE_JSON_KEY = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$\[\]-]*")
 CITE_JSON_REF = re.compile(r"\.json[:#]", re.IGNORECASE)
 CITE_LEADING, CITE_CLOSING = "([{`\"'*", ")]}`\"'*"
 CITE_TRAILING = CITE_CLOSING + ",."
-CITE_SNIPPET_SUFFIX = re.compile(r"(?:" + CITE_LINES.pattern + r")?[" + re.escape(CITE_CLOSING) + r"]*:")
-CITE_DIR_SEPARATOR = re.compile(r":(?=\s)")
+CITE_PATH_LEADING = CITE_LEADING + "_"
+CITE_SNIPPET_CLOSING = "[" + re.escape(CITE_CLOSING + "_") + "]*"
+CITE_SEPARATOR = ":" + CITE_SNIPPET_CLOSING
+CITE_SNIPPET_SUFFIX = re.compile(r"(?:" + CITE_LINES.pattern + r")?" + CITE_SNIPPET_CLOSING + CITE_SEPARATOR)
+# Closing delimiters before the directory colon are peeled from the path itself.
+CITE_DIR_SEPARATOR = re.compile(CITE_SEPARATOR + r"(?=\s)")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -115,14 +119,20 @@ def _ref_resolves(path, lines, index):
     return any(not audit.location_problem(name + lines, index) for name in names)
 
 
-def _cite_token(word):
+def _cite_token(word, trailing=CITE_TRAILING):
     """Peel closing punctuation on either side of one separator colon, not a line suffix."""
-    token = word.rstrip(CITE_TRAILING)
+    token = word.rstrip(trailing)
     separator = token.endswith(":")
-    return (token[:-1].rstrip(CITE_TRAILING) if separator else token), separator
+    return (token[:-1].rstrip(trailing) if separator else token), separator
 
 
-def _indexed_ref(text, paths, index, *, snippet_only=False):
+def _cite_unwrap(text):
+    unwrapped = text.lstrip(CITE_PATH_LEADING)
+    # Treat '_' as a closing delimiter only when used to wrap the reference.
+    return unwrapped, "_" if "_" in text[:len(text) - len(unwrapped)] else ""
+
+
+def _indexed_ref(text, paths, index, *, snippet_only=False, trailing=CITE_TRAILING):
     """Consume an indexed path or bare path:line alias, optionally requiring a snippet prefix."""
     for path in paths:
         if not text.startswith(path):
@@ -135,7 +145,7 @@ def _indexed_ref(text, paths, index, *, snippet_only=False):
             continue
         suffix, *rest = tail.split(maxsplit=1)
         remaining = rest[0] if rest else ""
-        token, separator = _cite_token(suffix)
+        token, separator = _cite_token(suffix, trailing)
         if CITE_LINES.fullmatch(token):
             if not exact and CITE_DIGEST.fullmatch(path + token):
                 continue
@@ -146,8 +156,8 @@ def _indexed_ref(text, paths, index, *, snippet_only=False):
             continue
         if token and token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
             continue
-        if snippet_only:
-            return (True, "") if not token and CITE_SNIPPET_SUFFIX.fullmatch(suffix) else None
+        if snippet_only and (token or not CITE_SNIPPET_SUFFIX.fullmatch(suffix)):
+            return None
         if not token and not separator:  # closing punctuation on a bare path
             return True, remaining
         is_json = path.lower().endswith(".json")
@@ -156,7 +166,15 @@ def _indexed_ref(text, paths, index, *, snippet_only=False):
             key_token = parts[0] if parts else ""
             after_key = parts[1] if len(parts) == 2 else ""
             if not is_json or not ("=" in key_token or after_key.startswith("=")):
-                return True, remaining
+                return True, ""
+            if remaining.startswith(("{", "[")):
+                try:
+                    _, end = json.JSONDecoder().raw_decode(remaining)
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if not remaining[end:].lstrip().startswith("="):
+                        return True, ""  # '=' inside a JSON value, not a selector assignment
             remaining = after_key
         else:
             key_token = suffix[1:]
@@ -181,15 +199,16 @@ def _valid_citation(text, index):
                if char == "/" and not _stratum_path(path[i + 1:])}
     paths = sorted(set(index) | aliases, key=len, reverse=True)
     leading = text.lstrip()
+    unwrapped = _cite_unwrap(leading)
     # Check before splitting: a quoted source line may itself contain semicolons or colons.
-    for start in dict.fromkeys((leading, leading.lstrip(CITE_LEADING))):
-        ref = _indexed_ref(start, paths, index, snippet_only=True)
+    for start, italic in dict.fromkeys(((leading, ""), unwrapped)):
+        ref = _indexed_ref(start, paths, index, snippet_only=True, trailing=CITE_TRAILING + italic)
         if ref is not None:
             return ref[0]
         if _stratum_path(start):
             sep = CITE_DIR_SEPARATOR.search(start)
             if sep:
-                path = start[:sep.start()].rstrip(CITE_CLOSING)
+                path = start[:sep.start()].rstrip(CITE_CLOSING + italic)
                 if path not in index and _ref_resolves(path, "", index):
                     return True
     evidence = bool(CITATION.search(text))
@@ -197,10 +216,10 @@ def _valid_citation(text, index):
         start = remaining = clause.strip()
         while remaining:
             # Match full paths and aliases before splitting on whitespace in prose.
-            unwrapped = remaining.lstrip(CITE_LEADING)
+            unwrapped, italic = _cite_unwrap(remaining)
             exact = _indexed_ref(remaining, paths, index)
             if exact is None and unwrapped != remaining:
-                exact = _indexed_ref(unwrapped, paths, index)
+                exact = _indexed_ref(unwrapped, paths, index, trailing=CITE_TRAILING + italic)
             if exact is not None:
                 valid, remaining = exact
                 if not valid:
@@ -210,8 +229,8 @@ def _valid_citation(text, index):
             at_start = remaining == start
             word, *rest = remaining.split(maxsplit=1)
             remaining = rest[0] if rest else ""
-            raw = word.lstrip(CITE_LEADING)
-            token, separator = _cite_token(raw)
+            raw = word.lstrip(CITE_PATH_LEADING)
+            token, separator = _cite_token(raw, CITE_TRAILING + italic)
             if not separator and CITE_NAMED_COUNT.fullmatch(token) and not CITE_DIGEST.fullmatch(token):
                 if token.partition(":")[0] in paths:  # never reinterpret a real filename as a count
                     return False
@@ -287,15 +306,18 @@ def _observe(path, limit, verify_large):
     obs = {"exists": stat.S_ISREG(st.st_mode), "size_bytes": st.st_size, "sha256": None,
            "realpath": os.path.realpath(path)}
     data = None
-    if obs["exists"] and st.st_size <= limit:
-        with open(path, "rb") as handle:
-            data = handle.read(limit + 1)
-        if len(data) > limit:  # grew since stat: treat as large
-            data, obs["size_bytes"] = None, os.stat(path).st_size
-        else:
-            obs.update(sha256=_sha256(data), size_bytes=len(data))
-    if obs["exists"] and data is None and verify_large:
-        obs["sha256"] = hash_large(path)
+    try:
+        if obs["exists"] and st.st_size <= limit:
+            with open(path, "rb") as handle:
+                data = handle.read(limit + 1)
+            if len(data) > limit:  # grew since stat: treat as large
+                data, obs["size_bytes"] = None, os.stat(path).st_size
+            else:
+                obs.update(sha256=_sha256(data), size_bytes=len(data))
+        if obs["exists"] and data is None and verify_large:
+            obs["sha256"] = hash_large(path)
+    except OSError:
+        return dict(obs, readable=False, sha256=None), None
     return obs, data
 
 
@@ -328,7 +350,7 @@ def _git_blob(repo, commit, rel, limit=MAX_COPY_BYTES, verify_large=False):
 def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
     """Return text blobs in focus, exclusions, and {rel: (mode, oid)} for the tree in focus.
     With base, only include blobs and exclusions for paths whose mode or OID differs.
-    A too_large exclusion records its size."""
+    A too_large exclusion records its size; a small symlink blob records its target, not contents."""
     keep, excluded, out, entries = [], [], [], {}
     raw = audit._git(pin["repo"], "ls-tree", "-r", "-z", "-l", "--full-tree",
                      tree or pin["tree_sha"], data=b"")
@@ -346,9 +368,18 @@ def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
             continue
         why = "git_submodule" if mode == "160000" else "symlink" if mode == "120000" else \
             "unsupported" if kind != "blob" else "too_large" if int(size) > limit else ""
-        excluded += [dict({"path": rel, "reason": why}, **(
-            {"size_bytes": int(size)} if why == "too_large" else {}))] if why else []
-        keep += [] if why else [(rel, oid, int(size))]
+        if not why:
+            keep.append((rel, oid, int(size)))
+            continue
+        entry = {"path": rel, "reason": why}
+        if why == "too_large":
+            entry["size_bytes"] = int(size)
+        elif why == "symlink" and kind == "blob" and int(size) <= min(limit, 4096):
+            try:
+                entry["target"] = audit._blobs(pin["repo"], [oid])[0].decode("utf-8", "surrogateescape")
+            except AuditError:
+                pass  # the exclusion remains even if the target blob is missing or unreadable
+        excluded.append(entry)
     if sum(k[2] for k in keep) > budget:
         raise AuditError("repo/ and repo_commits/ would exceed %d bytes; narrow them with --focus"
                          % MAX_REPO_BYTES)
@@ -393,6 +424,8 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
     verify = manifest["verify_large_digests"]
     board, files, observed, git = Path(board), [], {}, {}
     contents, copied = {}, {}
+    seen_lower = set()
+    reserved_runs = {r["run_id"].lower() for r in manifest["receipts"]}
     snap, created = board / "snapshot", [board / "manifest.json", board / "snapshot_manifest.json"]
     if snap.exists():
         raise AuditError("%s already exists" % snap)
@@ -404,6 +437,9 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
         with open(str(dest), "xb") as out:
             out.write(data)
         os.chmod(str(dest), 0o444)
+        seen_lower.add(rel.lower())
+        if stratum == "receipts":
+            seen_lower.add(rel.rsplit("/", 1)[0].lower())  # reserve the run folder, not just its file
         files.append({"path": rel, "stratum": stratum, "source": source, "sha256": _sha256(data),
                       "bytes": len(data), "lines": len(audit._split_lines(data)),
                       "binary": b"\0" in data[:audit.BINARY_PROBE]})
@@ -440,10 +476,17 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
         put("spec", "phase-manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), "canonical")
         for item in manifest["receipts"]:
-            obs = look(item["path"], "receipts", "%s/%s" % (item["run_id"], _name(item["path"])))
+            folder = run_id = item["run_id"]
+            if "receipts/" + folder.lower() in seen_lower:
+                stem = folder = "%s-%s" % (run_id, _sha256(run_id.encode())[:6])
+                i = 1
+                while "receipts/" + folder.lower() in seen_lower or folder.lower() in reserved_runs:
+                    folder = "%s-%d" % (stem, i)
+                    i += 1
+            obs = look(item["path"], "receipts", "%s/%s" % (folder, _name(item["path"])))
             if not obs.get("snapshot"):
-                raise AuditError("receipt %s exceeds the copy limit" % item["path"])
-            _receipt_files(item, _read_json(snap / obs["snapshot"]), pin, look, git,
+                raise AuditError("receipt %s is unreadable or exceeds the copy limit" % item["path"])
+            _receipt_files(item, folder, _read_json(snap / obs["snapshot"]), pin, look, git,
                            (limit, verify))
         for i, item in enumerate(manifest["promoted_artifacts"], 1):
             look(item["path"], "artifacts", "promoted/%02d-%s" % (i, _name(item["path"])))
@@ -479,19 +522,19 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
     return {"mode": MODE, "audit": fields}
 
 
-def _receipt_files(item, receipt, pin, look, git, bounds):
+def _receipt_files(item, folder, receipt, pin, look, git, bounds):
     """Observe what a receipt names: drivers and outputs (copied when small), inputs (hashed
     when small), and git blobs of committed drivers."""
     prov = receipt.get("provenance") if isinstance(receipt, dict) else None
     if not isinstance(prov, dict):
         return
-    base, run_id = os.path.dirname(item["path"]), item["run_id"]
+    base = os.path.dirname(item["path"])
     ep = prov.get("entrypoint")
     ep = ep if isinstance(ep, dict) else {}  # still observe any inputs and outputs
     for kind, key in (("driver", "path"), ("wrapper", "wrapper_path")):
         if _text(ep.get(key)):
             path = os.path.join(base, ep[key])
-            look(path, "executed_scripts", "%s/%s/%s" % (run_id, kind, _name(path)))
+            look(path, "executed_scripts", "%s/%s/%s" % (folder, kind, _name(path)))
     commit, rel = ep.get("git_commit"), ep.get("repo_relpath")
     if ep.get("mode") == "committed" and _text(commit) and _text(rel):
         git.setdefault("%s:%s" % (commit, rel), _git_blob(pin["repo"], commit, rel, *bounds))
@@ -500,7 +543,7 @@ def _receipt_files(item, receipt, pin, look, git, bounds):
         for i, entry in enumerate(entries, 1):
             if isinstance(entry, dict) and _text(entry.get("path")):
                 path = os.path.join(base, entry["path"])
-                look(path, *(("artifacts", "runs/%s/%02d-%s" % (run_id, i, _name(path)))
+                look(path, *(("artifacts", "runs/%s/%02d-%s" % (folder, i, _name(path)))
                              if kind == "outputs" else ()))
 
 
@@ -562,6 +605,9 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
                 flag("missing", MISSING, "tracked %s at %s is %s bytes, over the copy limit, and "
                      "is not in the snapshot (narrow --focus if the runs do not use it)"
                      % (x["path"], commit, x.get("size_bytes")), "%s/%s" % (folder, x["path"]))
+            elif x.get("reason") == "symlink":
+                flag("missing", MISSING, "tracked %s at %s is a symlink; its target contents are "
+                     "not in the snapshot" % (x["path"], commit), "%s/%s" % (folder, x["path"]))
     for run_id, path in paths.items():
         rec = receipts.get(run_id)
         out["receipts"].append({"run_id": run_id, "path": path,
@@ -720,6 +766,8 @@ def _io_entry(run_id, kind, entry, base, observed, limit, flag, out):
              "%s has no receipt size_bytes and sha256" % what, path)
     elif not obs.get("exists"):  # its receipt size and digest cannot be checked here
         flag("missing", ABSENT, "%s is not a regular file on this host" % what, path)
+    elif obs.get("readable") is False:
+        flag("missing", MISSING, "%s could not be read on this host" % what, path)
     # whatever the receipt does declare is checked, even when the rest is missing
     if obs.get("exists") and (_size(size) and obs["size_bytes"] != size or _sha(digest) and
                               obs["sha256"] and obs["sha256"] != digest):
@@ -742,6 +790,8 @@ def _artifact(art, paths, promoted, outputs, observed, limit, flag, out):
         flag("missing", MISSING, "promoted %s cites unlisted run %r" % (art["role"], src), path)
     if not obs.get("exists"):
         return flag("missing", MISSING, "promoted %s is missing on this host" % art["role"], path)
+    if obs.get("readable") is False:
+        return flag("missing", MISSING, "promoted %s could not be read on this host" % art["role"], path)
     candidates = [(r, o) for r in ([src] if src else sorted(promoted))
                   for o in outputs.get(r, []) if _sha(o["sha256"])]
     if obs.get("sha256"):

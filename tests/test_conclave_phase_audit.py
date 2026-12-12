@@ -265,6 +265,39 @@ class Board(Base):
         self.assertEqual((self.board / "snapshot/spec/spec-plan").read_bytes(), spec.read_bytes())
         self.assertTrue((self.board / "snapshot/spec/plan/PLAN.md").is_file())
 
+    def test_case_distinct_runs_have_distinct_snapshot_folders(self):
+        self.scenario()  # separate source folders, both with verification.json
+        path = self.phase / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["receipts"][1]["run_id"] = "RUN-A"
+        path.write_text(json.dumps(manifest))
+        code, out = self.new()
+        self.assertIsNone(code, out)
+        snap = self.board / "snapshot"
+        suffix = sha(b"RUN-A")[:6]
+        for source, folder, script, artifact in (("run-a", "run-a", "train.py", "02-metrics.tsv"),
+                ("run-b", "RUN-A-" + suffix, "eval.py", "01-findings.json")):
+            receipt = self.runs[source] / "verification.json"
+            self.assertEqual((snap / "receipts" / folder / receipt.name).read_bytes(), receipt.read_bytes())
+            self.assertEqual((snap / "executed_scripts" / folder / "driver" / script).read_bytes(),
+                             (self.repo / "scripts" / script).read_bytes())
+            self.assertTrue((snap / "artifacts/runs" / folder / artifact).is_file())
+        paths = audit._index(self.board)
+        self.assertEqual(len(paths), len({p.lower() for p in paths}))
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "pass")
+        self.assertEqual([s["run_id"] for s in verdict["pinned_scripts"]], ["run-a", "RUN-A"])
+
+    def test_observe_returns_unreadable_fact_on_read_error(self):
+        for limit, target in ((LARGE, "open"), (LARGE - 1, "hash_large")):
+            with self.subTest(target=target), mock.patch.object(
+                    P, target, create=(target == "open"), side_effect=PermissionError("denied")):
+                observed, data = P._observe(self.ckpt, limit, verify_large=True)
+                self.assertEqual(observed, {"exists": True, "readable": False, "sha256": None,
+                                            "size_bytes": LARGE, "realpath": str(self.ckpt)})
+                self.assertIsNone(data)
+
     def test_shared_driver_is_copied_and_citable_for_both_runs(self):
         self.scenario(edit=lambda a, b: b.update(entrypoint=a["entrypoint"].copy()))
         with mock.patch.object(P, "_observe", wraps=P._observe) as observe:
@@ -423,6 +456,24 @@ class Provenance(Base):
         self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
                          [("MISSING_IO_FILE", str(self.root / "data" / "rows.tsv"))])
 
+    def test_unreadable_io_is_missing_evidence(self):
+        rows = self.root / "data" / "rows.tsv"
+
+        def open_rows(path, mode):
+            if Path(path) == rows:
+                raise PermissionError("unreadable rows")
+            return open(path, mode)
+
+        with mock.patch.object(P, "open", create=True, side_effect=open_rows), mock.patch.object(
+                P, "hash_large", side_effect=PermissionError("unreadable checkpoint")):
+            self.build("--verify-large-digests")
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual(verdict["provenance_hard_fails"], [])
+        self.assertEqual({(x["code"], x["path"]) for x in verdict["missing_provenance"]},
+                         {("MISSING_PROMOTED_PROVENANCE", str(p)) for p in (rows, self.ckpt)})
+
     def test_nonstring_input_source_run_id_is_missing_provenance(self):
         for i, value in enumerate((["run-a"], {"run": "run-a"}, 1)):
             with self.subTest(value=value):
@@ -578,16 +629,21 @@ class Provenance(Base):
         snap, folder = self.board / "snapshot", "repo_commits/" + linked[:12]
         self.assertEqual((snap / "repo" / rel).read_bytes(), b"pass")
         self.assertEqual(self.prov()["index"]["repo_commits"][linked], {
-            "dir": folder, "files": [], "excluded": [{"path": rel, "reason": "symlink"}],
+            "dir": folder, "files": [], "excluded": [{"path": rel, "reason": "symlink", "target": "pass"}],
             "not_at_commit": []})
         self.assertFalse(os.path.lexists(snap / folder / rel))
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
+                         [("MISSING_PROMOTED_PROVENANCE", folder + "/" + rel)])
 
         # The inverse mode change must copy the run's regular file, not inherit the exclusion.
         self.board, self.commit = self.root / "b2", regular
         self.build("--ref", linked)
         snap, folder = self.board / "snapshot", "repo_commits/" + regular[:12]
         index = self.prov()["index"]
-        self.assertEqual(index["repo_excluded"], [{"path": rel, "reason": "symlink"}])
+        self.assertEqual(index["repo_excluded"], [{"path": rel, "reason": "symlink", "target": "pass"}])
         self.assertEqual(index["repo_commits"][regular], {
             "dir": folder, "files": [rel], "excluded": [], "not_at_commit": []})
         self.assertEqual((snap / folder / rel).read_bytes(), b"pass")
@@ -610,6 +666,26 @@ class Provenance(Base):
         self.honest(checklist={i: {"status": "pass", "citations": [folder + "/lib/model.py:2"]}
                                for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_tracked_library_symlink_is_missing_evidence(self):
+        rel = "lib/model.py"
+        path = self.repo / rel
+        (self.root / "external.py").write_bytes(path.read_bytes())
+        path.unlink()
+        target = "../../external.py"  # outside the repo, still inside the test's temporary root
+        path.symlink_to(target)
+        git(self.repo, "add", "--", rel)
+        git(self.repo, "commit", "-q", "-m", "track a library symlink")
+        self.commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.build()
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
+                         [("MISSING_PROMOTED_PROVENANCE", "repo/" + rel)])
+        self.assertEqual(self.prov()["index"]["repo_excluded"],
+                         [{"path": rel, "reason": "symlink", "target": target}])
+        self.assertFalse(os.path.lexists(self.board / "snapshot" / "repo" / rel))
 
     def test_tracked_file_over_the_copy_limit_is_missing_evidence(self):
         huge = "x = 1\n" * (P.MAX_COPY_BYTES // 6 + 1)
@@ -887,6 +963,48 @@ class Status(Base):
             with self.subTest(citation=citation):
                 self.assertTrue(P._valid_citation(citation, index))
         self.honest(checklist={i: {"status": "pass", "citations": [citations[0]]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_file_level_snippets_consume_their_clause(self):
+        self.build()
+        index = audit._index(self.board)
+        examples = ('artifacts/runs/run-b/01-findings.json: {"auc":1}',
+                    "executed_scripts/run-a/driver/train.py: rows = load_rows()[:5000]",
+                    'artifacts/runs/run-b/01-findings.json: {"note":"x=y"}',
+                    'artifacts/runs/run-b/01-findings.json: [1,"x=y"]')
+        for snippet in examples:
+            for prefix in ("spec/PLAN.md:3; ", "see "):
+                with self.subTest(prefix=prefix, snippet=snippet):
+                    self.assertTrue(P._valid_citation(prefix + snippet, index))
+                    self.assertFalse(P._valid_citation(prefix + snippet + "; repo/missing.py:1", index))
+        for selector in ("-invalid=1", " -invalid=1"):
+            path = "artifacts/runs/run-b/01-findings.json:"
+            self.assertFalse(P._valid_citation(path + selector, index))
+            self.assertFalse(P._valid_citation("spec/PLAN.md:3; " + path + selector, index))
+        self.honest(checklist={i: {"status": "pass", "citations": ["spec/PLAN.md:3; " + examples[0]]}
+                               for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_wrapped_snippet_separator_can_be_inside_delimiters(self):
+        source = "a = 1; b = values[2:6]"
+        self.commit = self.commit_repo({"scripts/train.py": TRAIN.replace("rows = load_rows()", source)},
+                                       "add wrapped snippet to driver")
+        self.build()
+        index = audit._index(self.board)
+        citations = ("**executed_scripts/run-a/driver/train.py:13:** " + source,
+                     '**artifacts/runs/run-b/01-findings.json:** {"auc":1}',
+                     "`repo/lib/`: helper repo/missing.py:1",
+                     "`repo/lib/:` helper repo/missing.py:1",
+                     "_repo/lib/:_ helper repo/missing.py:1",
+                     "[spec/PLAN.md:3:] source values[2:6]")
+        for citation in citations:
+            with self.subTest(citation=citation):
+                self.assertTrue(P._valid_citation(citation, index))
+        for citation in ("**executed_scripts/run-a/driver/train.py:14:** " + source,
+                         "`repo/missing/:` helper n_rows=5000", "**spec/PLAN.md:**no separator space"):
+            with self.subTest(citation=citation):
+                self.assertFalse(P._valid_citation(citation, index))
+        self.honest(checklist={i: {"status": "pass", "citations": list(citations)} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
     def test_line_snippet_does_not_parse_references_inside_its_clause(self):
