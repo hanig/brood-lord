@@ -129,7 +129,7 @@ class TestEscalationOverAnEmptyLadderRefuses(unittest.TestCase):
 class TestShippedLadderAddsReviewers(unittest.TestCase):
     def test_upgraded_models_reach_the_openai_request_with_existing_limits(self):
         roster = {r["name"]: r for r in R.load_reviewers()}
-        for name, model, effort in (("astra", "gpt-6.2-astra", "xhigh"),
+        for name, model, effort in (("astra", "gpt-6.3-astra", "xhigh"),
                                     ("sol", "gpt-6.2-sol", "xhigh")):
             with self.subTest(reviewer=name), \
                     patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
@@ -196,7 +196,7 @@ class TestShippedLadderAddsReviewers(unittest.TestCase):
             "terra": ("codex", "gpt-6.1-terra", "xhigh"),
             "haiku-5.5": ("claude", "claude-haiku-5-5", "high"),
             "mythos-5.2": ("claude", "claude-mythos-5-2", "xhigh"),
-            "astra": ("openai", "gpt-6.2-astra", "xhigh"),
+            "astra": ("openai", "gpt-6.3-astra", "xhigh"),
             "kimi-k3": ("openrouter", "moonshotai/kimi-k3", "xhigh"),
             "fern-0.1": ("lor", "fern-0.1", "xhigh"),
             "gemini-argon": ("openrouter", "google/gemini-4-argon", "xhigh"),
@@ -206,7 +206,7 @@ class TestShippedLadderAddsReviewers(unittest.TestCase):
             "sonnet-5.5": ("claude", "claude-sonnet-5-5", "high"),
             "deepseek-v4-pro": ("openrouter", "deepseek/deepseek-v4-pro", None),
             "sol": ("openai", "gpt-6.2-sol", "xhigh"),
-            "astra-tiebreak": ("openai", "gpt-6.2-astra", "xhigh"),
+            "astra-tiebreak": ("openai", "gpt-6.3-astra", "xhigh"),
             "sol-tiebreak": ("openai", "gpt-6.2-sol", "xhigh"),
         }
         self.assertEqual({r["name"]: (r["provider"], r["model"], r["effort"])
@@ -309,7 +309,7 @@ class TestChangedPathProfiles(unittest.TestCase):
 
     def invoke(self, *flags, failing=False, unavailable=False):
         argv = [str(REVIEW), "--kind", "implementation", "--round", "1",
-                "--claim", R.HONEST_RUN_CLAIM, "--author", "codex/gpt-6.2-astra",
+                "--claim", R.HONEST_RUN_CLAIM, "--author", "codex/gpt-6.3-astra",
                 *flags]
         called = []
 

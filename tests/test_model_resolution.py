@@ -1122,7 +1122,7 @@ class TestResolveEndToEnd(StateHome):
     def test_shipped_astra_seats_resolve_independently_and_committee_keeps_pin(self):
         # Exhaustive three-seat enumeration: both Astra seats and the Sol author.
         roster = shipped()[0]
-        listings = dict(self.LISTINGS, openai=["gpt-6.3-astra", "gpt-6.3-sol"])
+        listings = dict(self.LISTINGS, openai=["gpt-6.4-astra", "gpt-6.3-sol"])
         def record(seat, candidate, timeout):
             return ({"model": candidate, "provider": seat["provider"],
                      "effort": seat["effort"], "max_output_tokens": 128000,
@@ -1141,15 +1141,15 @@ class TestResolveEndToEnd(StateHome):
         snapshot = json.loads(Path(json.loads(out.getvalue())["snapshot"]).read_text())
         self.assertEqual(set(snapshot["reviewers"]), {"astra", "astra-tiebreak", "sol"})
         effective, _ = MF.apply_to_reviewers(roster, self.digests, start=self.project)
-        for name, model in (("astra", "gpt-6.3-astra"),
-                            ("astra-tiebreak", "gpt-6.3-astra"),
+        for name, model in (("astra", "gpt-6.4-astra"),
+                            ("astra-tiebreak", "gpt-6.4-astra"),
                             ("sol", "gpt-6.3-sol")):
             self.assertEqual(next(r for r in effective if r["name"] == name)["model"], model)
         import committee
         with mock.patch.object(committee.R, "load_reviewers", return_value=roster):
             seat, error = committee.tiebreaker()
         self.assertIsNone(error)
-        self.assertEqual((seat["name"], seat["model"]), ("astra-tiebreak", "gpt-6.2-astra"))
+        self.assertEqual((seat["name"], seat["model"]), ("astra-tiebreak", "gpt-6.3-astra"))
 
     def test_native_catalog_resolution_is_admitted_by_the_review_reader(self):
         listings = dict(self.LISTINGS, **{

@@ -292,8 +292,8 @@
   {
    "name": "astra",
    "provider": "openai",
-   "model": "gpt-6.2-astra",
-   "lor_model": "openai/gpt-6.2-astra",
+   "model": "gpt-6.3-astra",
+   "lor_model": "openai/gpt-6.3-astra",
    "family": {
     "listing": "openai",
     "vendor": "",
@@ -310,8 +310,21 @@
    "_profiles_note": "2026-11-06: gains deep and leaves planning. Sol now writes the code; an author does not review or tiebreak its own work. Astra leaves planning so its tiebreak seat cannot rule among its own committee members. Owner decision 2026-11-27: joins plan at xhigh with mythos-5.2.",
    "enabled": true,
    "max_output_tokens": 128000,
-   "_max_output_tokens": "MEASURED 2026-11-17 via review.PROVIDERS, xhigh/128000. Tiebreak repeats the same-model probe.",
+   "_max_output_tokens": "MEASURED 2026-12-12 via resolve_models.probe_reviewer (review.PROVIDERS), gpt-6.3-astra at xhigh/128000; 128,000 is also the documented OpenAI API output ceiling. Tiebreak repeats the same-model probe.",
    "_max_output_tokens_history": [
+   {
+    "date": "2026-11-17",
+    "max_output_tokens": 128000,
+    "provider": "openai",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh",
+    "outcome": "completed",
+    "input_tokens": 1072,
+    "output_tokens": 317,
+    "reasoning_tokens": 200,
+    "response_id": "resp_013e1bbb233ffbe3006afcad60160c87d0bf39d232f2431829",
+    "observed_in": "review.PROVIDERS; observed 2026-11-17T19:39:11.431342+00:00"
+   },
    {
     "date": "2026-10-13",
     "max_output_tokens": 128000,
@@ -336,8 +349,8 @@
     }
    ],
    "_note": "2026-11-06: gains deep and leaves planning. Sol now writes the code; an author does not review or tiebreak its own work. Astra leaves planning so its tiebreak seat cannot rule among its own committee members.",
-   "_max_output_tokens_accepted": {"date": "2026-11-17", "max_output_tokens": 128000, "provider": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "outcome": "completed", "input_tokens": 1072, "output_tokens": 317, "reasoning_tokens": 200, "response_id": "resp_013e1bbb233ffbe3006afcad60160c87d0bf39d232f2431829", "observed_in": "review.PROVIDERS; observed 2026-11-17T19:39:11.431342+00:00"},
-   "_release_note": "2026-11-17: corpus v2 e0536b0e4a8b99d1 passed pre-registered rule. Bench: 57/57 completed at xhigh/128000. 6.2 list prices are not published."
+   "_max_output_tokens_accepted": {"date": "2026-12-12", "max_output_tokens": 128000, "provider": "openai", "model": "gpt-6.3-astra", "effort": "xhigh", "outcome": "completed", "input_tokens": 1106, "output_tokens": 642, "reasoning_tokens": 480, "response_id": "resp_09f9fb37ca948de2006b1d52c0360487d088f7a30bcecbf938", "observed_in": "resolve_models.py probe at 2026-12-12T13:57:30Z: a one-claim review under review.SYSTEM; the reply parsed as a verdict. Measures budget acceptance and a usable verdict, not capacity for every review."},
+   "_release_note": "2026-12-12: owner decision adopts gpt-6.3-astra; unbenchmarked on corpus v2 by owner directive (no benchmark required). 128,000 max output tokens per OpenAI API docs; live Lor openai/gpt-6.3-astra@xhigh routing observed 2026-12-12; direct review.PROVIDERS acceptance probe recorded in _max_output_tokens_accepted. Prior 2026-11-17: gpt-6.2-astra passed corpus v2 e0536b0e4a8b99d1 pre-registered rule, 57/57 completed at xhigh/128000."
   },
   {
    "name": "sol",
@@ -403,8 +416,8 @@
   {
    "name": "astra-tiebreak",
    "provider": "openai",
-   "model": "gpt-6.2-astra",
-   "lor_model": "openai/gpt-6.2-astra",
+   "model": "gpt-6.3-astra",
+   "lor_model": "openai/gpt-6.3-astra",
    "family": {
     "listing": "openai",
     "vendor": "",
@@ -419,8 +432,21 @@
    ],
    "enabled": true,
    "max_output_tokens": 128000,
-   "_max_output_tokens": "MEASURED 2026-11-17 via review.PROVIDERS, xhigh/128000. Tiebreak repeats the same-model probe.",
+   "_max_output_tokens": "MEASURED 2026-12-12 via resolve_models.probe_reviewer (review.PROVIDERS), gpt-6.3-astra at xhigh/128000; 128,000 is also the documented OpenAI API output ceiling. Tiebreak repeats the same-model probe.",
    "_max_output_tokens_history": [
+   {
+    "date": "2026-11-17",
+    "max_output_tokens": 128000,
+    "provider": "openai",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh",
+    "outcome": "completed",
+    "input_tokens": 1072,
+    "output_tokens": 317,
+    "reasoning_tokens": 200,
+    "response_id": "resp_013e1bbb233ffbe3006afcad60160c87d0bf39d232f2431829",
+    "observed_in": "review.PROVIDERS; observed 2026-11-17T19:39:11.431342+00:00; same-model record carried for astra-tiebreak, not a separate measurement"
+   },
    {
     "date": "2026-10-13",
     "max_output_tokens": 128000,
@@ -436,8 +462,8 @@
    }
    ],
    "_note": "2026-11-06: replaces sol-tiebreak when Sol took over code authoring. An author does not review or tiebreak its own work. The primary tiebreak seat is separate from planning and committee profiles.",
-   "_max_output_tokens_accepted": {"date": "2026-11-17", "max_output_tokens": 128000, "provider": "openai", "model": "gpt-6.2-astra", "effort": "xhigh", "outcome": "completed", "input_tokens": 1072, "output_tokens": 317, "reasoning_tokens": 200, "response_id": "resp_013e1bbb233ffbe3006afcad60160c87d0bf39d232f2431829", "observed_in": "review.PROVIDERS; observed 2026-11-17T19:39:11.431342+00:00"},
-   "_release_note": "2026-11-17: corpus v2 e0536b0e4a8b99d1 passed pre-registered rule. Bench: 57/57 completed at xhigh/128000. 6.2 list prices are not published."
+   "_max_output_tokens_accepted": {"date": "2026-12-12", "max_output_tokens": 128000, "provider": "openai", "model": "gpt-6.3-astra", "effort": "xhigh", "outcome": "completed", "input_tokens": 1106, "output_tokens": 642, "reasoning_tokens": 480, "response_id": "resp_09f9fb37ca948de2006b1d52c0360487d088f7a30bcecbf938", "observed_in": "resolve_models.py probe at 2026-12-12T13:57:30Z: a one-claim review under review.SYSTEM; the reply parsed as a verdict. Measures budget acceptance and a usable verdict, not capacity for every review."},
+   "_release_note": "2026-12-12: owner decision adopts gpt-6.3-astra; unbenchmarked on corpus v2 by owner directive (no benchmark required). 128,000 max output tokens per OpenAI API docs; live Lor openai/gpt-6.3-astra@xhigh routing observed 2026-12-12; direct review.PROVIDERS acceptance probe recorded in _max_output_tokens_accepted. Prior 2026-11-17: gpt-6.2-astra passed corpus v2 e0536b0e4a8b99d1 pre-registered rule, 57/57 completed at xhigh/128000."
   },
   {
    "name": "sol-tiebreak",

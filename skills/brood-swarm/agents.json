@@ -61,7 +61,8 @@
   "claude/claude-opus-5": "high",
   "claude/claude-opus-5-5": "high",
   "codex/gpt-6.1-sol": "high",
-  "codex/gpt-6.2-sol": "high"
+  "codex/gpt-6.2-sol": "high",
+  "codex/gpt-6.3-astra": "high"
  },
- "_thinking_by_model": "Reasoning effort belongs to the MODEL, not the project. Keys are provider/model exactly as a unit resolves them (provider string, or provider prefix plus a separate `model`), so list every spelling that reaches paseo. A model not listed gets default.thinking. Measured 2026-09-04: high resolves on claude, whose bare default is auto, and claude/opus expanded to claude-opus-5. Measured 2026-11-23 on Paseo 0.17.4: claude/claude-opus-5-5 resolves at high and answers OPUS55-OK. The older 6-series Sol/Luna dispatch defaults were unmeasured; Sol 6.1 high was canaried on 2026-11-06; pass the intended effort and inspect the launched agent. Gate effort is configured separately in brood-review-gate/reviewers.json."
+ "_thinking_by_model": "Reasoning effort belongs to the MODEL, not the project. Keys are provider/model exactly as a unit resolves them (provider string, or provider prefix plus a separate `model`), so list every spelling that reaches paseo. A model not listed gets default.thinking. Measured 2026-09-04: high resolves on claude, whose bare default is auto, and claude/opus expanded to claude-opus-5. Measured 2026-11-23 on Paseo 0.17.4: claude/claude-opus-5-5 resolves at high and answers OPUS55-OK. The older 6-series Sol/Luna dispatch defaults were unmeasured; Sol 6.1 high was canaried on 2026-11-06; codex/gpt-6.3-astra high is owner intent from 2026-12-12, with Codex dispatch not yet canaried; pass the intended effort and inspect the launched agent. Gate effort is configured separately in brood-review-gate/reviewers.json."
 }
