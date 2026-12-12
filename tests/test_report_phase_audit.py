@@ -55,11 +55,11 @@ class Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.project = self.tmp / "project"
         self.project.mkdir()
         self.external = self.tmp / "external"
-        self.repo = self.tmp / "code"
+        self.repo = self.project / "code"
         (self.repo / "scripts").mkdir(parents=True)
         self.script = self.repo / "scripts" / "train.py"
         self.script.write_text("print('train')\n")
@@ -87,9 +87,14 @@ class Base(unittest.TestCase):
         (self.project / "plan.json").write_text(json.dumps(
             dict({"project": "p", "units": units}, **extra)))
 
-    def pin_receipt(self, v, **entrypoint):
+    def use_external_repo(self):
+        self.repo = self.repo.rename(self.tmp / "code")
+        self.script = self.repo / "scripts" / "train.py"
+        self.plan([{"id": "u", "kind": "code", "repo": "../code", "phase": "phase-1"}])
+
+    def pin_receipt(self, v, *, driver_index=0, **entrypoint):
         pin, = v["pinned_receipts"]
-        driver = v["pinned_scripts"][0]
+        driver = v["pinned_scripts"][driver_index]
         ep = {k: driver[k] for k in ("mode", "path", "repo_relpath", "git_commit")}
         ep.update(script_sha256=driver["sha256"])
         ep.update(entrypoint)
@@ -220,7 +225,7 @@ class TestPhaseAudit(Base):
 
     def test_live_plan_and_declared_code_repo_bindings(self):
         plan = self.project / "plan.json"
-        self.plan([{"id": "u", "kind": "code", "repo": "../code", "phase": "phase-1"}])
+        self.plan([{"id": "u", "kind": "code", "repo": "code", "phase": "phase-1"}])
         v = self.verdict()
         v["plan_sha256"] = sha(plan)
         copy = self.tmp / "plan-copy.json"
@@ -236,7 +241,7 @@ class TestPhaseAudit(Base):
             self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
 
     def test_committed_driver_must_be_in_a_declared_repo(self):
-        self.plan([{"id": "u", "kind": "code", "repo": "../code", "phase": "phase-1"}])
+        self.plan([{"id": "u", "kind": "code", "repo": "code", "phase": "phase-1"}])
         v = self.verdict()
         self.assert_verdict(v, "PASS", 0)
         other = self.tmp / "other-code"
@@ -254,6 +259,29 @@ class TestPhaseAudit(Base):
         self.assertFalse(row["eligible"])
         self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
 
+    def test_committed_blob_path_must_be_relative_to_git_toplevel(self):
+        # Both lookups below can find a valid blob at the claimed Git path.
+        # Neither claimed path denotes the script named by the receipt.
+        top = self.repo / "train.py"
+        top.write_bytes(self.script.read_bytes())
+        git(self.repo, "add", "train.py")
+        git(self.repo, "commit", "-qm", "top-level train")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
+        nested = self.repo / "nested" / "scripts" / "train.py"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("print('not the committed script')\n")
+        for declared in (False, True):
+            if declared:
+                self.plan([{"id": "u", "kind": "code", "repo": "code", "phase": "phase-1"}])
+            for path, rel in ((self.script, "train.py"), (nested, "scripts/train.py")):
+                with self.subTest(declared=declared, path=path):
+                    v = self.verdict()
+                    v["pinned_scripts"][0].update(path=str(path), repo_relpath=rel,
+                                                  sha256=sha(self.repo / rel))
+                    self.pin_receipt(v)
+                    issue, = self.assert_verdict(v, "STALE", 1)["freshness_issues"]
+                    self.assertEqual(issue["code"], "PROJECT_MISMATCH")
+
     def pin_plan(self, v):
         plan = self.project / "plan.json"
         v["plan_sha256"] = sha(plan)
@@ -261,7 +289,7 @@ class TestPhaseAudit(Base):
         return plan
 
     def test_committed_driver_survives_later_worktree_symlink(self):
-        self.plan([{"id": "u", "kind": "code", "repo": "../code"}],
+        self.plan([{"id": "u", "kind": "code", "repo": "code"}],
                   phases=["phase-1", "phase-2"])
         path = self.audit()
         flags = ("--phase", "phase-1", "--phase-audit", path)
@@ -272,6 +300,11 @@ class TestPhaseAudit(Base):
         self.script.symlink_to(target.name)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "phase 2 driver refactor")
+        self.assert_status(flags, "PASS", 0, freshness="FRESH")
+        # The live leaf is irrelevant even if its new target is outside all roots.
+        self.script.unlink()
+        target = target.rename(self.tmp / "train_v2.py")
+        self.script.symlink_to(target)
         self.assert_status(flags, "PASS", 0, freshness="FRESH")
 
     def test_named_waiver_authorizes_live_plan_mismatch(self):
@@ -308,29 +341,62 @@ class TestPhaseAudit(Base):
     def test_relative_spec_binds_without_a_plan_pin(self):
         v = self.verdict()
         v["pinned_specs"][0]["path"] = "PLAN.md"
-        with self.subTest(pins="mixed absolute and relative"):
-            self.assert_verdict(v, "PASS", 0)
-        self.project = self.tmp / "other"
-        self.project.mkdir()
-        (self.project / "PLAN.md").write_bytes(self.spec.read_bytes())
-        self.plan([{"id": "u2", "kind": "slurm", "phase": "phase-1"}])
-        v["pinned_specs"][0]["path"] = str(self.project / "PLAN.md")
-        relative = {key: [dict(r, path=os.path.relpath(r["path"], self.project))
-                          for r in v[key]] for key in PA.PIN_ROWS}
-        with self.subTest(pins="all relative, no foreign absolute pins"):
-            self.assert_verdict(dict(v, **relative), "PASS", 0)
+        self.assert_verdict(v, "PASS", 0)
+        for key in PA.PIN_ROWS:
+            for row in v[key]:
+                row["path"] = os.path.relpath(self.project / row["path"], self.project)
+        self.assert_verdict(v, "PASS", 0)
 
-    def test_relative_spec_cannot_bind_foreign_verdict_without_a_plan_pin(self):
+    def test_copied_spec_cannot_bind_foreign_evidence_without_a_plan_pin(self):
         v = self.verdict()
         self.project = self.tmp / "other"
         self.project.mkdir()
-        (self.project / "PLAN.md").write_bytes(self.spec.read_bytes())
+        copy = self.project / "PLAN.md"
+        copy.write_bytes(self.spec.read_bytes())
         self.plan([{"id": "different", "kind": "slurm", "phase": "phase-1"}])
-        v["pinned_specs"][0]["path"] = "PLAN.md"
-        row = self.assert_verdict(v, "STALE", 1)
-        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+        for spec_path in (str(copy), "PLAN.md"):
+            v["pinned_specs"][0]["path"] = spec_path
+            for relative in (False, True):
+                with self.subTest(spec_path=spec_path, relative_evidence=relative):
+                    pins = {key: [dict(r, path=os.path.relpath(r["path"], self.project))
+                                  for r in v[key]] for key in PA.PIN_ROWS if key != "pinned_specs"}
+                    candidate = dict(v, **pins) if relative else v
+                    issue, = self.assert_verdict(candidate, "STALE", 1)["freshness_issues"]
+                    self.assertEqual(issue["code"], "PROJECT_MISMATCH")
         self.pin_plan(v)
         self.assert_verdict(v, "PASS", 0)
+
+    def test_relative_spec_binds_external_declared_repo_and_run_root(self):
+        self.use_external_repo()
+        runs = self.external / "runs"
+        runs.parent.mkdir()
+        (self.project / "runs").rename(runs)
+        self.receipt = runs / "run-a" / self.receipt.name
+        self.metrics = runs / "run-a" / self.metrics.name
+        self.binary = runs / "run-a" / self.binary.name
+        self.manifest = self.manifest.rename(runs / "manifest.json")
+        v = self.verdict()
+        v["pinned_specs"][0]["path"] = "PLAN.md"
+        self.findings.unlink()
+        v["pinned_artifacts"].pop()
+        self.pin_receipt(v)
+        alias = self.external / "runs-alias"
+        alias.symlink_to(runs, target_is_directory=True)
+        for root in (runs, alias):
+            with self.subTest(run_root=root):
+                self.assert_status(("--phase-audit", self.audit(v), "--root", root),
+                                   "PASS", 0, freshness="FRESH")
+
+        # A valid declared commit and a local manifest cannot authorize foreign receipts/results.
+        local_manifest = self.project / self.manifest.name
+        local_manifest.write_bytes(self.manifest.read_bytes())
+        v["pinned_specs"][1]["path"] = str(local_manifest)
+        for spec_path in ("PLAN.md", str(self.spec)):
+            with self.subTest(spec_path=spec_path):
+                v["pinned_specs"][0]["path"] = spec_path
+                issue, = self.assert_verdict(v, "STALE", 1, "--root",
+                                             self.external / "other-runs")["freshness_issues"]
+                self.assertEqual((issue["code"], issue["path"]), ("PROJECT_MISMATCH", str(self.receipt)))
 
     def test_missing_project_binding_fields_are_invalid_and_never_raise(self):
         for absent in ("plan_sha256", "spec"):
@@ -552,6 +618,58 @@ class TestPhaseAudit(Base):
                 row = self.assert_verdict(v, "STALE", 1)
                 issue, = row["freshness_issues"]
                 self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+
+    def test_receipt_can_match_any_pinned_driver_for_its_run(self):
+        other = self.script.with_name("other.py")
+        other.write_text("print('other driver')\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "another driver")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
+        v = self.verdict()
+        driver, = v["pinned_scripts"]
+        v["pinned_scripts"].append(dict(driver, path=str(other), repo_relpath="scripts/other.py",
+                                        sha256=sha(other)))
+        self.pin_receipt(v, driver_index=1)
+        with self.subTest("entrypoint is second"):
+            self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0, freshness="FRESH")
+        v["pinned_scripts"].reverse()
+        with self.subTest("entrypoint is first"):
+            self.assert_verdict(v, "PASS", 0)
+
+        # Every script must still have a valid pin, and one full driver identity
+        # (rather than a digest from one row and path/commit from another) must match.
+        v["pinned_scripts"][1]["sha256"] = "0" * 64
+        row = self.assert_verdict(v, "STALE", 1)
+        self.assertIn("SHA_MISMATCH", {issue["code"] for issue in row["freshness_issues"]})
+        v["pinned_scripts"][1]["sha256"] = sha(self.script)
+        self.pin_receipt(v, script_sha256=sha(self.script))
+        issue, = self.assert_verdict(v, "STALE", 1)["freshness_issues"]
+        self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+
+    def test_symlinked_workspace_keeps_driver_and_receipt_fresh(self):
+        self.use_external_repo()
+        real_project = self.project
+        aliases = self.tmp / "aliases"
+        aliases.mkdir()
+        workspace_link = aliases / "workspace"
+        project_link = aliases / "project"
+        workspace_link.symlink_to(self.tmp, target_is_directory=True)
+        project_link.symlink_to(real_project, target_is_directory=True)
+        v = self.verdict()
+        self.pin_receipt(v, path="../../../code/scripts/train.py")
+        for project, driver_path, receipt_path in (
+            (real_project, self.script, "runs/run-a/verification.json"),
+            (workspace_link / "project", self.script, "runs/run-a/verification.json"),
+            (project_link, "../code/scripts/train.py", "runs/run-a/verification.json"),
+            (real_project, project_link / "../code/scripts/train.py",
+             project_link / "runs/run-a/verification.json"),
+        ):
+            with self.subTest(project=project, driver=driver_path, receipt=receipt_path):
+                self.project = project
+                v["pinned_scripts"][0]["path"] = str(driver_path)
+                v["pinned_receipts"][0]["path"] = str(receipt_path)
+                self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0, freshness="FRESH")
+                self.assertEqual(PA.check_freshness(v, project)["freshness"], "FRESH")
 
     def test_missing_and_non_regular_pins(self):
         path = self.audit()

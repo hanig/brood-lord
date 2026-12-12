@@ -1656,7 +1656,7 @@ def main(argv=None):
                 return 2
     data["phase_audit"] = PA.evaluate_phase_audits(
         plan, args.project, audit_paths=args.phase_audit, waiver_paths=args.phase_audit_waived,
-        verify_large=args.verify_large_digests, selected=args.phase)
+        verify_large=args.verify_large_digests, selected=args.phase, runs_root=data["runs_root"])
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")

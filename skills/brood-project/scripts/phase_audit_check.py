@@ -317,6 +317,12 @@ def _resolve(path, base):
     return path if os.path.isabs(path) else os.path.join(base, path)
 
 
+def _real_parent_path(path):
+    """Resolve aliases in the parent, but keep the historical file name."""
+    parent, name = os.path.split(path)
+    return os.path.join(os.path.realpath(parent), name)
+
+
 def _issue(code, path, detail):
     return {"code": code, "path": path, "detail": detail}
 
@@ -352,6 +358,14 @@ def _check_digest(path, live, pinned):
     return None
 
 
+def _driver_matches(entry, entry_path, driver, project_dir):
+    return (entry.get("script_sha256") == driver["sha256"]
+            and entry.get("mode") == driver["mode"]
+            and entry_path == _real_parent_path(_resolve(driver["path"], project_dir))
+            and (driver["mode"] != "committed" or all(
+                entry.get(k) == driver[k] for k in ("repo_relpath", "git_commit"))))
+
+
 def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     problem = _check_pin(path, row["sha256"], limit=SMALL_LIMIT, rehash=False)
     if problem:
@@ -382,22 +396,17 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
             or prov["provenance_schema_version"] != 1 or prov.get("result_tier") != "promoted"
             or prov.get("phase_id") != phase_id):
         return mismatch("expected schema-v1 promoted provenance for phase %s" % phase_id)
-    entry = prov.get("entrypoint")
-    for driver in drivers:
-        if not isinstance(entry, dict) or entry.get("script_sha256") != driver["sha256"]:
-            return mismatch("entrypoint script digest does not match the pinned driver")
-        if entry.get("mode") != driver["mode"]:
-            return mismatch("entrypoint mode does not match the pinned driver")
+    if drivers:
+        entry = prov.get("entrypoint")
+        ep_path = entry.get("path") if isinstance(entry, dict) else None
+        if not _text(ep_path) or "\0" in ep_path:
+            return mismatch("entrypoint has no valid path")
         # Receipt paths are relative to the receipt; verdict paths to the project.
-        # For a historical driver compare the names, not today's symlink targets.
-        ep_path = entry.get("path")
-        if (not _text(ep_path) or "\0" in ep_path or
-                os.path.normpath(_resolve(ep_path, os.path.dirname(path))) !=
-                os.path.normpath(_resolve(driver["path"], project_dir))):
-            return mismatch("entrypoint path does not match the pinned driver")
-        if driver["mode"] == "committed" and any(
-                entry.get(k) != driver[k] for k in ("repo_relpath", "git_commit")):
-            return mismatch("entrypoint repository path or commit does not match the pinned driver")
+        ep_path = _real_parent_path(_resolve(ep_path, os.path.dirname(path)))
+        # A receipt attests one entrypoint. Other script pins still have their
+        # own freshness checks, but need not be the receipt's entrypoint.
+        if not any(_driver_matches(entry, ep_path, d, project_dir) for d in drivers):
+            return mismatch("entrypoint identity does not match any pinned driver")
     outputs = prov.get("outputs", [])
     if not isinstance(outputs, list):
         return mismatch("provenance outputs are not a list")
@@ -428,16 +437,20 @@ def _check_blob(row, path, verify_large, repo_roots):
     oid, rel = row["git_commit"], row["repo_relpath"]
     if not oid or not rel or any(p in ("", ".", "..") for p in rel.split("/")):
         return _issue("UNPINNED", path, "missing or invalid commit or repository path")
-    # Split off the historical Git path lexically. Compare only repository
-    # roots by file identity, without following live symlinks below them.
-    prefix, sep, tail = os.path.normpath(path).rpartition("/" + rel)
+    # Resolve workspace aliases, but never use the current driver leaf's target
+    # to select a historical blob. The stripped prefix must be a worktree root.
+    prefix, sep, tail = _real_parent_path(path).rpartition("/" + rel)
     root = (prefix or "/") if sep and not tail else None
+    if root is None:
+        return _issue("PROJECT_MISMATCH", path, "script path does not end in %s" % rel)
     if repo_roots:
-        repo = next((r for r in repo_roots if root and CA._path_within(root, r) == []), None)
+        repo = next((r for r in repo_roots if CA._path_within(root, r) == []), None)
         if repo is None:
             return _issue("PROJECT_MISMATCH", path, "script path does not match %s in a declared code repo" % rel)
     else:
-        repo = CA.git_toplevel(root) if root else None
+        repo = CA.git_toplevel(root)
+        if repo and os.path.realpath(root) != os.path.realpath(repo):
+            return _issue("PROJECT_MISMATCH", path, "script path does not match %s from the repository root" % rel)
     if not repo or not _has_commit(repo, oid):
         return _issue("COMMIT_MISSING", path, "commit %s not found in local repo" % oid)
     ref = "%s:%s" % (oid, rel)
@@ -460,6 +473,7 @@ def _check_blob(row, path, verify_large, repo_roots):
 
 def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
     """Check a validated verdict; `gaps` are provenance, not freshness."""
+    project_dir = os.path.realpath(project_dir)
     issues, gaps = [], []
     drivers, results = {}, {}
     for row in verdict["pinned_scripts"]:
@@ -570,39 +584,45 @@ def _inside(path, directory):
     return os.path.commonpath((os.path.realpath(path), root)) == root
 
 
-def _relative_spec_binds(verdict, project_dir):
-    # A copied PLAN.md cannot anchor a verdict whose other evidence is all
-    # outside this project and includes absolute pins to the original files.
-    foreign_absolute = False
+def _foreign_evidence(verdict, project_dir, allowed_roots):
+    # A copied spec does not authorize pins into another project, no matter how
+    # the verdict spells their paths. Roots are canonical and come from the
+    # current project, not the verdict.
     for key in PIN_ROWS:
         for row in verdict[key]:
-            raw = row["path"]
-            if raw is None:
+            if row["path"] is None or (key == "pinned_specs" and row["role"] == "spec"):
                 continue
-            if _inside(_resolve(raw, project_dir), project_dir):
-                if key != "pinned_specs":
-                    return True
-            elif os.path.isabs(os.path.expanduser(raw)):
-                foreign_absolute = True
-    return not foreign_absolute
+            path = _resolve(row["path"], project_dir)
+            resolved = (_real_parent_path(path)
+                        if key == "pinned_scripts" and row["mode"] == "committed"
+                        else os.path.realpath(path))
+            if not any(os.path.commonpath((resolved, root)) == root for root in allowed_roots):
+                return path
+    return None
 
 
-def _project_mismatch(verdict, project_dir, repos):
+def _project_mismatch(verdict, project_dir, repos, runs_root=None):
     plan = os.path.join(project_dir, "plan.json")
     spec = os.path.join(project_dir, "PLAN.md")
     pin = next((r for r in verdict["pinned_specs"] if r["role"] == "spec"), None)
     if pin is None:
         return _issue("PROJECT_MISMATCH", spec, "verdict has no spec pin")
     path = _resolve(pin["path"], project_dir)
-    live_plan, plan_sha = os.path.lexists(plan), verdict.get("plan_sha256")
+    plan_sha = verdict.get("plan_sha256")
     in_project = _inside(path, project_dir)
-    if live_plan and plan_sha and _check_pin(plan, plan_sha):
-        return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
-    if live_plan and plan_sha is None:
+    if plan_sha is not None:
+        if _check_pin(plan, plan_sha):
+            return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
+    else:
         if not in_project:
             return _issue("PROJECT_MISMATCH", path, "without a plan pin the spec must be inside this project")
-        if not os.path.isabs(os.path.expanduser(pin["path"])) and not _relative_spec_binds(verdict, project_dir):
-            return _issue("PROJECT_MISMATCH", path, "relative spec does not bind foreign absolute evidence")
+        allowed_roots = [os.path.realpath(project_dir)] + [r["repo"] for r in repos.get("repos", ())]
+        if runs_root is not None:
+            allowed_roots.append(os.path.realpath(runs_root))
+        foreign = _foreign_evidence(verdict, project_dir, allowed_roots)
+        if foreign is not None:
+            return _issue("PROJECT_MISMATCH", foreign,
+                          "without a plan pin evidence must be in the project, a declared code repo, or the run root")
     if not in_project and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
         return _issue("PROJECT_MISMATCH", path, "spec does not belong to this project")
     if repos["applicable"] and not any(_has_commit(r["repo"], verdict["repo_commit"])
@@ -612,9 +632,9 @@ def _project_mismatch(verdict, project_dir, repos):
 
 
 def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
-                          verify_large=False, selected=()):
+                          verify_large=False, selected=(), *, runs_root=None):
     """Judge phase-audit eligibility from files and offline git."""
-    project_dir = os.path.abspath(str(project_dir))
+    project_dir = os.path.realpath(project_dir)
     declared, applicable, plan_error, errors = plan_phases(plan)
     if plan_error:
         errors = [plan_error]
@@ -669,7 +689,7 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
                                                   ", ".join(dupes[pid])))
         if verdict is not None:
             row.update(_facts(verdict))
-            mismatch = _project_mismatch(verdict, project_dir, repos)
+            mismatch = _project_mismatch(verdict, project_dir, repos, runs_root=runs_root)
             if mismatch:
                 fresh = {"freshness": "STALE", "issues": [mismatch], "gaps": []}
             else:
