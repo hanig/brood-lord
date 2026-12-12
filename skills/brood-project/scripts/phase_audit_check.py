@@ -2,7 +2,9 @@
 """Offline phase verdict and waiver gate (stdlib, Python 3.9+).
 
 Mirrors brood-conclave's v1 schema without importing it. Live pins and
-committed driver blobs decide freshness, not HEAD. A waiver is never PASS.
+committed driver blobs decide freshness, not HEAD. Offline validation checks
+schema consistency and live content pins, not cryptographic panel origin.
+A waiver is never PASS.
 """
 import datetime as _dt
 import hashlib
@@ -322,9 +324,22 @@ def sha256_file(path):
             digest.update(block)
 
 
-def _resolve(path, base):
+def _resolve(path, base, *, lexical_relative=False):
     path = os.path.expanduser(str(path))
-    return path if os.path.isabs(path) else os.path.join(base, path)
+    if os.path.isabs(path):
+        # Keep any symlink/.. segments in the absolute workspace prefix.
+        return path
+    path = os.path.join(base, path)
+    return os.path.normpath(path) if lexical_relative else path
+
+
+def _committed_repo_root(path, rel):
+    if not rel:
+        return None
+    # The Git path names a historical tree, so only the root prefix may be
+    # resolved through today's filesystem (including workspace symlinks).
+    prefix, sep, tail = path.rpartition("/" + rel)
+    return os.path.realpath(prefix or "/") if sep and not tail else None
 
 
 def _real_parent_path(path):
@@ -459,10 +474,8 @@ def _check_blob(row, path, verify_large, repo_roots):
     oid, rel = row["git_commit"], row["repo_relpath"]
     if not oid or not rel or any(p in ("", ".", "..") for p in rel.split("/")):
         return _issue("UNPINNED", path, "missing or invalid commit or repository path")
-    # Resolve workspace aliases, but never use the current driver leaf's target
-    # to select a historical blob. The stripped prefix must be a worktree root.
-    prefix, sep, tail = _real_parent_path(path).rpartition("/" + rel)
-    root = (prefix or "/") if sep and not tail else None
+    # The stripped prefix must be a worktree root.
+    root = _committed_repo_root(path, rel)
     if root is None:
         return _issue("PROJECT_MISMATCH", path, "script path does not end in %s" % rel)
     if repo_roots:
@@ -471,7 +484,7 @@ def _check_blob(row, path, verify_large, repo_roots):
             return _issue("PROJECT_MISMATCH", path, "script path does not match %s in a declared code repo" % rel)
     else:
         repo = CA.git_toplevel(root)
-        if repo and os.path.realpath(root) != os.path.realpath(repo):
+        if repo and root != os.path.realpath(repo):
             return _issue("PROJECT_MISMATCH", path, "script path does not match %s from the repository root" % rel)
     if not repo or not _has_commit(repo, oid):
         return _issue("COMMIT_MISSING", path, "commit %s not found in local repo" % oid)
@@ -520,8 +533,9 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
                 label = row.get("run_id") or row.get("role") or key
                 issues.append(_issue("UNPINNED", None, "no path for %s" % label))
                 continue
-            path = _resolve(row["path"], project_dir)
-            if key == "pinned_scripts" and row["mode"] == "committed":
+            committed = key == "pinned_scripts" and row["mode"] == "committed"
+            path = _resolve(row["path"], project_dir, lexical_relative=committed)
+            if committed:
                 problem = _check_blob(row, path, verify_large, repo_roots)
             elif key == "pinned_receipts":
                 run_id = row["run_id"]
@@ -607,10 +621,10 @@ def _waiver_row(path, waiver, project_dir, verify_large):
     return row
 
 
-def _inside(path, directory, *, keep_leaf=False):
+def _inside(path, directory, *, resolve=True):
     try:
         root = os.path.realpath(directory)
-        resolved = _real_parent_path(path) if keep_leaf else os.path.realpath(path)
+        resolved = os.path.realpath(path) if resolve else path
         return os.path.commonpath((resolved, root)) == root
     except ValueError:  # Includes UnicodeError.
         return False
@@ -624,9 +638,16 @@ def _foreign_evidence(verdict, project_dir, allowed_roots):
         for row in verdict[key]:
             if row["path"] is None or (key == "pinned_specs" and row["role"] == "spec"):
                 continue
-            path = _resolve(row["path"], project_dir)
             committed = key == "pinned_scripts" and row["mode"] == "committed"
-            if not any(_inside(path, root, keep_leaf=committed) for root in allowed_roots):
+            path = _resolve(row["path"], project_dir, lexical_relative=committed)
+            location = path
+            if committed:
+                rel = row["repo_relpath"]
+                repo = _committed_repo_root(path, rel)
+                if repo is None:
+                    return path
+                location = os.path.join(repo, rel)
+            if not any(_inside(location, root, resolve=not committed) for root in allowed_roots):
                 return path
     return None
 

@@ -73,4 +73,4 @@ An owner waiver (`--phase-audit-waived FILE`) renders `WAIVED` with its approver
  "scoped_artifact_hashes": {"/abs/path/findings.json": "<64-hex sha256>"}}
 ```
 
-Without `--require-phase-audit` the section is informational. Even in informational mode, `--out` cannot overwrite evidence. A `pass` bounds what the panel found; it does not prove the results right. <!-- declaration: phase.spec-audit -->
+Without `--require-phase-audit` the section is informational. Even in informational mode, `--out` cannot overwrite evidence. Offline validation checks schema consistency and live content pins, not cryptographic panel origin. A `pass` bounds what the panel found; it does not prove the results right. <!-- declaration: phase.spec-audit -->

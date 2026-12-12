@@ -308,6 +308,50 @@ class TestPhaseAudit(Base):
         self.script.symlink_to(target)
         self.assert_status(flags, "PASS", 0, freshness="FRESH")
 
+    def test_committed_driver_survives_later_directory_symlink(self):
+        self.plan([{"id": "u", "kind": "code", "repo": "code"}],
+                  phases=["phase-1", "phase-2"])
+        path = self.audit()
+        flags = ("--phase", "phase-1", "--phase-audit", path)
+        self.assert_status(flags, "PASS", 0, freshness="FRESH")
+
+        scripts = self.repo / "scripts"
+        drivers = scripts.rename(self.repo / "drivers")
+        (drivers / "train.py").write_text("print('train v2')\n")
+        scripts.symlink_to("drivers", target_is_directory=True)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "phase 2 move scripts to drivers")
+        with self.subTest(target="inside the repo"):
+            code, result, err = self.gate(*flags)
+            row = self.phase_row(result)
+            self.assertEqual((row["display_status"], row["freshness"], code),
+                             ("PASS", "FRESH", 0), err or row["freshness_issues"])
+
+        scripts.unlink()
+        scripts.symlink_to(drivers.rename(self.tmp / "drivers"), target_is_directory=True)
+        with self.subTest(target="outside the allowed roots"):
+            code, result, err = self.gate(*flags)
+            row = self.phase_row(result)
+            self.assertEqual((row["display_status"], row["freshness"], code),
+                             ("PASS", "FRESH", 0), err or row["freshness_issues"])
+
+    def test_committed_driver_can_live_in_a_project_below_repo_root(self):
+        # With no declared code repo, a driver can be inside the project even
+        # though its Git worktree root is above the project directory.
+        self.script = self.project / "train.py"
+        self.script.write_text("print('train')\n")
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "add", "project/train.py")
+        git(self.tmp, "commit", "-qm", "driver in nested project")
+        self.commit = git(self.tmp, "rev-parse", "HEAD")
+        v = self.verdict()
+        driver, = v["pinned_scripts"]
+        driver.update(path="./train.py", repo_relpath="project/train.py")
+        self.pin_receipt(v, path="../../train.py")
+        with tempfile.TemporaryDirectory() as state:
+            self.external = Path(state)
+            self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0, freshness="FRESH")
+
     def test_named_waiver_authorizes_live_plan_mismatch(self):
         v = self.verdict()
         plan = self.pin_plan(v)
