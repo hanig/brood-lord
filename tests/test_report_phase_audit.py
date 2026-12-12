@@ -87,17 +87,27 @@ class Base(unittest.TestCase):
         (self.project / "plan.json").write_text(json.dumps(
             dict({"project": "p", "units": units}, **extra)))
 
-    def pin_receipt(self, v):
+    def pin_receipt(self, v, **entrypoint):
         pin, = v["pinned_receipts"]
+        driver = v["pinned_scripts"][0]
+        ep = {k: driver[k] for k in ("mode", "path", "repo_relpath", "git_commit")}
+        ep.update(script_sha256=driver["sha256"])
+        ep.update(entrypoint)
         provenance = {
             "provenance_schema_version": 1, "result_tier": "promoted",
-            "phase_id": v["phase_id"],
-            "entrypoint": {"script_sha256": v["pinned_scripts"][0]["sha256"]},
+            "phase_id": v["phase_id"], "entrypoint": ep,
             "outputs": [{"sha256": r["sha256"]} for key in PA.RESULT_ROWS for r in v[key]],
         }
         path = Path(pin["path"])
         path.write_text(json.dumps({"state": "SCIENTIFIC_PASS", "provenance": provenance}))
         pin["sha256"] = sha(path)
+
+    def legacy_verdict(self, phase="phase-1"):
+        v = self.verdict(phase=phase)
+        v["pinned_scripts"][0].update(mode="legacy_pinned", repo_relpath=None, git_commit=None)
+        v["legacy_pinned_runs"] = ["run-a"]
+        self.pin_receipt(v)
+        return v
 
     def verdict(self, status="pass", phase="phase-1"):
         seats = ["s1", "s2", "s3", "s4"]
@@ -250,6 +260,20 @@ class TestPhaseAudit(Base):
         v["pinned_specs"].append(dict(role="plan", path=str(plan), sha256=v["plan_sha256"]))
         return plan
 
+    def test_committed_driver_survives_later_worktree_symlink(self):
+        self.plan([{"id": "u", "kind": "code", "repo": "../code"}],
+                  phases=["phase-1", "phase-2"])
+        path = self.audit()
+        flags = ("--phase", "phase-1", "--phase-audit", path)
+        self.assert_status(flags, "PASS", 0, freshness="FRESH")
+        target = self.script.with_name("train_v2.py")
+        self.script.rename(target)
+        target.write_text("print('train v2')\n")
+        self.script.symlink_to(target.name)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "phase 2 driver refactor")
+        self.assert_status(flags, "PASS", 0, freshness="FRESH")
+
     def test_named_waiver_authorizes_live_plan_mismatch(self):
         v = self.verdict()
         plan = self.pin_plan(v)
@@ -281,7 +305,22 @@ class TestPhaseAudit(Base):
         self.pin_plan(v)
         self.assert_verdict(v, "PASS", 0)
 
-    def test_relative_spec_cannot_bind_verdict_without_a_plan_pin(self):
+    def test_relative_spec_binds_without_a_plan_pin(self):
+        v = self.verdict()
+        v["pinned_specs"][0]["path"] = "PLAN.md"
+        with self.subTest(pins="mixed absolute and relative"):
+            self.assert_verdict(v, "PASS", 0)
+        self.project = self.tmp / "other"
+        self.project.mkdir()
+        (self.project / "PLAN.md").write_bytes(self.spec.read_bytes())
+        self.plan([{"id": "u2", "kind": "slurm", "phase": "phase-1"}])
+        v["pinned_specs"][0]["path"] = str(self.project / "PLAN.md")
+        relative = {key: [dict(r, path=os.path.relpath(r["path"], self.project))
+                          for r in v[key]] for key in PA.PIN_ROWS}
+        with self.subTest(pins="all relative, no foreign absolute pins"):
+            self.assert_verdict(dict(v, **relative), "PASS", 0)
+
+    def test_relative_spec_cannot_bind_foreign_verdict_without_a_plan_pin(self):
         v = self.verdict()
         self.project = self.tmp / "other"
         self.project.mkdir()
@@ -292,6 +331,23 @@ class TestPhaseAudit(Base):
         self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
         self.pin_plan(v)
         self.assert_verdict(v, "PASS", 0)
+
+    def test_missing_project_binding_fields_are_invalid_and_never_raise(self):
+        for absent in ("plan_sha256", "spec"):
+            with self.subTest(absent=absent):
+                v = self.verdict()
+                if absent == "plan_sha256":
+                    del v[absent]
+                else:
+                    v["pinned_specs"] = [r for r in v["pinned_specs"] if r["role"] != "spec"]
+                row = self.assert_verdict(v, "INVALID", 1)
+                self.assertTrue(row["errors"])
+                # Defense in depth: validation rejects both, but the helper must not throw.
+                issue = PA._project_mismatch(v, self.project, {"applicable": False})
+                if absent == "spec":
+                    self.assertEqual(issue["code"], "PROJECT_MISMATCH")
+                else:
+                    self.assertIsNone(issue)
 
     def test_pass_requires_joined_run_ids(self):
         for key, field, run in (
@@ -435,6 +491,7 @@ class TestPhaseAudit(Base):
         git(self.repo, "commit", "-qm", "later")
         self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0)
         v["pinned_scripts"][0]["git_commit"] = "0" * 40
+        self.pin_receipt(v)
         row = self.assert_status(("--phase-audit", self.audit(v)), "STALE", 1)
         self.assertEqual(row["freshness_issues"][0]["code"], "COMMIT_MISSING")
 
@@ -481,6 +538,21 @@ class TestPhaseAudit(Base):
                 self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
                 self.assertEqual(issue["path"], str(self.receipt))
 
+    def test_receipt_binds_driver_identity_not_only_its_digest(self):
+        v = self.verdict()
+        scratch = self.tmp / "scratch.py"
+        scratch.write_bytes(self.script.read_bytes())
+        self.pin_receipt(v, path=os.path.relpath(self.script, self.receipt.parent))
+        self.assert_verdict(v, "PASS", 0)
+        for changes in (dict(mode="legacy_pinned", path=str(scratch), repo_relpath=None, git_commit=None),
+                        dict(mode="legacy_pinned"), dict(path=str(scratch)),
+                        dict(repo_relpath="scripts/other.py"), dict(git_commit="0" * 40)):
+            with self.subTest(entrypoint=changes):
+                self.pin_receipt(v, **changes)
+                row = self.assert_verdict(v, "STALE", 1)
+                issue, = row["freshness_issues"]
+                self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+
     def test_missing_and_non_regular_pins(self):
         path = self.audit()
         self.receipt.unlink()
@@ -523,6 +595,30 @@ class TestPhaseAudit(Base):
         row = self.assert_status(("--phase-audit", path), "STALE", 1)
         self.assertEqual(row["freshness_issues"][0]["code"], "MISSING")
 
+    def test_small_binary_pins_rehash_even_when_also_mirrored(self):
+        for size in (1024, PA.SMALL_LIMIT):
+            with self.binary.open("wb") as f:
+                f.truncate(size)
+            v = self.verdict()
+            binary = v["pinned_binary_artifacts"][0]
+            binary["size_bytes"] = size
+            self.pin_receipt(v)
+            mirror = {k: binary[k] for k in ("role", "path", "sha256", "source_run_id")}
+            for mirrored in (False, True):
+                with self.subTest(size=size, mirrored=mirrored):
+                    if mirrored:
+                        v["pinned_artifacts"].append(mirror)
+                    self.assert_verdict(v, "PASS", 0)
+                    with self.binary.open("r+b") as f:
+                        f.write(b"changed")
+                    try:
+                        row = self.assert_verdict(v, "STALE", 1)
+                        self.assertEqual({(i["code"], i["path"]) for i in row["freshness_issues"]},
+                                         {("SHA_MISMATCH", str(self.binary))})
+                    finally:
+                        with self.binary.open("r+b") as f:
+                            f.write(b"\0" * len(b"changed"))
+
     def test_required_coverage_in_plan_order_and_duplicate_refusal(self):
         self.plan([{"id": "u", "kind": "slurm", "phase": "phase-1", "phase_id": "phase-2"}],
                   phases=["phase-0", {"id": "phase-1"}])
@@ -543,6 +639,28 @@ class TestPhaseAudit(Base):
         other = self.audit(self.verdict("hold_rework", "beta"), "other.json")
         self.assertEqual(self.gate("--phase-audit", path, "--phase-audit", other)[0], 1)
         self.assertEqual(self.gate("--phase-audit-waived", self.waive(phase_id="*"))[0], 0)
+
+    def test_waiver_scope_keeps_literal_all_and_preserves_an_independent_pass(self):
+        self.plan([{"id": "u", "kind": "slurm"}])
+        first = self.audit(name="phase1.json")
+        held = self.audit(self.verdict("hold_rework", "phase-2"), "phase2.json")
+        with self.subTest(scope="wildcard waiver of a failing phase"):
+            code, result, err = self.gate("--phase-audit", first, "--phase-audit", held,
+                                           "--phase-audit-waived", self.waive(phase_id="all"))
+            self.assertEqual(code, 0, err)
+            self.assertEqual([(r["phase_id"], r["display_status"]) for r in result["phases"]],
+                             [("phase-1", "PASS"), ("phase-2", "WAIVED")])
+            self.assertIsNone(self.phase_row(result)["waiver"])
+        with self.subTest(scope="matching waiver for literal phase all"):
+            legacy = self.audit(self.legacy_verdict("all"), "all.json")
+            code, result, err = self.gate("--phase-audit", legacy,
+                                           "--phase-audit-waived", self.waive(phase_id="all"))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.phase_row(result, "all")["display_status"], "WAIVED")
+            code, result, err = self.gate("--phase-audit", legacy,
+                                           "--phase-audit-waived", self.waive(phase_id="*"))
+            self.assertEqual(code, 1, err)
+            self.assertEqual(self.phase_row(result, "all")["display_status"], "LEGACY_PINNED")
 
     def test_waiver_covers_failing_verdict_and_html_preserves_its_text(self):
         flags = ("--phase-audit-waived", self.waive())
@@ -580,9 +698,7 @@ class TestPhaseAudit(Base):
         self.assert_status(flags + ("--verify-large-digests",), "WAIVED", 0)
 
     def test_legacy_needs_a_named_waiver(self):
-        v = self.verdict()
-        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
-        v["legacy_pinned_runs"] = ["run-a"]
+        v = self.legacy_verdict()
         flags = ("--phase-audit", self.audit(v))
         self.assert_status(flags, "LEGACY_PINNED", 1)
         self.assert_status(flags + ("--phase-audit-waived", self.waive(phase_id="all")),
@@ -606,9 +722,7 @@ class TestPhaseAudit(Base):
         self.assert_verdict(v, "HOLD_REWORK", 1, *flags)
 
     def test_omitting_legacy_verdict_does_not_allow_wildcard(self):
-        v = self.verdict()
-        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
-        v["legacy_pinned_runs"] = ["run-a"]
+        v = self.legacy_verdict()
         self.audit(v)  # Deliberately omit this verdict from the report.
         for wildcard in ("*", "all"):
             self.assert_status(("--phase-audit-waived", self.waive(phase_id=wildcard)),
@@ -619,9 +733,7 @@ class TestPhaseAudit(Base):
         wild = self.tmp / "wild.json"
         wild.write_bytes(Path(self.waive(phase_id="all", scoped_artifact_hashes={
             str(self.spec): "0" * 64})).read_bytes())
-        v = self.verdict()
-        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
-        v["legacy_pinned_runs"] = ["run-a"]
+        v = self.legacy_verdict()
         code, result, err = self.gate("--phase-audit", self.audit(v),
                                       "--phase-audit-waived", wild,
                                       "--phase-audit-waived", self.waive())

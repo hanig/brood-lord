@@ -176,7 +176,8 @@ def validate_verdict(verdict):
         (_sha(v.get("spec_sha256")) and _sha(v.get("snapshot_manifest_sha256"))
          and (v.get("plan_sha256") is None or _sha(v["plan_sha256"])),
          "spec, plan or snapshot manifest sha256 is invalid"),
-        ("plan_sha256" in v and specs.get("spec") == v.get("spec_sha256")
+        ("plan_sha256" in v, "plan_sha256 must be present (null if not pinned)"),
+        ("spec" in specs and specs["spec"] == v.get("spec_sha256")
          and specs.get("plan") == v.get("plan_sha256")
          and len(specs) == len(rows["pinned_specs"]),
          "spec_sha256 and plan_sha256 must equal their pinned_specs rows"),
@@ -351,7 +352,7 @@ def _check_digest(path, live, pinned):
     return None
 
 
-def _check_receipt(row, path, phase_id, drivers, results):
+def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     problem = _check_pin(path, row["sha256"], limit=SMALL_LIMIT, rehash=False)
     if problem:
         return problem
@@ -382,8 +383,21 @@ def _check_receipt(row, path, phase_id, drivers, results):
             or prov.get("phase_id") != phase_id):
         return mismatch("expected schema-v1 promoted provenance for phase %s" % phase_id)
     entry = prov.get("entrypoint")
-    if any(not isinstance(entry, dict) or entry.get("script_sha256") != digest for digest in drivers):
-        return mismatch("entrypoint script digest does not match the pinned driver")
+    for driver in drivers:
+        if not isinstance(entry, dict) or entry.get("script_sha256") != driver["sha256"]:
+            return mismatch("entrypoint script digest does not match the pinned driver")
+        if entry.get("mode") != driver["mode"]:
+            return mismatch("entrypoint mode does not match the pinned driver")
+        # Receipt paths are relative to the receipt; verdict paths to the project.
+        # For a historical driver compare the names, not today's symlink targets.
+        ep_path = entry.get("path")
+        if (not _text(ep_path) or "\0" in ep_path or
+                os.path.normpath(_resolve(ep_path, os.path.dirname(path))) !=
+                os.path.normpath(_resolve(driver["path"], project_dir))):
+            return mismatch("entrypoint path does not match the pinned driver")
+        if driver["mode"] == "committed" and any(
+                entry.get(k) != driver[k] for k in ("repo_relpath", "git_commit")):
+            return mismatch("entrypoint repository path or commit does not match the pinned driver")
     outputs = prov.get("outputs", [])
     if not isinstance(outputs, list):
         return mismatch("provenance outputs are not a list")
@@ -414,15 +428,16 @@ def _check_blob(row, path, verify_large, repo_roots):
     oid, rel = row["git_commit"], row["repo_relpath"]
     if not oid or not rel or any(p in ("", ".", "..") for p in rel.split("/")):
         return _issue("UNPINNED", path, "missing or invalid commit or repository path")
+    # Split off the historical Git path lexically. Compare only repository
+    # roots by file identity, without following live symlinks below them.
+    prefix, sep, tail = os.path.normpath(path).rpartition("/" + rel)
+    root = (prefix or "/") if sep and not tail else None
     if repo_roots:
-        resolved = os.path.realpath(path)
-        parts = rel.split("/")
-        repo = next((root for root in repo_roots if CA._path_within(resolved, root) == parts), None)
+        repo = next((r for r in repo_roots if root and CA._path_within(root, r) == []), None)
         if repo is None:
             return _issue("PROJECT_MISMATCH", path, "script path does not match %s in a declared code repo" % rel)
     else:
-        root, sep, tail = os.path.normpath(path).rpartition("/" + rel)
-        repo = CA.git_toplevel(root or "/") if sep and not tail else None
+        repo = CA.git_toplevel(root) if root else None
     if not repo or not _has_commit(repo, oid):
         return _issue("COMMIT_MISSING", path, "commit %s not found in local repo" % oid)
     ref = "%s:%s" % (oid, rel)
@@ -449,14 +464,15 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
     drivers, results = {}, {}
     for row in verdict["pinned_scripts"]:
         if row["mode"] in ("committed", "legacy_pinned"):
-            drivers.setdefault(row["run_id"], []).append(row["sha256"])
+            drivers.setdefault(row["run_id"], []).append(row)
     for key in RESULT_ROWS:
         for row in verdict[key]:
             results.setdefault(row["source_run_id"], []).append(row)
-    # PR A also emits a pinned_artifacts row for a promoted binary. Skip its
-    # small-file check only if the same path and digest are already covered.
-    binaries = {(_resolve(r["path"], project_dir), r["sha256"])
-                for r in verdict["pinned_binary_artifacts"]}
+    # The producer mirrors promoted binaries in pinned_artifacts. Only large
+    # mirrors bypass the small-file check; the binary pin checks their size.
+    large_binaries = {(_resolve(r["path"], project_dir), r["sha256"])
+                      for r in verdict["pinned_binary_artifacts"]
+                      if r["size_bytes"] is not None and r["size_bytes"] > SMALL_LIMIT}
     for key in SMALL_ROWS:
         for row in verdict[key]:
             if row["path"] is None:
@@ -469,8 +485,9 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
             elif key == "pinned_receipts":
                 run_id = row["run_id"]
                 problem = _check_receipt(row, path, verdict["phase_id"],
-                                         drivers.get(run_id, ()), results.get(run_id, ()))
-            elif key == "pinned_artifacts" and (path, row["sha256"]) in binaries:
+                                         drivers.get(run_id, ()), results.get(run_id, ()),
+                                         project_dir)
+            elif key == "pinned_artifacts" and (path, row["sha256"]) in large_binaries:
                 continue
             else:
                 limit = MANIFEST_LIMIT if row.get("role") == "phase_manifest" else SMALL_LIMIT
@@ -481,11 +498,12 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
         path = _resolve(row["path"], project_dir)
         if row["digest_source"] == "declared_only":
             gaps.append("%s: digest_source declared_only" % path)
-        problem = _check_pin(path, row["sha256"], size=row["size_bytes"],
-                             rehash=verify_large and row["sha256"] is not None)
+        size = row["size_bytes"]
+        problem = _check_pin(path, row["sha256"], size=size,
+                             rehash=verify_large or (size is not None and size <= SMALL_LIMIT))
         if problem:
             issues.append(problem)
-        elif row["size_bytes"] is None:
+        elif size is None:
             issues.append(_issue("UNPINNED", path, "no size was pinned"))
     return {"freshness": "STALE" if issues else "FRESH", "issues": issues,
             "gaps": gaps}
@@ -552,18 +570,40 @@ def _inside(path, directory):
     return os.path.commonpath((os.path.realpath(path), root)) == root
 
 
+def _relative_spec_binds(verdict, project_dir):
+    # A copied PLAN.md cannot anchor a verdict whose other evidence is all
+    # outside this project and includes absolute pins to the original files.
+    foreign_absolute = False
+    for key in PIN_ROWS:
+        for row in verdict[key]:
+            raw = row["path"]
+            if raw is None:
+                continue
+            if _inside(_resolve(raw, project_dir), project_dir):
+                if key != "pinned_specs":
+                    return True
+            elif os.path.isabs(os.path.expanduser(raw)):
+                foreign_absolute = True
+    return not foreign_absolute
+
+
 def _project_mismatch(verdict, project_dir, repos):
     plan = os.path.join(project_dir, "plan.json")
     spec = os.path.join(project_dir, "PLAN.md")
-    pin = next(r for r in verdict["pinned_specs"] if r["role"] == "spec")
+    pin = next((r for r in verdict["pinned_specs"] if r["role"] == "spec"), None)
+    if pin is None:
+        return _issue("PROJECT_MISMATCH", spec, "verdict has no spec pin")
     path = _resolve(pin["path"], project_dir)
-    live_plan, plan_sha = os.path.lexists(plan), verdict["plan_sha256"]
+    live_plan, plan_sha = os.path.lexists(plan), verdict.get("plan_sha256")
+    in_project = _inside(path, project_dir)
     if live_plan and plan_sha and _check_pin(plan, plan_sha):
         return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
-    if live_plan and plan_sha is None and not (
-            os.path.isabs(pin["path"]) and _inside(path, project_dir)):
-        return _issue("PROJECT_MISMATCH", path, "without a plan pin the spec must be an absolute project path")
-    if not _inside(path, project_dir) and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
+    if live_plan and plan_sha is None:
+        if not in_project:
+            return _issue("PROJECT_MISMATCH", path, "without a plan pin the spec must be inside this project")
+        if not os.path.isabs(os.path.expanduser(pin["path"])) and not _relative_spec_binds(verdict, project_dir):
+            return _issue("PROJECT_MISMATCH", path, "relative spec does not bind foreign absolute evidence")
+    if not in_project and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
         return _issue("PROJECT_MISMATCH", path, "spec does not belong to this project")
     if repos["applicable"] and not any(_has_commit(r["repo"], verdict["repo_commit"])
                                        for r in repos["repos"]):
@@ -608,7 +648,7 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
     stale_waivers = ["WAIVER_STALE %s: %s" % (w["file"], s)
                      for w in waivers for s in w["stale"]]
     selected = list(selected)
-    wildcards = ("*",) if "all" in declared or "all" in selected else WAIVE_ALL
+    wildcards = ("*",) if "all" in (set(declared) | set(selected) | set(order)) else WAIVE_ALL
     ids = list(dict.fromkeys(selected or declared + order + [w["phase_id"] for w in waivers
                                                             if w["phase_id"] not in wildcards]))
     if applicable and not ids:
@@ -640,12 +680,15 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
         legacy = bool(row.get("legacy_pinned_runs"))
         named_only = legacy or project_mismatch or (verdict is None and pid != "*")
         covering = [w for w in waivers if _waiver_covers(w, pid, wildcards, named_only)]
-        if covering:
-            row["waiver"] = covering[0]
-            row["waivers"] = covering
         if row["errors"]:
             row["display_status"] = "INVALID"
+        elif (row["verdict_status"] == "pass" and row["freshness"] == "FRESH"
+              and not row["provenance_gaps"] and not legacy):
+            row["display_status"] = "PASS"
+            row["eligible"] = True
         elif covering:
+            row["waiver"] = covering[0]
+            row["waivers"] = covering
             stale = [s for w in covering for s in w["stale"]]
             row["display_status"] = "WAIVER_STALE" if stale else "WAIVED"
             row["eligible"] = not stale
@@ -659,11 +702,8 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
             row["display_status"] = "STALE"
         elif row["provenance_gaps"]:
             row["display_status"] = "INCOMPLETE"
-        elif legacy:
-            row["display_status"] = "LEGACY_PINNED"
         else:
-            row["display_status"] = "PASS"
-            row["eligible"] = True
+            row["display_status"] = "LEGACY_PINNED"
         phases.append(row)
 
     eligible = not (errors or stale_waivers) and all(r["eligible"] for r in phases)
