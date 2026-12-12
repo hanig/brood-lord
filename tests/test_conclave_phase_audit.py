@@ -243,6 +243,53 @@ class Board(Base):
         (self.root / "other.json").write_text("{}\n")
         self.assertEqual(self.new("--plan", str(self.root / "other.json"), board=self.root / "b2")[0], 2)
 
+    def test_spec_and_plan_named_phase_manifest_do_not_collide(self):
+        self.scenario()
+        spec = self.phase / "phase-manifest.json"
+        plan = self.root / "phase-manifest.json"
+        spec.write_text('{"approved": true}\n')
+        plan.write_text('{"units": []}\n')
+        code, out = self.new("--plan", str(plan), spec=spec)
+        self.assertIsNone(code, out)
+        snap = self.board / "snapshot"
+        self.assertEqual((snap / "spec/spec-phase-manifest.json").read_bytes(), spec.read_bytes())
+        self.assertEqual((snap / "spec/plan/phase-manifest.json").read_bytes(), plan.read_bytes())
+        self.assertEqual(json.loads((snap / "spec/phase-manifest.json").read_text())["spec"], str(spec))
+
+    def test_spec_named_plan_does_not_block_plan_subdirectory(self):
+        self.scenario()
+        spec = self.phase / "plan"
+        spec.write_text("approved spec\n")
+        code, out = self.new("--plan", str(self.phase / "PLAN.md"), spec=spec)
+        self.assertIsNone(code, out)
+        self.assertEqual((self.board / "snapshot/spec/spec-plan").read_bytes(), spec.read_bytes())
+        self.assertTrue((self.board / "snapshot/spec/plan/PLAN.md").is_file())
+
+    def test_shared_driver_is_copied_and_citable_for_both_runs(self):
+        self.scenario(edit=lambda a, b: b.update(entrypoint=a["entrypoint"].copy()))
+        with mock.patch.object(P, "_observe", wraps=P._observe) as observe:
+            code, out = self.new()
+        self.assertIsNone(code, out)
+        index = audit._index(self.board)
+        for run_id in ("run-a", "run-b"):
+            rel = "executed_scripts/%s/driver/train.py" % run_id
+            with self.subTest(run_id=run_id):
+                self.assertEqual((self.board / "snapshot" / rel).read_text(), TRAIN)
+                self.assertTrue(P._valid_citation(rel + ":1", index))
+        self.assertEqual(sum(call.args[0] == str(self.repo / "scripts/train.py")
+                             for call in observe.call_args_list), 1)
+
+    def test_promoted_artifact_is_also_copied_when_already_a_run_output(self):
+        with mock.patch.object(P, "_observe", wraps=P._observe) as observe:
+            self.build()
+        path = self.runs["run-a"] / "metrics.tsv"
+        snap, index = self.board / "snapshot", audit._index(self.board)
+        for rel in ("artifacts/runs/run-a/02-metrics.tsv", "artifacts/promoted/01-metrics.tsv"):
+            with self.subTest(rel=rel):
+                self.assertEqual((snap / rel).read_bytes(), path.read_bytes())
+                self.assertTrue(P._valid_citation(rel + ":1", index))
+        self.assertEqual(sum(call.args[0] == str(path) for call in observe.call_args_list), 1)
+
     def test_strata_and_large_binary_never_copied_or_hashed(self):
         with mock.patch.object(P, "hash_large", side_effect=AssertionError("hashed")):
             self.assertNotIn("DETERMINISTIC", self.build())
@@ -560,7 +607,9 @@ class Status(Base):
         index = {p: {"lines": 20} for p in ("executed_scripts/run-a/train.py", "receipts/run-a.json",
                                             "repo/src/file.py")}
         for text in ("executed_scripts/run-a/train.py:12", "receipts/run-a.json#provenance.observed_counts.n_rows",
-                     "sha256:ed183d67", "n_rows=5000", "file.py:10-20", "$.provenance.inputs", "folds: 16"):
+                     "receipts/run-a.json:provenance.observed_counts.n_rows = 1200",
+                     "sha256:ed183d67", "sha256:12345678", "n_rows=5000", "file.py:10-20",
+                     "$.provenance.inputs", "folds: 16"):
             self.assertTrue(P._valid_citation(text, index), text)
         for text in ("x", "looks good", "ok", "PLAN.md", "sha256:xyz", "", None, 3):
             self.assertFalse(P._valid_citation(text, index), text)
@@ -600,6 +649,15 @@ class Status(Base):
         self.assertEqual(self.verdict()["status"], "pass")
         self.honest(checklist={i: {"status": "pass", "citations": ["x:1"]} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "incomplete")
+
+    def test_stratum_qualified_citation_keeps_filename_punctuation(self):
+        index = {path: {"lines": 1} for path in ("repo/foo", "repo/bar.py")}
+        self.assertFalse(P._valid_citation("repo/foo+bar.py:1", index))
+        self.assertFalse(P._valid_citation("repo/foo+bar.py", index))
+        self.assertFalse(P._valid_citation("see repo/foo and (repo/foo+bar.py:1).", index))
+        index["repo/foo+bar.py"] = {"lines": 1}
+        self.assertTrue(P._valid_citation("see [repo/foo+bar.py:1], and repo/bar.py:1.", index))
+        self.assertFalse(P._valid_citation("repo/foo+bar.py:2", index))
 
     def test_stratum_qualified_citation_never_resolves_by_suffix(self):
         (self.phase / "design.md").write_text((self.phase / "PLAN.md").read_text())

@@ -41,17 +41,15 @@ SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 # A citation must name evidence: a file line, a snapshot stratum path, a JSON path, a digest
 # or a named count; prose like "ok" or "x" names none.
-CITATION = re.compile(
-    r"[\w.-]+(?:/[\w.-]+)*\.[A-Za-z0-9]+:\d+(?:-\d+)?\b"
-    r"|(?<![\w/])(?:spec|executed_scripts|receipts|artifacts|repo|repo_commits)/[\w.-]"
-    r"|\$\.\w|\bprovenance\.\w+\.\w"
-    r"|\bsha256:[0-9a-f]{8,64}\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
-    r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
-# File references inside a citation; each must resolve in the board snapshot. A path:line
-# (no space around the colon; "auc:0.81" is a count, not a line) is a file reference whatever
-# its extension, so Makefile:1 resolves and x:1 does not.
-CITE_REF = re.compile(r"(?<![\w/.$-])(?P<path>[\w.-]+(?:/[\w.-]+)*)"
-                      r"(?P<lines>:\d+(?:-\d+)?(?!\.?\d|[\w-]))?")
+CITE_DIGEST = re.compile(r"sha256:[0-9a-f]{8,64}")
+CITATION = re.compile(r"\$\.\w|\bprovenance\.\w+\.\w|\b" + CITE_DIGEST.pattern +
+                      r"\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
+                      r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
+# Match a whole token, not fragments of filenames such as foo+bar.py. A bare path:line
+# is a file reference whatever its extension; "auc:0.81" is a count, not a line.
+CITE_REF = re.compile(r"(?P<path>.+?)(?P<lines>:\d+(?:-\d+)?)")
+CITE_JSON = re.compile(r"(?P<path>.+?\.json)(?:#|:(?=\$\.|provenance\.))"
+                       r"\$?[\w.\[\]'\"-]+", re.IGNORECASE)
 LETTER = re.compile(r"[A-Za-z]")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
@@ -99,10 +97,9 @@ def _stratum_path(path):
     return "/" in path and path.split("/")[0] in CITE_STRATA
 
 
-def _ref_resolves(match, index):
+def _ref_resolves(path, lines, index):
     """A stratum-qualified reference names exactly that snapshot file (or, without a line,
     directory); only a bare path:line may name the tail of one (repo/<path>, ...)."""
-    path, lines = match.group("path").rstrip("."), match.group("lines") or ""
     if _stratum_path(path):
         names = [path] if path in index else []
         if not names and not lines:  # a stratum directory
@@ -113,13 +110,28 @@ def _ref_resolves(match, index):
 
 
 def _valid_citation(text, index):
-    """True when text names concrete evidence (see CITATION) and every snapshot path or
-    path:line it cites (a #json-path suffix aside) exists in index, the board's snapshot."""
-    if not (_text(text) and CITATION.search(text)):
+    """Require concrete evidence and resolve every cited file or directory in the snapshot."""
+    if not _text(text):
         return False
-    refs = [m for m in CITE_REF.finditer(text) if _stratum_path(m.group("path")) or (
-        m.group("lines") and LETTER.search(m.group("path")))]
-    return all(_ref_resolves(m, index) for m in refs)
+    evidence = bool(CITATION.search(text))
+    for word in text.split():
+        raw = word.lstrip("([{`\"'*")
+        token = raw.rstrip(")]}`\"'*,.")
+        match = CITE_REF.fullmatch(token)
+        path, lines = (match["path"], match["lines"]) if match else (token, "")
+        if _stratum_path(raw):
+            # Try the literal name first, then allow surrounding prose punctuation and JSON paths.
+            selector = CITE_JSON.fullmatch(token)
+            if not (raw in index or (selector and selector["path"] in index)
+                    or _ref_resolves(path, lines, index)):
+                return False
+            evidence = True
+        elif match and LETTER.search(path) and not (path.startswith("$.") or
+                                                     CITE_DIGEST.fullmatch(token)):
+            if not _ref_resolves(path, lines, index):
+                return False
+            evidence = True
+    return evidence
 
 
 def load_manifest(path, phase_id, spec, plan=None, verify_large=False):
@@ -283,6 +295,7 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
     limit = MAX_COPY_BYTES if max_copy_bytes is None else max_copy_bytes
     verify = manifest["verify_large_digests"]
     board, files, observed, git = Path(board), [], {}, {}
+    contents, copied = {}, {}
     snap, created = board / "snapshot", [board / "manifest.json", board / "snapshot_manifest.json"]
     if snap.exists():
         raise AuditError("%s already exists" % snap)
@@ -300,22 +313,29 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
         return rel
 
     def look(path, stratum=None, rel=None, cap=None):
-        old = observed.get(path)
-        if old and (not rel or old.get("snapshot") or not old["sha256"] or old["size_bytes"] > limit):
-            return old
-        obs, data = _observe(path, cap or limit, verify)
-        if old and (obs["size_bytes"], obs["sha256"]) != (old["size_bytes"], old["sha256"]):
-            raise AuditError("%s changed while the board was being built" % path)
-        if rel and data is not None:
-            obs["snapshot"] = put(stratum, rel, data, path)
-        observed[path] = obs
+        if path not in observed:
+            obs, data = _observe(path, limit if cap is None else cap, verify)
+            observed[path] = obs
+            if data is not None and len(data) <= limit:
+                contents[path] = data
+        obs = observed[path]
+        # Observation is keyed by source, but each role/run needs its own snapshot entry.
+        dest = stratum, rel
+        if rel and path in contents and copied.get(dest) != path:
+            snapshot = put(stratum, rel, contents[path], path)
+            copied[dest] = path
+            obs.setdefault("snapshot", snapshot)  # keep the first copy as the provenance pointer
         return obs
 
     snap.mkdir()
     try:
-        for key, rel in (("spec", ""), ("plan", "plan/")):
-            if manifest[key] and not look(manifest[key], "spec", rel + _name(manifest[key])).get(
-                    "snapshot"):
+        for key, prefix in (("spec", ""), ("plan", "plan/")):
+            if not manifest[key]:
+                continue
+            name = _name(manifest[key])
+            if key == "spec" and name.casefold() in ("phase-manifest.json", "plan"):
+                name = "spec-" + name  # the canonical manifest and plan directory own these names
+            if not look(manifest[key], "spec", prefix + name).get("snapshot"):
                 raise AuditError("--%s exceeds the %d-byte copy limit" % (key, limit))
         if not _sha(look(manifest["source"], cap=MAX_MANIFEST_BYTES)["sha256"]):
             raise AuditError("--manifest %s is unreadable or exceeds %d bytes"
@@ -330,6 +350,7 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
                            (limit, verify))
         for i, item in enumerate(manifest["promoted_artifacts"], 1):
             look(item["path"], "artifacts", "promoted/%02d-%s" % (i, _name(item["path"])))
+        contents.clear()  # release source buffers before loading repo blobs
         repo_files, excluded, commits = _run_commits(pin, git, limit, put)
         for rel, data in repo_files:
             put("repo", rel, data, "git:" + pin["commit"])
