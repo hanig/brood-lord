@@ -199,6 +199,23 @@ class TestTheRoutingDecisionItEncodes(unittest.TestCase):
             self.assertIsNone(models[name]["intelligence_index"])
             self.assertIsNone(models[name]["coding_index"])
 
+    def test_63_astra_registry_and_effort_intent_are_declared(self):
+        cfg = json.loads(TEMPLATE.read_text())
+        note = next(p for p in cfg["preferences"] if p.startswith("2026-12-12:"))
+        models = {m["id"]: m for m in json.loads(MODELS.read_text())["models"]}
+        agents = json.loads((ROOT / "skills/brood-swarm/agents.json").read_text())
+        reviewers = {r["name"]: r for r in json.loads(
+            (ROOT / "skills/brood-review-gate/reviewers.json").read_text())["reviewers"]}
+        name = "codex/gpt-6.3-astra"
+        self.assertIn(name + " at high", note)
+        self.assertEqual(agents["thinking_by_model"][name], "high")
+        self.assertIn("2026-12-12", models[name]["notes"])
+        self.assertIsNone(models[name]["intelligence_index"])
+        self.assertIsNone(models[name]["coding_index"])
+        for seat in ("astra", "astra-tiebreak"):
+            self.assertEqual("codex/" + reviewers[seat]["model"], name)
+        self.assertIn("codex/gpt-6.2-astra", models, "6.2 history stays registered")
+
     def test_the_author_does_not_review_itself(self):
         """Verbatim from the decision: sol coordinates and integrates, and
         does NOT review, because an author reviewing itself is what the roster
