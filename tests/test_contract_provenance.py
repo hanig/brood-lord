@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -700,7 +701,7 @@ class TestRound2Entrypoint(Base):
         for cmd in (
                 "python3 scripts/train.py",
                 "/usr/bin/python3.11 -u -B -W ignore scripts/train.py --x 1",
-                "python3 -X dev -OO scripts/train.py",
+                "python3 -W ignore -OO scripts/train.py",
                 "env -u FOO OMP_NUM_THREADS=1 python3 scripts/train.py",
                 "CUDA_VISIBLE_DEVICES=0 python scripts/train.py",
                 "./scripts/train.py", "scripts/train.py --x",
@@ -983,6 +984,52 @@ class TestRound3Entrypoint(Base):
             with self.subTest(flag=flag):
                 self.assert_command_refused(
                     "python3 {} scripts/train.py".format(flag), "option -i")
+
+    def test_python_implementation_and_bytecode_options_are_refused(self):
+        for options, reason in (
+                ("-X presite=unused", "option -X"),
+                ("-X pycache_prefix=unused", "option -X"),
+                ("-BXpycache_prefix=unused", "option -X"),
+                ("--check-hash-based-pycs never", "--check-hash-based-pycs"),
+                ("--check-hash-based-pycs=never", "--check-hash-based-pycs")):
+            with self.subTest(options=options):
+                self.assert_command_refused(
+                    f"python3 {options} scripts/train.py", reason)
+
+    def test_python_environment_uses_an_allowlist(self):
+        for name in ("PYTHONPLATLIBDIR", "PYTHONPYCACHEPREFIX", "PYTHONOPTIMIZE",
+                     "PYTHONCOERCECLOCALE", "PYTHON_FUTURE_OPTION"):
+            for prefix in (f"{name}=unused", f"env {name}=unused",
+                           f"srun --export=ALL,{name}=unused",
+                           f"mpirun -x {name}=unused"):
+                with self.subTest(prefix=prefix):
+                    self.assert_command_refused(prefix + " python3 scripts/train.py",
+                                                "changes startup or import behavior")
+        self.assert_init_ok(command=(
+            "PYTHONUNBUFFERED=1 env PYTHONHASHSEED=0 python3 scripts/train.py"))
+
+    def test_parallel_exports_require_identifiers_and_refuse_bash_functions(self):
+        for name, reason in (("BASH_FUNC_python3%%", "must be a shell identifier"),
+                             ("bad-name", "must be a shell identifier"),
+                             ("9NAME", "must be a shell identifier"),
+                             (" FOO", "must be a shell identifier"),
+                             ("BASH_FUNC_example", "changes startup or import behavior")):
+            for prefix in (f"srun --export=ALL,'{name}=unused'",
+                           f"srun --export 'ALL,{name}'",
+                           f"mpirun -x '{name}=unused'", f"mpirun -x='{name}'",
+                           f"mpirun -genv '{name}' unused", f"mpiexec -env '{name}' unused"):
+                with self.subTest(prefix=prefix):
+                    self.assert_command_refused(prefix + " python3 scripts/train.py",
+                                                reason)
+        for option in ("-genv", "-env"):
+            with self.subTest(option=option):
+                self.assert_command_refused(
+                    f"mpirun {option} FOO=BAR unused python3 scripts/train.py",
+                    "must be a shell identifier")
+        self.assert_command_refused("BASH_FUNC_example=unused python3 scripts/train.py",
+                                    "changes startup or import behavior")
+        self.assert_command_refused("env BASH_FUNC_example=unused python3 scripts/train.py",
+                                    "changes startup or import behavior")
 
     def test_srun_slurm_and_interpreter_startup_assignments_are_refused(self):
         for assignment, launcher in (
@@ -1397,6 +1444,59 @@ class TestCycle2StatIdentity(Base):
             "role": "dataset", "path": str(self.data), "size_bytes": BIG,
             "sha256": sha(self.PAYLOAD), **identity,
         }))
+
+    def track_large_input(self):
+        self.data = self.repo / "input[1].tsv"
+        self.data.write_bytes(self.PAYLOAD)
+        (self.repo / "input1.tsv").write_text("tracked neighbor\n")
+        self.commit("track large input and a neighboring path")
+
+    def test_touched_large_tracked_input_is_not_bulk_read_by_git(self):
+        self.track_large_input()
+        # Git sends a stat-changed file's bytes to its clean filter if read.
+        # tee is an identity filter; the marker is outside the temporary repo.
+        marker = self.tmp / "git-read-input"
+        (self.repo / ".gitattributes").write_text("input?1?.tsv filter=readprobe\n")
+        self.commit("instrument Git reads")
+        self.git("config", "filter.readprobe.clean", "tee " + shlex.quote(str(marker)))
+
+        def touch():
+            st = self.data.stat()
+            os.utime(self.data, ns=(st.st_atime_ns, st.st_mtime_ns - 2 * 10 ** 9))
+
+        touch()
+        self.assert_init_ok(*self.input_args(), inputs=False)
+        self.assertFalse(marker.exists(), "init diff read the large input")
+        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as submit:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        submit.assert_called_once()
+        self.assertFalse(marker.exists(), "submit diff read the large input")
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertFalse(marker.exists(), "record or check diff read the large input")
+
+        touch()
+        self.assert_violated("mtime_ns")
+        self.assertFalse(marker.exists(), "input stat verification read its content")
+        code, receipt = self.check("--hash-large")
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(marker.read_bytes(), self.PAYLOAD)
+
+    def test_large_input_exclusion_keeps_neighbor_and_staged_edits_in_scope(self):
+        self.track_large_input()
+        self.assert_init_ok(*self.input_args(), inputs=False)
+        self.finish()
+        neighbor = self.repo / "input1.tsv"
+        neighbor.write_text("modified neighbor\n")
+        self.assert_violated("differ from the locked commit")
+        self.git("checkout", "--", neighbor.name)
+        self.data.write_bytes(self.PAYLOAD[:-1] + b"b")
+        self.git("add", "--", self.data.name)
+        self.assert_violated("staged files")
 
     def test_off_node_large_input_without_identity_uses_size_when_staged(self):
         self.data.unlink()

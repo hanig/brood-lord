@@ -348,12 +348,14 @@ def scrub_url(value):
     return USERINFO_URL.sub(r"\1[redacted]@", value)
 
 
-def repo_state(cwd):
-    """Git identity of the code that ran, including a digest of uncommitted
-    changes -- a dirty tree is still reproducible if we fingerprint the diff."""
+def repo_state(cwd, *, attested_inputs=()):
+    """Git identity and uncommitted diff digest, apart from attested inputs."""
     if not git(cwd, "rev-parse", "--git-dir"):
         return {"tracked": False}
-    diff = git(cwd, "diff", "HEAD")
+    diff = (_provenance().diff_without_large_inputs(cwd, attested_inputs)
+            if attested_inputs else None)
+    if diff is None:
+        diff = git(cwd, "diff", "HEAD")
     return {
         "tracked": True,
         "commit": git(cwd, "rev-parse", "HEAD"),
@@ -1232,7 +1234,9 @@ def cmd_init(args):
         "contract_id": os.urandom(8).hex(),
         "command": args.command,
         "cwd": str(Path(args.cwd or os.getcwd()).resolve()),
-        "repo": repo_state(Path(args.cwd or os.getcwd())),
+        "repo": repo_state(Path(args.cwd or os.getcwd()), attested_inputs=(
+            provenance_contract["inputs"]
+            if provenance_contract is not None and not args.hash_large else ())),
         "environment": env_identity(),
         "inputs": [identify_input(
             i if os.path.isabs(i)

@@ -203,10 +203,14 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   Use one simple command. Inline code, stdin, cwd changes, scheduler hooks,
   multi-program `:` separators, unrecognized launcher options, login or
   interactive/custom shell startup, and explicit startup or import environment
-  overrides (e.g. `PATH`, `BASH_ENV`, `PYTHONPATH`) are refused. Shell `-o`/`+o`
+  overrides (e.g. `PATH` and `BASH_ENV`) are refused. Python `-X` and
+  `--check-hash-based-pycs` are refused, as are `PYTHON*` assignments and
+  exports except for `PYTHONUNBUFFERED` and `PYTHONHASHSEED`. Shell `-o`/`+o`
   accept only `errexit`, `nounset`, `pipefail`, `xtrace`, and `noclobber`.
-  Promoted commands cannot pass MPI MCA overrides or explicitly assign or export
-  variables beginning with `SLURM_`, `OMPI_MCA_`, `PRTE_MCA_`, or `PMIX_MCA_`.
+  Slurm and MPI export names must be shell identifiers. Promoted commands
+  cannot pass MPI MCA overrides or explicitly assign or export variables
+  beginning with `SLURM_`, `OMPI_MCA_`, `PRTE_MCA_`, `PMIX_MCA_`, `HYDRA_`,
+  or `BASH_FUNC_`.
   `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped; other
   shell operators/expansions are refused. `--argv-json` must equal the parsed
   `--command`, including any empty arguments. Use a locked wrapper for
@@ -215,7 +219,9 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   `submit` and `check` re-hash the driver and diff the tracked tree (work tree
   and index) against the locked commit, so editing the driver or an imported
   library, or moving `HEAD`, after `init` is a violation even if committed.
-  A driver over 2 MiB needs `--hash-large` at `init`.
+  Without `--hash-large`, the work-tree diff omits declared inputs over 2 MiB
+  and verifies their input identity instead; the committed-mode index check
+  still covers those paths. A driver over 2 MiB needs `--hash-large` at `init`.
 - **`--legacy-pinned`** is the narrow escape for an uncommitted driver: it
   needs both `--script-sha256 <64-hex>` and `--legacy-pin-reason TEXT`, and is
   recorded as `entrypoint.mode: legacy_pinned`.
