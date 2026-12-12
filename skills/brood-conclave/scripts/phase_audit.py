@@ -45,13 +45,17 @@ CITE_DIGEST = re.compile(r"sha256:[0-9a-f]{8,64}")
 CITATION = re.compile(r"\$\.\w|\bprovenance\.\w+\.\w|\b" + CITE_DIGEST.pattern +
                       r"\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
                       r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
-# A compact count has a multi-character name without dots (which suggest a filename).
-CITE_NAMED_COUNT = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_-]{1,}):[0-9]+(?:\.[0-9]+)?")
+# A compact integer count must look like a count key, not an extensionless filename:line.
+CITE_NAMED_COUNT = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+:[0-9]+"
+                              r"|[A-Za-z_][A-Za-z0-9_-]+:[0-9]+\.[0-9]+")
 CITE_LINES = re.compile(r":\d+(?:-\d+)?")
 CITE_REF = re.compile(r"(?P<path>.+?)(?P<lines>" + CITE_LINES.pattern + r")")
 CITE_JSON_KEY = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$\[\]-]*")
 CITE_JSON_REF = re.compile(r"\.json[:#]", re.IGNORECASE)
-CITE_LEADING, CITE_TRAILING = "([{`\"'*", ")]}`\"'*,."
+CITE_LEADING, CITE_CLOSING = "([{`\"'*", ")]}`\"'*"
+CITE_TRAILING = CITE_CLOSING + ",."
+CITE_SNIPPET_SUFFIX = re.compile(r"(?:" + CITE_LINES.pattern + r")?[" + re.escape(CITE_CLOSING) + r"]*:")
+CITE_DIR_SEPARATOR = re.compile(r":(?=\s)")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -111,8 +115,15 @@ def _ref_resolves(path, lines, index):
     return any(not audit.location_problem(name + lines, index) for name in names)
 
 
-def _indexed_ref(text, paths, index):
-    """Consume an indexed path or bare path:line alias; None means no reference matched."""
+def _cite_token(word):
+    """Peel closing punctuation on either side of one separator colon, not a line suffix."""
+    token = word.rstrip(CITE_TRAILING)
+    separator = token.endswith(":")
+    return (token[:-1].rstrip(CITE_TRAILING) if separator else token), separator
+
+
+def _indexed_ref(text, paths, index, *, snippet_only=False):
+    """Consume an indexed path or bare path:line alias, optionally requiring a snippet prefix."""
     for path in paths:
         if not text.startswith(path):
             continue
@@ -120,25 +131,27 @@ def _indexed_ref(text, paths, index):
         tail = text[len(path):]
         if not tail or tail[0].isspace():
             if exact:
-                return True, tail.lstrip()
+                return None if snippet_only else (True, tail.lstrip())
             continue
         suffix, *rest = tail.split(maxsplit=1)
         remaining = rest[0] if rest else ""
-        token = suffix.rstrip(CITE_TRAILING)
-        lines = token[:-1] if token.endswith(":") else token  # path:line: <snippet>
-        if CITE_LINES.fullmatch(lines):
-            if not exact and CITE_DIGEST.fullmatch(path + lines):
+        token, separator = _cite_token(suffix)
+        if CITE_LINES.fullmatch(token):
+            if not exact and CITE_DIGEST.fullmatch(path + token):
                 continue
-            # A separator colon introduces a snippet that consumes the rest of the clause.
-            return _ref_resolves(path, lines, index), "" if token.endswith(":") else remaining
+            if snippet_only and not CITE_SNIPPET_SUFFIX.fullmatch(suffix):
+                return None
+            return _ref_resolves(path, token, index), "" if separator else remaining
         if not exact:  # suffix aliases need an explicit line or range
             continue
-        if not token:  # closing punctuation on a bare path
-            return True, remaining
-        if token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
+        if token and token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
             continue
+        if snippet_only:
+            return (True, "") if not token and CITE_SNIPPET_SUFFIX.fullmatch(suffix) else None
+        if not token and not separator:  # closing punctuation on a bare path
+            return True, remaining
         is_json = path.lower().endswith(".json")
-        if token == ":":  # path: <description> or JSON path: key = value
+        if not token:  # path: <description> or JSON path: key = value
             parts = remaining.split(maxsplit=1)
             key_token = parts[0] if parts else ""
             after_key = parts[1] if len(parts) == 2 else ""
@@ -160,14 +173,26 @@ def _indexed_ref(text, paths, index):
 
 
 def _valid_citation(text, index):
-    """Require concrete evidence and resolve every cited file or directory in the snapshot."""
+    """Resolve cited references; text after an explicit leading snippet prefix is opaque."""
     if not _text(text):
         return False
-    evidence = bool(CITATION.search(text))
     # A bare path:line can cite any path suffix except one that names a stratum.
     aliases = {path[i + 1:] for path in index for i, char in enumerate(path)
                if char == "/" and not _stratum_path(path[i + 1:])}
     paths = sorted(set(index) | aliases, key=len, reverse=True)
+    leading = text.lstrip()
+    # Check before splitting: a quoted source line may itself contain semicolons or colons.
+    for start in dict.fromkeys((leading, leading.lstrip(CITE_LEADING))):
+        ref = _indexed_ref(start, paths, index, snippet_only=True)
+        if ref is not None:
+            return ref[0]
+        if _stratum_path(start):
+            sep = CITE_DIR_SEPARATOR.search(start)
+            if sep:
+                path = start[:sep.start()].rstrip(CITE_CLOSING)
+                if path not in index and _ref_resolves(path, "", index):
+                    return True
+    evidence = bool(CITATION.search(text))
     for clause in text.split(";"):
         start = remaining = clause.strip()
         while remaining:
@@ -186,10 +211,9 @@ def _valid_citation(text, index):
             word, *rest = remaining.split(maxsplit=1)
             remaining = rest[0] if rest else ""
             raw = word.lstrip(CITE_LEADING)
-            token = raw.rstrip(CITE_TRAILING)
-            count = CITE_NAMED_COUNT.fullmatch(token)
-            if count and not CITE_DIGEST.fullmatch(token):
-                if count["name"] in paths:  # never reinterpret a real filename as a count
+            token, separator = _cite_token(raw)
+            if not separator and CITE_NAMED_COUNT.fullmatch(token) and not CITE_DIGEST.fullmatch(token):
+                if token.partition(":")[0] in paths:  # never reinterpret a real filename as a count
                     return False
                 evidence = True
                 continue
@@ -197,14 +221,13 @@ def _valid_citation(text, index):
             path, lines = (match["path"], match["lines"]) if match else (token, "")
             bare_line = match and not (path.startswith("$.") or CITE_DIGEST.fullmatch(token))
             if _stratum_path(raw) or bare_line:
-                separator = not lines and path.endswith(":")
-                if not _ref_resolves(path[:-1] if separator else path, lines, index):
+                if not _ref_resolves(path, lines, index):
                     return False
                 evidence = True
-                if separator and at_start:
+                if separator and at_start and not lines:
                     break  # directory: <description>
-            elif CITE_JSON_REF.search(token):  # a selector cannot name a missing JSON file
-                return False
+            elif CITE_JSON_REF.search(token + (":" if separator else "")):
+                return False  # a selector cannot name a missing JSON file
     return evidence
 
 
@@ -463,7 +486,8 @@ def _receipt_files(item, receipt, pin, look, git, bounds):
     if not isinstance(prov, dict):
         return
     base, run_id = os.path.dirname(item["path"]), item["run_id"]
-    ep = prov.get("entrypoint") if isinstance(prov.get("entrypoint"), dict) else {}
+    ep = prov.get("entrypoint")
+    ep = ep if isinstance(ep, dict) else {}  # still observe any inputs and outputs
     for kind, key in (("driver", "path"), ("wrapper", "wrapper_path")):
         if _text(ep.get(key)):
             path = os.path.join(base, ep[key])
