@@ -28,6 +28,8 @@ CHECK_STATUSES = ("pass", "fail", "unverifiable")
 STANCE_KEYS = CHECK_STATUSES + ("missing",)
 DIGEST_SOURCES = ("reverified", "receipt_attested", "declared_only")
 STRATA = ("spec", "executed_scripts", "receipts", "artifacts", "repo")
+# repo_commits/<commit[:12]>/ holds a run's executed commit's files that differ from repo/
+CITE_STRATA, LIBRARY_STRATA = STRATA + ("repo_commits",), ("repo", "repo_commits")
 SCRIPT_MODES = ("committed", "legacy_pinned", "wrapper")
 MISSING, DECLARED_ONLY, ABSENT = "MISSING_PROMOTED_PROVENANCE", "DECLARED_ONLY_BINARY", \
     "MISSING_IO_FILE"
@@ -41,13 +43,16 @@ STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 # or a named count; prose like "ok" or "x" names none.
 CITATION = re.compile(
     r"[\w.-]+(?:/[\w.-]+)*\.[A-Za-z0-9]+:\d+(?:-\d+)?\b"
-    r"|(?<![\w/])(?:spec|executed_scripts|receipts|artifacts|repo)/[\w.-]"
+    r"|(?<![\w/])(?:spec|executed_scripts|receipts|artifacts|repo|repo_commits)/[\w.-]"
     r"|\$\.\w|\bprovenance\.\w+\.\w"
     r"|\bsha256:[0-9a-f]{8,64}\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
     r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
-# File references inside a citation; each must resolve in the board snapshot.
-CITE_REF = re.compile(r"(?<![\w/.$-])(?P<path>[\w.-]+(?:/[\w.-]+)*)(?P<lines>:\d+(?:-\d+)?)?")
-FILE_NAME = re.compile(r"\.[A-Za-z0-9]+$")
+# File references inside a citation; each must resolve in the board snapshot. A path:line
+# (no space around the colon; "auc:0.81" is a count, not a line) is a file reference whatever
+# its extension, so Makefile:1 resolves and x:1 does not.
+CITE_REF = re.compile(r"(?<![\w/.$-])(?P<path>[\w.-]+(?:/[\w.-]+)*)"
+                      r"(?P<lines>:\d+(?:-\d+)?(?!\.?\d|[\w-]))?")
+LETTER = re.compile(r"[A-Za-z]")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -90,13 +95,20 @@ def _name(path):
     return name if name not in ("", ".", "..") else "file"
 
 
+def _stratum_path(path):
+    return "/" in path and path.split("/")[0] in CITE_STRATA
+
+
 def _ref_resolves(match, index):
-    """A cited file reference names a snapshot file (and its line range when given); a bare
-    path:line may name the tail of one (repo/<path>, executed_scripts/.../<path>)."""
+    """A stratum-qualified reference names exactly that snapshot file (or, without a line,
+    directory); only a bare path:line may name the tail of one (repo/<path>, ...)."""
     path, lines = match.group("path").rstrip("."), match.group("lines") or ""
-    names = [path] if path in index else [p for p in sorted(index) if p.endswith("/" + path)]
-    if not names and not lines and path.split("/")[0] in STRATA:  # a stratum directory
-        return any(p.startswith(path + "/") for p in index)
+    if _stratum_path(path):
+        names = [path] if path in index else []
+        if not names and not lines:  # a stratum directory
+            return any(p.startswith(path + "/") for p in index)
+    else:
+        names = [path] if path in index else [p for p in sorted(index) if p.endswith("/" + path)]
     return any(not audit.location_problem(name + lines, index) for name in names)
 
 
@@ -105,9 +117,8 @@ def _valid_citation(text, index):
     path:line it cites (a #json-path suffix aside) exists in index, the board's snapshot."""
     if not (_text(text) and CITATION.search(text)):
         return False
-    refs = [m for m in CITE_REF.finditer(text) if (
-        "/" in m.group("path") and m.group("path").split("/")[0] in STRATA) or (
-        m.group("lines") and FILE_NAME.search(m.group("path")))]
+    refs = [m for m in CITE_REF.finditer(text) if _stratum_path(m.group("path")) or (
+        m.group("lines") and LETTER.search(m.group("path")))]
     return all(_ref_resolves(m, index) for m in refs)
 
 
@@ -205,11 +216,13 @@ def _git_blob(repo, commit, rel, limit=MAX_COPY_BYTES, verify_large=False):
         return {"error": str(exc)[-200:]}
 
 
-def _repo_files(pin, limit):
-    """([(rel, bytes)] of clean text blobs in focus, exclusions)."""
-    keep, excluded, out = [], [], []
-    raw = audit._git(pin["repo"], "ls-tree", "-r", "-z", "-l", "--full-tree", pin["tree_sha"],
-                     data=b"")
+def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
+    """([(rel, bytes)] of clean text blobs in focus, exclusions, {rel: oid} of the tree) for
+    the pinned tree, or another commit's tree; with base ({rel: oid}) only the entries whose
+    blob differs from base. A too_large exclusion records its size."""
+    keep, excluded, out, oids = [], [], [], {}
+    raw = audit._git(pin["repo"], "ls-tree", "-r", "-z", "-l", "--full-tree",
+                     tree or pin["tree_sha"], data=b"")
     for record in filter(None, raw.split(b"\0")):
         head, _, name = record.partition(b"\t")
         mode, kind, oid, size = head.decode("ascii").split()
@@ -219,15 +232,49 @@ def _repo_files(pin, limit):
             raise AuditError("unsafe tracked path %r" % rel)
         if pin["focus"] and not any(rel == f or rel.startswith(f + "/") for f in pin["focus"]):
             continue
+        oids[rel] = oid
+        if base is not None and base.get(rel) == oid:
+            continue
         why = "git_submodule" if mode == "160000" else "symlink" if mode == "120000" else \
             "unsupported" if kind != "blob" else "too_large" if int(size) > limit else ""
-        (excluded.append({"path": rel, "reason": why}) if why else keep.append((rel, oid, int(size))))
-    if sum(k[2] for k in keep) > MAX_REPO_BYTES:
-        raise AuditError("repo/ would exceed %d bytes; narrow it with --focus" % MAX_REPO_BYTES)
+        excluded += [dict({"path": rel, "reason": why}, **(
+            {"size_bytes": int(size)} if why == "too_large" else {}))] if why else []
+        keep += [] if why else [(rel, oid, int(size))]
+    if sum(k[2] for k in keep) > budget:
+        raise AuditError("repo/ and repo_commits/ would exceed %d bytes; narrow them with --focus"
+                         % MAX_REPO_BYTES)
     for (rel, _, _), data in zip(keep, audit._blobs(pin["repo"], [k[1] for k in keep])):
         binary = b"\0" in data[:audit.BINARY_PROBE]
         (excluded.append({"path": rel, "reason": "binary_file"}) if binary else out.append((rel, data)))
-    return out, excluded
+    return out, excluded, oids
+
+
+def _has_commit(repo, commit):
+    try:
+        audit._git(repo, "cat-file", "-e", commit + "^{commit}", data=b"")
+        return True
+    except AuditError:
+        return False
+
+
+def _run_commits(pin, git, limit, put):
+    """Snapshot, under repo_commits/<commit[:12]>/, the tracked text files of every receipt's
+    executed commit (present in this clone, other than the pinned one) whose blob differs from
+    repo/; return {commit: {dir, files, excluded, not_at_commit}} for provenance_index.json."""
+    files, excluded, base = _repo_files(pin, limit)
+    used, out = sum(len(d) for _, d in files), {}
+    commits = sorted({k.partition(":")[0] for k in git} - {pin["commit"]})
+    for commit in [c for c in commits if audit.OBJECT_ID.match(c) and _has_commit(pin["repo"], c)]:
+        folder = "repo_commits/" + commit[:12]
+        if any(v["dir"] == folder for v in out.values()):
+            raise AuditError("two run commits share the prefix %s" % commit[:12])
+        got, skipped, oids = _repo_files(pin, limit, commit, base, MAX_REPO_BYTES - used)
+        used += sum(len(d) for _, d in got)
+        for rel, data in got:
+            put("repo_commits", "%s/%s" % (commit[:12], rel), data, "git:" + commit)
+        out[commit] = {"dir": folder, "files": [rel for rel, _ in got], "excluded": skipped,
+                       "not_at_commit": sorted(set(base) - set(oids))}
+    return files, excluded, out
 
 
 def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
@@ -283,17 +330,17 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
                            (limit, verify))
         for i, item in enumerate(manifest["promoted_artifacts"], 1):
             look(item["path"], "artifacts", "promoted/%02d-%s" % (i, _name(item["path"])))
-        repo_files, excluded = _repo_files(pin, limit)
+        repo_files, excluded, commits = _run_commits(pin, git, limit, put)
         for rel, data in repo_files:
             put("repo", rel, data, "git:" + pin["commit"])
         index = {"schema_version": 1, "max_copy_bytes": limit, "verify_large_digests": verify,
-                 "observed": observed, "git": git}
+                 "observed": observed, "git": git, "repo_excluded": excluded,
+                 "repo_commits": commits}
         prov = evaluate(manifest, {r["run_id"]: _read_json(snap / observed[r["path"]]["snapshot"])
                                    for r in manifest["receipts"]}, index, manifest["phase_id"],
                         pin["commit"])
         index.update(binary_artifacts=prov["binaries"], provenance_hard_fails=prov["hard"],
-                     missing_provenance=prov["missing"], advisory_notes=prov["notes"],
-                     repo_excluded=excluded)
+                     missing_provenance=prov["missing"], advisory_notes=prov["notes"])
         put("", "provenance_index.json", (json.dumps(index, indent=2) + "\n").encode(), "index")
         files.sort(key=lambda f: f["path"])
         for path in created:
@@ -388,7 +435,14 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
     def flag(bucket, code, detail, path=None):
         out[bucket].append({"code": code, "detail": detail, "path": path})
     paths = {r["run_id"]: r["path"] for r in manifest["receipts"]}
-    promoted, outputs = {}, {}
+    promoted, outputs, commits = {}, {}, index.get("repo_commits") or {}
+    for folder, commit, excluded in [("repo", repo_commit, index.get("repo_excluded") or [])] + [
+            (v["dir"], c, v["excluded"]) for c, v in sorted(commits.items())]:
+        for x in excluded:
+            if x.get("reason") == "too_large":
+                flag("missing", MISSING, "tracked %s at %s is %s bytes, over the copy limit, and "
+                     "is not in the snapshot (narrow --focus if the runs do not use it)"
+                     % (x["path"], commit, x.get("size_bytes")), "%s/%s" % (folder, x["path"]))
     for run_id, path in paths.items():
         rec = receipts.get(run_id)
         out["receipts"].append({"run_id": run_id, "path": path,
@@ -409,7 +463,8 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
         if prov.get("phase_id") != phase_id:
             flag("hard", "PHASE_ID_MISMATCH", "%s: receipt phase_id %r" % (run_id, prov.get(
                 "phase_id")), path)
-        _entrypoint(run_id, prov.get("entrypoint"), base, (observed, git, repo_commit), flag, out)
+        _entrypoint(run_id, prov.get("entrypoint"), base, (observed, git, repo_commit, commits),
+                    flag, out)
         _counts(run_id, prov, flag, path)
         for kind in ("inputs", "outputs"):
             entries = prov.get(kind)
@@ -436,7 +491,7 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
 
 
 def _entrypoint(run_id, ep, base, facts, flag, out):
-    observed, git, repo_commit = facts
+    observed, git, repo_commit, commits = facts
     if not isinstance(ep, dict) or ep.get("mode") not in SCRIPT_MODES[:2] or not _text(ep.get("path")):
         return flag("missing", MISSING, "%s: entrypoint lacks a known mode and path" % run_id)
     mode, want = ep["mode"], ep.get("script_sha256")
@@ -479,10 +534,11 @@ def _entrypoint(run_id, ep, base, facts, flag, out):
     if absent:
         flag("missing", MISSING, "%s: git_commit %s is not in this clone; fetch it to check %s "
              "against the executed driver" % (run_id, commit, rel), rel)
-    if mode == "committed" and not unpinned and commit != repo_commit:
-        flag("missing", MISSING, "%s: snapshot/repo is pinned at %s, which does not match the "
-             "run's executed commit %s (pass --ref %s to audit that run's library tree)"
-             % (run_id, repo_commit, commit, commit))
+    if mode == "committed" and not unpinned and not absent and commit != repo_commit and \
+            commit not in commits:
+        flag("missing", MISSING, "%s: the snapshot holds no library tree for the run's executed "
+             "commit %s (snapshot/repo is pinned at %s and repo_commits/ lacks it)"
+             % (run_id, commit, repo_commit))
     why = "" if mode != "committed" or unpinned or absent else \
         "is not a file at %s (%s)" % (commit, blob["error"]) if blob.get("error") else \
         "is a git symlink at %s" % commit if blob["mode"] == "120000" else "" \
@@ -567,11 +623,14 @@ def _artifact(art, paths, promoted, outputs, observed, limit, flag, out):
                 if (observed.get(o["path"]) or {}).get("realpath") == obs["realpath"]]
         same = sorted(same, key=lambda x: x[1]["size_bytes"] != obs["size_bytes"])
         source = "receipt_attested" if same else "declared_only"
+        rec_size = same[0][1]["size_bytes"] if same else None
         if same:
             row.update(source_run_id=same[0][0], sha256=same[0][1]["sha256"])
-        if same and same[0][1]["size_bytes"] != obs["size_bytes"]:
+        # an undeclared size contradicts nothing (_io_entry already reports it missing)
+        if isinstance(rec_size, int) and not isinstance(rec_size, bool) and \
+                rec_size != obs["size_bytes"]:
             flag("hard", "BINARY_INTEGRITY_MISMATCH", "promoted %s on disk is %s bytes; its "
-                 "receipt says %s" % (art["role"], obs["size_bytes"], same[0][1]["size_bytes"]), path)
+                 "receipt says %s" % (art["role"], obs["size_bytes"], rec_size), path)
         elif not same:
             flag("missing", DECLARED_ONLY, "promoted %s is over the copy limit and no promoted "
                  "receipt output attests its sha256" % art["role"], path)
@@ -632,7 +691,8 @@ def seat_round0(board, seat, index, challenges):
             if name == "." else {p for p in index if p.startswith(name + "/")}
         row["covered"] |= matched
         row["invalid_scope_paths"] += [] if matched else [str(item)]
-    uncovered = sorted(p for p, f in index.items() if f["stratum"] != "repo" and p not in row["covered"])
+    uncovered = sorted(p for p, f in index.items() if f["stratum"] not in LIBRARY_STRATA and
+                       p not in row["covered"])
     row["errors"] += ["inspected_scope has paths not in the snapshot: %s" % ", ".join(
         row["invalid_scope_paths"])] if row["invalid_scope_paths"] else []
     row["errors"] += ["inspected_scope omits %d evidence file(s): %s" % (

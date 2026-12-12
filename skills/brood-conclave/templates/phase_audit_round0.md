@@ -2,7 +2,7 @@ You are one of $n panelists, each a different frontier AI model, independently a
 
 ## The evidence
 
-Repo commit `$commit`. The snapshot holds `spec/` (approved PLAN.md, plan.json, phase-manifest.json), `executed_scripts/<run>/` (each driver copied from the path that actually ran), `receipts/<run>/` (promoted receipts: entrypoint, argv, inputs, outputs, observed_counts), `artifacts/` (promoted and small run outputs) and `repo/` (the committed library at that commit). The index lists every file, the large binaries that were NOT copied, and the deterministic provenance checks already run:
+Repo commit `$commit`. The snapshot holds `spec/` (approved PLAN.md, plan.json, phase-manifest.json), `executed_scripts/<run>/` (each driver copied from the path that actually ran), `receipts/<run>/` (promoted receipts: entrypoint, argv, inputs, outputs, observed_counts), `artifacts/` (promoted and small run outputs), `repo/` (the committed library at that commit) and, when a run executed at another commit, `repo_commits/<commit[:12]>/` (that commit's files that differ from `repo/`). The index lists every file, the large binaries that were NOT copied, and the deterministic provenance checks already run:
 
     $snapshot
     $manifest
@@ -25,7 +25,7 @@ Audit what was executed against what the spec approved. Every item needs `status
 ## Rules
 
 - Read-only: change nothing in the snapshot, the repository or the evidence paths; no training, large data loading or bulk hashing on a shared login host.
-- `inspected_scope` lists the snapshot paths you read (`.` for all); it must cover every file outside `repo/`.
+- `inspected_scope` lists the snapshot paths you read (`.` for all); it must cover every file outside `repo/` and `repo_commits/`.
 - Report only defects that change promoted results or conclusions; `"findings": []` is an honest answer. Use web search only for library behaviour a finding turns on. Do not name the model or the company you are.
 
 ## Brief

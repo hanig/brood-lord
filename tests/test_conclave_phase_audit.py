@@ -130,9 +130,9 @@ class Base(unittest.TestCase):
                                     "source_run_id": "run-a"}] + ([] if only_a else [
                 {"role": "findings", "path": str(self.runs["run-b"] / "findings.json")}]) + list(extra)}))
 
-    def new(self, *extra, board=None):
+    def new(self, *extra, board=None, spec=None):
         return run(["new", str(board or self.board), "--brief", str(self.phase / "brief.md"), "--mode",
-                    "phase-audit", "--phase-id", "demo-phase", "--spec", str(self.phase / "PLAN.md"),
+                    "phase-audit", "--phase-id", "demo-phase", "--spec", str(spec or self.phase / "PLAN.md"),
                     "--manifest", str(self.phase / "manifest.json"), "--repo", str(self.repo),
                     "--no-lor"] + list(extra))
 
@@ -144,6 +144,16 @@ class Base(unittest.TestCase):
 
     def meta(self):
         return json.loads((self.board / "board.json").read_text())
+
+    def commit_repo(self, files, message):
+        """Write (or, for None, delete) tracked files and commit; return the new commit."""
+        for rel, text in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink() if text is None else path.write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD").decode().strip()
 
     def prov(self):
         return P.provenance(self.board, self.meta()["audit"])
@@ -376,7 +386,9 @@ class Provenance(Base):
         self.assertNotIn("SCRIPT_GIT_BLOB_MISMATCH", self.codes())
         self.board = self.root / "b2"
         self.assertIsNone(self.new("--verify-large-digests")[0])
-        self.assertEqual(self.codes(), set())
+        # the driver blob now checks out, but the tracked file is still not in snapshot/repo
+        self.assertEqual({(x["code"], x["path"]) for x in self.prov()["hard"] + self.prov()["missing"]},
+                         {("MISSING_PROMOTED_PROVENANCE", "repo/scripts/big.py")})
 
     def test_evaluate_reads_no_disk(self):
         self.build()
@@ -386,27 +398,76 @@ class Provenance(Base):
                                self.commit)
         self.assertEqual((again["hard"], again["missing"]), ([], []))
 
-    def test_run_commit_other_than_the_pinned_repo_commit_is_missing_evidence(self):
+    def test_run_commit_other_than_the_pinned_repo_commit_is_snapshotted(self):
         self.scenario()  # both receipts record commit A
-        commit_a, lib = self.commit, self.repo / "lib" / "model.py"
-        lib.write_text("def fit_0(rows):\n    return sum(rows[:1200])\n")
-        git(self.repo, "commit", "-q", "-am", "truncate")
-        commit_b = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        commit_a = self.commit
+        commit_b = self.commit_repo({"lib/model.py": "def fit_0(rows):\n    return sum(rows[:1200])\n"},
+                                    "truncate")
         self.assertIsNone(self.new()[0])  # pins HEAD, commit B
-        self.assertIn("rows[:1200]", (self.board / "snapshot" / "repo" / "lib" / "model.py").read_text())
-        details = [x["detail"] for x in self.prov()["missing"]]
-        for run_id in ("run-a", "run-b"):
-            self.assertIn("%s: snapshot/repo is pinned at %s, which does not match the run's executed "
-                          "commit %s (pass --ref %s to audit that run's library tree)"
-                          % (run_id, commit_b, commit_a, commit_a), details)
-        self.assertEqual(self.codes(), {"MISSING_PROMOTED_PROVENANCE"})
+        snap, folder = self.board / "snapshot", "repo_commits/" + commit_a[:12]
+        self.assertIn("rows[:1200]", (snap / "repo" / "lib" / "model.py").read_text())
+        self.assertNotIn("1200", (snap / folder / "lib" / "model.py").read_text())
+        self.assertEqual(sorted(p.relative_to(snap / folder).as_posix() for p in (snap / folder).rglob("*")
+                                if p.is_file()), ["lib/model.py"])  # only what differs from repo/
+        prov = self.prov()
+        self.assertEqual(self.codes(), set())
+        self.assertEqual(prov["index"]["repo_commits"], {commit_a: {
+            "dir": folder, "files": ["lib/model.py"], "excluded": [], "not_at_commit": []}})
+        # a board without that tree (an older index) still reports the gap
+        stale = dict(prov["index"], repo_commits={})
+        again = P.evaluate(prov["manifest"], prov["receipts_data"], stale, "demo-phase", commit_b)
+        self.assertEqual(sorted(x["detail"] for x in again["missing"]), [
+            "%s: the snapshot holds no library tree for the run's executed commit %s (snapshot/repo is "
+            "pinned at %s and repo_commits/ lacks it)" % (r, commit_a, commit_b) for r in ("run-a", "run-b")])
         self.honest()
         verdict = self.verdict()
-        self.assertEqual((verdict["status"], verdict["repo_commit"]), ("incomplete", commit_b))
+        self.assertEqual((verdict["status"], verdict["repo_commit"]), ("pass", commit_b))
         self.board = self.root / "b2"
         self.assertIsNone(self.new("--ref", commit_a)[0])
         self.assertEqual(self.codes(), set())
         self.assertNotIn("1200", (self.board / "snapshot" / "repo" / "lib" / "model.py").read_text())
+        self.assertFalse((self.board / "snapshot" / "repo_commits").exists())
+
+    def test_phase_whose_runs_span_two_commits_can_pass(self):
+        commit_a, v1 = self.commit, (self.repo / "lib" / "model.py").read_text()
+        v2 = "def fit_0(rows):\n    return sum(rows) / len(rows)\n"
+        commit_b = self.commit_repo({"lib/model.py": v2}, "v2")
+        self.scenario(b={"ep_git_commit": commit_b})  # run-a (train) at A; run-b (eval) at B
+        self.assertIsNone(self.new()[0])  # pins HEAD, commit B
+        snap, folder = self.board / "snapshot", "repo_commits/" + commit_a[:12]
+        self.assertEqual((snap / "repo" / "lib" / "model.py").read_text(), v2)
+        self.assertEqual((snap / folder / "lib" / "model.py").read_text(), v1)
+        self.assertEqual(self.codes(), set())
+        index = audit._index(self.board)
+        self.assertEqual(index[folder + "/lib/model.py"]["stratum"], "repo_commits")
+        self.assertTrue(P._valid_citation(folder + "/lib/model.py:2", index))
+        self.assertFalse(P._valid_citation(folder + "/lib/model.py:3", index))
+        self.assertFalse(P._valid_citation(folder + "/scripts/train.py:1", index))  # same at A and B
+        self.honest(checklist={i: {"status": "pass", "citations": [folder + "/lib/model.py:2"]}
+                               for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_tracked_file_over_the_copy_limit_is_missing_evidence(self):
+        huge = "x = 1\n" * (P.MAX_COPY_BYTES // 6 + 1)
+        commit_a = self.commit = self.commit_repo({"lib/huge.py": huge}, "huge")
+        self.scenario()
+        self.assertIsNone(self.new()[0])
+        self.assertFalse((self.board / "snapshot" / "repo" / "lib" / "huge.py").exists())
+        self.assertEqual([(x["code"], x["path"]) for x in self.prov()["missing"]],
+                         [("MISSING_PROMOTED_PROVENANCE", "repo/lib/huge.py")])
+        self.assertIn("is %d bytes" % len(huge), self.prov()["missing"][0]["detail"])
+        self.honest()
+        self.assertEqual(self.verdict()["status"], "incomplete")
+        # the same file at a run's other executed commit is just as missing
+        self.commit_repo({"lib/huge.py": None}, "drop huge")
+        self.board = self.root / "b2"
+        self.assertIsNone(self.new()[0])  # pins HEAD, where lib/huge.py no longer exists
+        self.assertEqual([(x["code"], x["path"]) for x in self.prov()["missing"]],
+                         [("MISSING_PROMOTED_PROVENANCE", "repo_commits/%s/lib/huge.py" % commit_a[:12])])
+        self.assertEqual(self.prov()["index"]["repo_commits"][commit_a]["excluded"],
+                         [{"path": "lib/huge.py", "reason": "too_large", "size_bytes": len(huge)}])
+        self.honest()
+        self.assertEqual(self.verdict()["status"], "incomplete")
 
     def test_commit_absent_from_this_clone_is_missing_evidence_not_a_mismatch(self):
         absent = "0" * 40
@@ -438,6 +499,19 @@ class Provenance(Base):
                                  [(code, str(path)) for code, path in want])
                 self.assertEqual([(x["code"], x["path"]) for x in prov["hard"]],
                                  [("BINARY_INTEGRITY_MISMATCH", str(want[0][1]))])
+
+    def test_large_promoted_artifact_with_no_receipt_size_is_missing_not_a_mismatch(self):
+        self.scenario(extra=[{"role": "checkpoint", "path": str(self.ckpt), "source_run_id": "run-a"}],
+                      edit=lambda a, b: a["outputs"][0].update(size_bytes=None))  # sha256 stays valid
+        self.assertIsNone(self.new()[0])
+        prov = self.prov()
+        self.assertEqual([(x["code"], x["path"]) for x in prov["missing"]],
+                         [("DECLARED_ONLY_BINARY", str(self.ckpt))])
+        self.assertEqual(prov["hard"], [])
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertNotIn("BINARY_INTEGRITY_MISMATCH", [x["code"] for x in verdict["provenance_hard_fails"]])
 
 
 class Status(Base):
@@ -512,6 +586,37 @@ class Status(Base):
         self.assertEqual(self.verdict()["status"], "incomplete")
         self.honest(checklist={i: {"status": "pass", "citations": ["train.py:13", "spec/PLAN.md:3"]}
                                for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_bare_path_line_needs_no_extension_but_must_resolve(self):
+        self.commit = self.commit_repo({"Makefile": "all:\n\tpython3 scripts/train.py\n"}, "make")
+        self.build()
+        index = audit._index(self.board)
+        for text in ("Makefile:1", "Makefile:1-2", "repo/Makefile:2", "auc:0.81", "folds: 16"):
+            self.assertTrue(P._valid_citation(text, index), text)
+        for text in ("x:1", "Makefile:9", "Rakefile:1", "see x:1 and Makefile:1"):
+            self.assertFalse(P._valid_citation(text, index), text)
+        self.honest(checklist={i: {"status": "pass", "citations": ["Makefile:1"]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+        self.honest(checklist={i: {"status": "pass", "citations": ["x:1"]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "incomplete")
+
+    def test_stratum_qualified_citation_never_resolves_by_suffix(self):
+        (self.phase / "design.md").write_text((self.phase / "PLAN.md").read_text())
+        self.commit = self.commit_repo({"spec/PLAN.md": "# repo copy\n"}, "repo spec")
+        self.scenario()
+        self.assertIsNone(self.new(spec=self.phase / "design.md")[0])
+        index = audit._index(self.board)
+        self.assertIn("spec/design.md", index)
+        self.assertIn("repo/spec/PLAN.md", index)
+        self.assertNotIn("spec/PLAN.md", index)
+        self.assertFalse(P._valid_citation("spec/PLAN.md:1", index))
+        self.assertFalse(P._valid_citation("spec/PLAN.md", index))
+        for text in ("repo/spec/PLAN.md:1", "PLAN.md:1", "spec/design.md:3"):
+            self.assertTrue(P._valid_citation(text, index), text)
+        self.honest(checklist={i: {"status": "pass", "citations": ["spec/PLAN.md:1"]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "incomplete")
+        self.honest(checklist={i: {"status": "pass", "citations": ["repo/spec/PLAN.md:1"]} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
     def test_boundary_tampering_is_detected(self):
