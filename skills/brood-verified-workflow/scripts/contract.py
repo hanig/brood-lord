@@ -151,12 +151,13 @@ def append_line(path, line):
 def write_text(path, text):
     """Atomic text write. Returns an error string or None, never raises: a
     half-written job script submitted to Slurm is worse than a refusal."""
-    import tempfile
     p = Path(path)
     tmp = None
     try:
-        fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".",
-                                   suffix=".tmp")
+        # Exclusive creation like mkstemp, but let the umask apply to 0666.
+        candidate = p.parent / (p.name + "." + os.urandom(8).hex() + ".tmp")
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        tmp = candidate
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp, p)
@@ -175,10 +176,8 @@ def write_text(path, text):
 def write_receipt(path, payload):
     """Write a receipt without ever blocking.
 
-    write_text() blocks in open() on a FIFO with no reader, so an OSError guard
-    cannot help. A predictable .tmp-<pid> name was itself attackable the same
-    way, so the temp file is created with mkstemp in the target directory
-    (O_EXCL, unpredictable name) and renamed over the target.
+    Open a private, exclusive temporary file with mkstemp, then rename it
+    over the target without ever opening the target itself.
     """
     import tempfile
     tmp_name = None
@@ -1438,7 +1437,9 @@ def _promoted_batch(script, contract, force):
     cwd = _shell_quote(contract["cwd"])
     # Use a physical cwd, as at init. Keep the approved command's shell
     # spelling: quoting decoded argv would change assignments and $PWD.
-    text = f"#!/bin/sh\nCDPATH= cd -P {cwd} || exit 1\n{contract['command']}\n"
+    prefix = f"#!/bin/sh\nCDPATH= cd -P {cwd} || exit 1\n"
+    command = contract["command"] + "\n"
+    text = prefix + command
     if os.path.lexists(script) and not force:
         previous, error = read_text_bounded(script) if not script.is_symlink() else (
             None, "not a regular batch script")
@@ -1449,7 +1450,7 @@ def _promoted_batch(script, contract, force):
         error = write_text(script, text)
         if error:
             promoted_refusal(f"cannot generate {script}: {error}")
-    return text
+    return prefix, command
 
 
 def cmd_submit(args):
@@ -1472,7 +1473,6 @@ def cmd_submit(args):
 
     promoted = contract.get("promoted") is True
     script = run_dir / "job.sbatch"
-    batch = None
     if promoted:
         P = _provenance()
         pc = contract["provenance_contract"]
@@ -1491,7 +1491,7 @@ def cmd_submit(args):
                 promoted_refusal(f"unsupported promoted --sbatch-arg {arg!r}; "
                                  "use a supported resource or logging option "
                                  "(for example --sbatch-arg=--time=01:00:00)")
-        batch = _promoted_batch(script, contract, args.force)
+        batch_prefix, batch_command = _promoted_batch(script, contract, args.force)
 
     if not shutil.which("sbatch"):
         sys.exit("error: sbatch not found on PATH. Run this on a node with "
@@ -1509,27 +1509,26 @@ def cmd_submit(args):
             sys.exit("error: this contract requires production evidence but "
                      "declares no outputs. Re-declare with --output PATH, or "
                      "without --require-production-evidence.")
-        raw_script, serr = (batch, None) if promoted else read_text_bounded(script)
-        if serr:
-            sys.exit(f"error: cannot read {script}: {serr}. Fix the script, "
-                     f"then re-run `submit`.")
-        lines = raw_script.splitlines(keepends=True)
-        # After the shebang and every #SBATCH directive: injecting above them
-        # would make Slurm ignore the directives entirely.
-        insert_at = 0
-        for i, line in enumerate(lines):
-            if line.startswith("#!") or line.startswith("#SBATCH") \
-                    or not line.strip() or line.lstrip().startswith("#"):
-                insert_at = i + 1
-            else:
-                break
-        evidence = run_dir / PRODUCTION_EVIDENCE_FILE
-        wrapped = ("".join(lines[:insert_at])
-                   + bracket_snippet(outputs, evidence)
-                   + "".join(lines[insert_at:]))
+        bracket = bracket_snippet(outputs, run_dir / PRODUCTION_EVIDENCE_FILE)
         if promoted:
-            batch = wrapped
+            # Both snapshots must resolve relative outputs in the locked cwd.
+            batch_prefix += bracket
         else:
+            raw_script, serr = read_text_bounded(script)
+            if serr:
+                sys.exit(f"error: cannot read {script}: {serr}. Fix the script, "
+                         f"then re-run `submit`.")
+            lines = raw_script.splitlines(keepends=True)
+            # After the shebang and every #SBATCH directive: injecting above
+            # them would make Slurm ignore the directives entirely.
+            insert_at = 0
+            for i, line in enumerate(lines):
+                if line.startswith("#!") or line.startswith("#SBATCH") \
+                        or not line.strip() or line.lstrip().startswith("#"):
+                    insert_at = i + 1
+                else:
+                    break
+            wrapped = "".join(lines[:insert_at]) + bracket + "".join(lines[insert_at:])
             submitted = run_dir / "job.bracketed.sbatch"
             werr = write_text(submitted, wrapped)
             if werr:
@@ -1542,7 +1541,8 @@ def cmd_submit(args):
     if promoted:
         # Hand Slurm the verified text, not a path that can change after the
         # check. job.sbatch is a local copy for the operator to inspect.
-        rc, out, err = run(argv, cwd=str(run_dir), timeout=60, input_text=batch)
+        rc, out, err = run(argv, cwd=str(run_dir), timeout=60,
+                           input_text=batch_prefix + batch_command)
     else:
         rc, out, err = run([*argv, str(submitted)], cwd=str(run_dir), timeout=60)
     if rc != 0:

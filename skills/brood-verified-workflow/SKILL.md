@@ -196,6 +196,8 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   shell-prefix assignment, write `NAME=` literally; the value can be quoted.
   Launchers must be bare names on a trusted `PATH` or explicit paths in a
   trusted system or active environment prefix, not in the repo or `/tmp`.
+  `init` records the matched environment prefixes for `submit` and `check`;
+  those commands do not need the same environment activated.
   Invoke the locked script by path (e.g. `python3 scripts/train.py` or
   `torchrun --nproc_per_node 2 scripts/train.py`). `python -m` and launcher
   module modes are refused: resolving a module can run package initialization,
@@ -219,9 +221,11 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   `submit` and `check` re-hash the driver and diff the tracked tree (work tree
   and index) against the locked commit, so editing the driver or an imported
   library, or moving `HEAD`, after `init` is a violation even if committed.
-  Without `--hash-large`, the work-tree diff omits declared inputs over 2 MiB
-  and verifies their input identity instead; the committed-mode index check
-  still covers those paths. A driver over 2 MiB needs `--hash-large` at `init`.
+  Without `--hash-large`, the work-tree diff omits declared tracked inputs
+  (including symlink targets) and non-symlinked outputs over 2 MiB whose on-disk
+  size matches their `HEAD` blob. Provenance still checks their identities or
+  digests, and the committed-mode index check still covers those paths.
+  A driver over 2 MiB needs `--hash-large` at `init`.
 - **`--legacy-pinned`** is the narrow escape for an uncommitted driver: it
   needs both `--script-sha256 <64-hex>` and `--legacy-pin-reason TEXT`, and is
   recorded as `entrypoint.mode: legacy_pinned`.

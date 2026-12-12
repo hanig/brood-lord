@@ -1038,6 +1038,13 @@ class TestRound3Entrypoint(Base):
                 self.assert_command_refused(
                     "python3 {} scripts/train.py".format(flag), "option -i")
 
+    def test_python_help_and_version_modes_are_refused(self):
+        for flag in ("-h", "-V", "-BV"):
+            with self.subTest(flag=flag):
+                self.assert_command_refused(
+                    "python3 {} scripts/train.py".format(flag),
+                    "option -{}".format(flag[-1]))
+
     def test_python_implementation_and_bytecode_options_are_refused(self):
         for options, reason in (
                 ("-X presite=unused", "option -X"),
@@ -1328,6 +1335,75 @@ class TestPromotedSubmit(Base):
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertEqual(self.out.read_text().strip(), str(self.repo))
 
+    def test_submit_and_check_without_the_init_shell_prefixes(self):
+        # The programs may exist only on a compute node; validation classifies
+        # their explicit paths without looking them up on this machine.
+        venv = "/fixture-envs/venv"
+        conda = "/fixture-envs/conda"
+        with mock.patch.dict(os.environ, {"VIRTUAL_ENV": venv,
+                                          "CONDA_PREFIX": conda}), \
+                mock.patch.object(sys, "prefix", "/fixture-envs/unused"):
+            self.assert_init_ok(command=(
+                f"{conda}/bin/env {venv}/bin/python3 scripts/train.py"))
+        pc = self.contract()["provenance_contract"]
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("VIRTUAL_ENV", None)
+            os.environ.pop("CONDA_PREFIX", None)
+            with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                    mock.patch.object(C, "run", return_value=(0, "123", "")):
+                code, _, err = self.cli("submit", str(self.run_dir))
+            self.assertEqual(code, PASS, err)
+            self.finish()
+            code, receipt = self.check()
+            self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(pc["trusted_prefixes"], [conda, venv])
+
+    def test_production_window_hashes_relative_output_from_contract_cwd(self):
+        relative = "model.ckpt"
+        before, after = b"before the job\n", b"from this job\n"
+        (self.repo / relative).write_bytes(before)
+        driver = self.repo / "scripts" / "train.sh"
+        driver.write_text("#!/bin/sh\nprintf '%s\\n' 'from this job' > model.ckpt\n")
+        self.git("add", "--", "scripts/train.sh")
+        self.git("commit", "-qm", "add a shell driver")
+        code, _, err = self.cli(
+            "init", str(self.run_dir), "--cwd", str(self.repo), "--promoted",
+            "--phase-id", "demo-phase", "--command", "sh scripts/train.sh",
+            "--script", "scripts/train.sh", "--output", relative,
+            "--require-production-evidence")
+        self.assertEqual(code, PASS, err)
+        (self.run_dir / relative).write_bytes(after)  # wrong cwd yields no change
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as sbatch:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        job = subprocess.run(["/bin/sh"], input=sbatch.call_args.kwargs["input_text"],
+                             cwd=self.run_dir, capture_output=True, text=True)
+        self.assertEqual(job.returncode, 0, job.stderr)
+        raw = json.loads((self.run_dir / C.PRODUCTION_EVIDENCE_FILE).read_text())
+        window = raw["window"][relative]
+        self.assertEqual(window["before"], sha(before))
+        self.assertEqual(window["after"], sha(after))
+        self.assertTrue(window["written_in_window"])
+        (self.run_dir / "observed_counts.json").write_text(json.dumps(GOOD_COUNTS))
+        code, _, err = self.cli("record", str(self.run_dir), "--exit-code", "0")
+        self.assertEqual(code, PASS, err)
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+
+    def test_generated_batch_mode_respects_umask(self):
+        self.assert_init_ok()
+        mask = os.umask(0o027)
+        try:
+            with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                    mock.patch.object(C, "run", return_value=(0, "123", "")):
+                code, _, err = self.cli("submit", str(self.run_dir))
+        finally:
+            os.umask(mask)
+        self.assertEqual(code, PASS, err)
+        self.assertEqual((self.run_dir / "job.sbatch").stat().st_mode & 0o777, 0o640)
+
     def test_submit_refuses_scheduler_arguments_that_replace_the_batch(self):
         self.assert_init_ok()
         for arg in ("other.sbatch", "--wrap=true", "--wra=true", "--export=HOME"):
@@ -1569,8 +1645,18 @@ class TestCycle2StatIdentity(Base):
         self.commit("track large input and a neighboring path")
 
     def test_touched_large_tracked_input_is_not_bulk_read_by_git(self):
+        self.assert_large_tracked_input_not_bulk_read(symlink=False)
+
+    def test_symlinked_large_tracked_input_is_not_bulk_read_by_git(self):
+        self.assert_large_tracked_input_not_bulk_read(symlink=True)
+
+    def assert_large_tracked_input_not_bulk_read(self, *, symlink):
         self.PAYLOAD = b"a" * (3 << 20)
         self.track_large_input()
+        if symlink:
+            alias = self.scratch / "input.tsv"
+            alias.symlink_to(self.data)
+            self.data = alias
         # Git sends a stat-changed file's bytes to its clean filter if read.
         # tee is an identity filter; the marker is outside the temporary repo.
         marker = self.tmp / "git-read-input"
@@ -1602,6 +1688,13 @@ class TestCycle2StatIdentity(Base):
         code, receipt = self.check("--hash-large")
         self.assertEqual(code, PASS, receipt["reasons"])
         self.assertEqual(marker.read_bytes(), self.PAYLOAD)
+
+    def test_unreachable_input_path_cannot_exclude_a_tracked_file(self):
+        self.track_large_input()
+        self.data.write_bytes(self.PAYLOAD[:-1] + b"b")
+        self.data = self.repo / "missing" / ".." / self.data.name
+        self.assert_refused(self.promoted_init(*self.input_args(), inputs=False),
+                            "tracked files in")
 
     def test_small_committed_library_cannot_be_padded_out_of_diff(self):
         library = self.repo / "lib" / "util.py"

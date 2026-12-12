@@ -181,12 +181,12 @@ def _symlink_component(path):
 
 
 def declared_data_paths(pc):
-    """Paths eligible for the large-data work-tree exception."""
-    inputs = [rec["path"] for rec in pc.get("inputs") or ()
+    """(path, is_input) pairs eligible for the large-data work-tree exception."""
+    inputs = [(rec["path"], True) for rec in pc.get("inputs") or ()
               if isinstance(rec, dict) and isinstance(rec.get("path"), str)
               and _is_size(rec.get("size_bytes"))
               and rec["size_bytes"] > SMALL_FILE_BYTES]
-    outputs = [rec["path"] for rec in pc.get("outputs") or ()
+    outputs = [(rec["path"], False) for rec in pc.get("outputs") or ()
                if isinstance(rec, dict) and isinstance(rec.get("path"), str)]
     return tuple(dict.fromkeys(inputs + outputs))
 
@@ -194,15 +194,17 @@ def declared_data_paths(pc):
 def _large_file_exclusions(top, commit, paths):
     """Exclude only same-sized large regular blobs from the work-tree diff."""
     excluded = set()
-    for path in paths:
+    for path, is_input in paths:
         try:
-            st = os.lstat(path)
+            # Input identity follows symlinks. Stat the original spelling:
+            # realpath alone can normalize an unreachable path to a file.
+            st = os.stat(path) if is_input else os.lstat(path)
         except (OSError, ValueError):
             continue
-        # Never omit a directory subtree or let an alias exclude another path.
         if (not stat.S_ISREG(st.st_mode) or st.st_size <= SMALL_FILE_BYTES
-                or _symlink_component(path)):
+                or (not is_input and _symlink_component(path))):
             continue
+        # Exclude the tracked target, not the input symlink itself.
         rel = _inside(os.path.realpath(path), top)
         if rel is None:
             continue
@@ -406,7 +408,7 @@ _SYSTEM_PREFIXES = ("/usr", "/bin", "/opt", "/Library")
 # mode, implementation-specific -X options, or bytecode validation overrides.
 _MODULE_REFUSAL = ("promoted runs must invoke the locked script path directly, "
                    "e.g. 'python3 scripts/train.py', not '-m' or '--module'")
-_PY_NOARG = set("bBdEhIOPqsSuvVx")
+_PY_NOARG = set("bBdEIOPqsSuvx")
 _PY_WARN_ACTIONS = {"default", "error", "ignore", "always", "module", "once"}
 
 _SH_LONG_NOARG = {"--noprofile", "--norc", "--posix",
@@ -730,7 +732,14 @@ def _mpirun(argv, i):
     return i
 
 
-def _trusted_program_path(tok, cwd, repo_roots):
+def _active_environment_prefixes():
+    prefixes = (sys.prefix, os.environ.get("VIRTUAL_ENV"),
+                os.environ.get("CONDA_PREFIX"))
+    return {root for p in prefixes if p and os.path.isabs(p)
+            for root in (os.path.normpath(p), os.path.realpath(p))}
+
+
+def _trusted_program_path(tok, cwd, repo_roots, trusted_prefixes, matched_prefixes):
     """Can we interpret an explicit path as a standard launcher?"""
     path = _abs(tok, cwd)
     spelling, target = os.path.normpath(path), os.path.realpath(path)
@@ -742,15 +751,18 @@ def _trusted_program_path(tok, cwd, repo_roots):
     excluded.update(os.path.realpath(p) for p in repo_roots if p)
     if any(under(p, root) for p in (spelling, target) for root in excluded):
         return False
-    prefixes = (*_SYSTEM_PREFIXES, sys.prefix, os.environ.get("VIRTUAL_ENV"),
-                os.environ.get("CONDA_PREFIX"))
-    trusted = {p for p in prefixes if p and os.path.isabs(p)}
-    trusted |= {os.path.realpath(p) for p in trusted}
+    matched = {root for root in trusted_prefixes
+               if any(under(p, root) for p in (spelling, target))}
+    trusted = matched.union(_SYSTEM_PREFIXES, map(os.path.realpath, _SYSTEM_PREFIXES))
     executable = os.path.realpath(sys.executable) if sys.executable else None
     # Validate both the spelling and the symlink target. A trusted spelling
     # must not turn a repository-local executable into a standard launcher.
-    return all(p == executable or any(under(p, root) for root in trusted)
-               for p in (spelling, target))
+    if not all(p == executable or any(under(p, root) for root in trusted)
+               for p in (spelling, target)):
+        return False
+    if matched_prefixes is not None:
+        matched_prefixes.update(matched)
+    return True
 
 
 def _script_operand(path, cwd):
@@ -762,7 +774,8 @@ def _script_operand(path, cwd):
     return os.path.realpath(absolute)
 
 
-def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
+def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments,
+                        trusted_prefixes=None, matched_prefixes=None):
     """The absolute path of the program `argv` executes, or raise _Refuse.
 
     `argv` is already $PWD-expanded. Launchers chain (`srun torchrun ...`,
@@ -770,6 +783,8 @@ def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
     Only the shell command prefix (using lexical assignment positions) or
     `env` (using decoded argv) can consume assignments.
     """
+    if trusted_prefixes is None:
+        trusted_prefixes = _active_environment_prefixes()
     i = _skip_assignments(argv, 0, shell_assignments=shell_assignments)
     while True:
         if i >= len(argv):
@@ -778,7 +793,8 @@ def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
         base = os.path.basename(tok)
         if ("/" in tok and (base in _LAUNCHERS or base in _SHELLS
                             or _PYTHON.fullmatch(base))
-                and not _trusted_program_path(tok, cwd, repo_roots)):
+                and not _trusted_program_path(tok, cwd, repo_roots,
+                                              trusted_prefixes, matched_prefixes)):
             # This can still be a locked driver named e.g. `scripts/python3`;
             # it cannot vouch for some other driver in its argument list.
             return _script_operand(tok, cwd)
@@ -919,16 +935,20 @@ def resolve_argv(command, argv_json, cwd):
     return argv, shell_assignments
 
 
-def _verify_command(command, cwd, script, wrapper, argv_json=None):
+def _verify_command(command, cwd, script, wrapper, argv_json=None, *,
+                    trusted_prefixes=None):
     argv, shell_assignments = resolve_argv(command, argv_json, cwd)
     # The executed entrypoint is the wrapper when one is declared (it then
     # runs the script), otherwise the script itself.
     target, what = ((wrapper["realpath"], "--wrapper") if wrapper
                     else (script["realpath"], "--script"))
+    matched = set()
     try:
         roots = [ident.get("repo_root") for ident in (script, wrapper) if ident]
         ran = executed_entrypoint(argv, cwd, roots,
-                                  shell_assignments=shell_assignments)
+                                  shell_assignments=shell_assignments,
+                                  trusted_prefixes=trusted_prefixes,
+                                  matched_prefixes=matched)
     except _Refuse as e:
         raise ProvenanceError(
             "argv {} does not invoke the declared {}: {}; the code that runs "
@@ -938,7 +958,7 @@ def _verify_command(command, cwd, script, wrapper, argv_json=None):
             "argv {} does not invoke the declared {}: it executes {}, not {}; "
             "the code that runs must be the code that was locked".format(
                 argv, what, ran, target))
-    return argv
+    return argv, sorted(matched)
 
 
 # --- declarations -----------------------------------------------------------
@@ -1142,7 +1162,8 @@ def build(args, cwd, run_dir):
                                        hash_large, data_paths=data_paths)
                    if args.wrapper else None)
 
-    argv = _verify_command(args.command, cwd, script, wrapper, args.argv_json)
+    argv, trusted_prefixes = _verify_command(
+        args.command, cwd, script, wrapper, args.argv_json)
 
     def lock(ident):
         return None if ident is None else {
@@ -1169,6 +1190,7 @@ def build(args, cwd, run_dir):
         },
         "locks": {"script": lock(script), "wrapper": lock(wrapper)},
         "argv": argv,
+        "trusted_prefixes": trusted_prefixes,
         "inputs": inputs,
         "outputs": outputs,
         "observed_counts_file": _abs(args.observed_counts_file
@@ -1267,8 +1289,16 @@ def verify_entrypoint(pc, command, cwd, hash_large=False):
                 breaches += _verify_tree(*tree, data_paths)
     if not breaches:
         try:
-            argv = _verify_command(command, cwd, locks["script"],
-                                   locks.get("wrapper"))
+            # Older schema-v1 declarations used the verifier's current
+            # environment. New ones use only the roots matched at init.
+            prefixes = pc.get("trusted_prefixes")
+            if "trusted_prefixes" in pc and (
+                    not isinstance(prefixes, list) or not all(
+                        isinstance(p, str) and os.path.isabs(p) and "\0" not in p
+                        for p in prefixes)):
+                raise ProvenanceError("trusted_prefixes must be a list of absolute paths")
+            argv, _ = _verify_command(command, cwd, locks["script"],
+                                      locks.get("wrapper"), trusted_prefixes=prefixes)
             if argv != pc.get("argv"):
                 breaches.append("command argv no longer matches the locked argv")
         except (ProvenanceError, OSError, TypeError, ValueError) as e:
