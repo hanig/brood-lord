@@ -74,7 +74,6 @@ class Base(unittest.TestCase):
         run = self.project / "runs" / "run-a"
         run.mkdir(parents=True)
         self.receipt = run / "verification.json"
-        self.receipt.write_text('{"status": "SCIENTIFIC_PASS"}\n')
         self.metrics = run / "metrics.tsv"
         self.metrics.write_text("arm\tauc\nbase\t0.7\n")
         self.findings = self.project / "findings.json"
@@ -88,8 +87,21 @@ class Base(unittest.TestCase):
         (self.project / "plan.json").write_text(json.dumps(
             dict({"project": "p", "units": units}, **extra)))
 
+    def pin_receipt(self, v):
+        pin, = v["pinned_receipts"]
+        provenance = {
+            "provenance_schema_version": 1, "result_tier": "promoted",
+            "phase_id": v["phase_id"],
+            "entrypoint": {"script_sha256": v["pinned_scripts"][0]["sha256"]},
+            "outputs": [{"sha256": r["sha256"]} for key in PA.RESULT_ROWS for r in v[key]],
+        }
+        path = Path(pin["path"])
+        path.write_text(json.dumps({"state": "SCIENTIFIC_PASS", "provenance": provenance}))
+        pin["sha256"] = sha(path)
+
     def verdict(self, status="pass", phase="phase-1"):
         seats = ["s1", "s2", "s3", "s4"]
+        receipt = self.receipt if phase == "phase-1" else self.receipt.with_name(phase + ".json")
         v = {
             "schema_version": 1, "mode": "phase-audit", "phase_id": phase,
             "status": "pass",
@@ -108,8 +120,7 @@ class Base(unittest.TestCase):
                 "path": str(self.script), "repo_relpath": "scripts/train.py",
                 "git_commit": self.commit, "sha256": sha(self.script),
                 "digest_source": "reverified"}],
-            "pinned_receipts": [{"run_id": "run-a", "path": str(self.receipt),
-                                 "sha256": sha(self.receipt)}],
+            "pinned_receipts": [{"run_id": "run-a", "path": str(receipt)}],
             "pinned_artifacts": [
                 {"role": "metrics", "path": str(self.metrics),
                  "sha256": sha(self.metrics), "source_run_id": "run-a"},
@@ -117,7 +128,7 @@ class Base(unittest.TestCase):
                  "sha256": sha(self.findings), "source_run_id": "run-a"}],
             "pinned_binary_artifacts": [{
                 "role": "checkpoint", "path": str(self.binary),
-                "size_bytes": BIG, "sha256": "b" * 64,
+                "size_bytes": BIG, "sha256": sha(self.binary),
                 "source_run_id": "run-a", "digest_source": "receipt_attested"}],
             "legacy_pinned_runs": [], "provenance_hard_fails": [],
             "missing_provenance": [], "advisory_notes": [],
@@ -144,7 +155,8 @@ class Base(unittest.TestCase):
                      missing_provenance=[{
                          "code": "MISSING_PROMOTED_PROVENANCE",
                          "detail": "run-a has no provenance block",
-                         "path": str(self.receipt)}])
+                         "path": str(receipt)}])
+        self.pin_receipt(v)
         return v
 
     def write(self, name, obj):
@@ -213,6 +225,25 @@ class TestPhaseAudit(Base):
             row = self.assert_status(("--phase-audit", self.audit(v)), "STALE", 1)
             self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
 
+    def test_committed_driver_must_be_in_a_declared_repo(self):
+        self.plan([{"id": "u", "kind": "code", "repo": "../code", "phase": "phase-1"}])
+        v = self.verdict()
+        self.assert_verdict(v, "PASS", 0)
+        other = self.tmp / "other-code"
+        script = other / "scripts" / "train.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("print('other project')\n")
+        git(other, "init", "-q")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "other driver")
+        driver, = v["pinned_scripts"]
+        driver.update(path=str(script), git_commit=git(other, "rev-parse", "HEAD"),
+                      sha256=sha(script))
+        self.pin_receipt(v)
+        row = self.assert_verdict(v, "STALE", 1)
+        self.assertFalse(row["eligible"])
+        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+
     def pin_plan(self, v):
         plan = self.project / "plan.json"
         v["plan_sha256"] = sha(plan)
@@ -247,6 +278,18 @@ class TestPhaseAudit(Base):
         link.symlink_to(self.spec)
         v["pinned_specs"][0]["path"] = str(link)
         self.assert_verdict(v, "STALE", 1)
+        self.pin_plan(v)
+        self.assert_verdict(v, "PASS", 0)
+
+    def test_relative_spec_cannot_bind_verdict_without_a_plan_pin(self):
+        v = self.verdict()
+        self.project = self.tmp / "other"
+        self.project.mkdir()
+        (self.project / "PLAN.md").write_bytes(self.spec.read_bytes())
+        self.plan([{"id": "different", "kind": "slurm", "phase": "phase-1"}])
+        v["pinned_specs"][0]["path"] = "PLAN.md"
+        row = self.assert_verdict(v, "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
         self.pin_plan(v)
         self.assert_verdict(v, "PASS", 0)
 
@@ -368,6 +411,7 @@ class TestPhaseAudit(Base):
     def test_declared_only_is_incomplete(self):
         v = self.verdict("incomplete")
         v["pinned_binary_artifacts"][0].update(digest_source="declared_only", sha256=None)
+        self.pin_receipt(v)
         v["missing_provenance"].append({"code": "DECLARED_ONLY_BINARY", "detail": "no digest",
                                         "path": str(self.binary)})
         self.assertEqual(PA.validate_verdict(v), [])
@@ -409,6 +453,34 @@ class TestPhaseAudit(Base):
                 issue = row["freshness_issues"][0]
                 self.assertEqual((issue["code"], issue["path"]), ("SHA_MISMATCH", str(target)))
 
+    def test_receipt_lineage_rejects_unrelated_repins(self):
+        v = self.verdict()
+        receipt = json.loads(self.receipt.read_text())
+        prov = receipt["provenance"]
+        project_output, findings, binary = prov["outputs"]
+        other_script = {"script_sha256": "0" * 64}
+        cases = {
+            "unrelated run": dict(prov, entrypoint=other_script, outputs=[{"sha256": "1" * 64}]),
+            "schema version": dict(prov, provenance_schema_version=True),
+            "tier": dict(prov, result_tier="exploratory"),
+            "phase": dict(prov, phase_id="other-phase"),
+            "driver": dict(prov, entrypoint=other_script),
+            "small result": dict(prov, outputs=[findings, binary]),
+            "binary result": dict(prov, outputs=[project_output, findings]),
+            "malformed outputs": dict(prov, outputs=[{"sha256": []}]),
+            "absent provenance": None,
+        }
+        self.assert_verdict(v, "PASS", 0)
+        for label, replacement in cases.items():
+            with self.subTest(label=label):
+                self.receipt.write_text(json.dumps(dict(receipt, provenance=replacement)))
+                v["pinned_receipts"][0]["sha256"] = sha(self.receipt)
+                row = self.assert_verdict(v, "STALE", 1)
+                self.assertFalse(row["eligible"])
+                issue, = row["freshness_issues"]
+                self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+                self.assertEqual(issue["path"], str(self.receipt))
+
     def test_missing_and_non_regular_pins(self):
         path = self.audit()
         self.receipt.unlink()
@@ -429,7 +501,6 @@ class TestPhaseAudit(Base):
     def test_binary_default_size_only_then_explicit_digest(self):
         v = self.verdict()
         binary = v["pinned_binary_artifacts"][0]
-        binary["sha256"] = sha(self.binary)
         # The producer mirrors promoted binaries in both lists.
         v["pinned_artifacts"].append({k: binary[k] for k in ("role", "path", "sha256",
                                                            "source_run_id")})
@@ -517,12 +588,28 @@ class TestPhaseAudit(Base):
         self.assert_status(flags + ("--phase-audit-waived", self.waive(phase_id="all")),
                            "LEGACY_PINNED", 1)
         self.assert_status(flags + ("--phase-audit-waived", self.waive()), "WAIVED", 0)
-        self.assertFalse(PA._waiver_covers({"phase_id": "all"}, "all", named_only=True))
+
+    def test_declared_or_requested_all_is_a_named_waiver(self):
+        for phases in (["all", "phase-1"], []):
+            with self.subTest(declared=phases):
+                self.plan([], phases=phases)
+                for scope, expected, exit_code in (("all", "WAIVED", 0), ("*", "NOT RUN", 1)):
+                    code, result, err = self.gate("--phase", "all", "--phase-audit-waived",
+                                                  self.waive(phase_id=scope))
+                    self.assertEqual(code, exit_code, err)
+                    row = self.phase_row(result, "all")
+                    self.assertEqual(row["display_status"], expected)
+                    self.assertIsNone(row["audit_file"])
+        self.plan([], phases=["all", "phase-1"])
+        v = self.verdict("hold_rework")
+        flags = ("--phase", "phase-1", "--phase-audit-waived", self.waive(phase_id="all"))
+        self.assert_verdict(v, "HOLD_REWORK", 1, *flags)
 
     def test_omitting_legacy_verdict_does_not_allow_wildcard(self):
-        receipt = json.loads(self.receipt.read_text())
-        receipt["provenance"] = {"mode": "legacy_pinned", "phase_id": "phase-1"}
-        self.receipt.write_text(json.dumps(receipt))
+        v = self.verdict()
+        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
+        v["legacy_pinned_runs"] = ["run-a"]
+        self.audit(v)  # Deliberately omit this verdict from the report.
         for wildcard in ("*", "all"):
             self.assert_status(("--phase-audit-waived", self.waive(phase_id=wildcard)),
                                "NOT RUN", 1)
@@ -606,6 +693,14 @@ class TestPhaseAudit(Base):
                     self.assertIn("would overwrite", err)
                     self.assertEqual(target.read_bytes(), before)
 
+    def test_invalid_waiver_cannot_clobber_scoped_evidence(self):
+        before = self.findings.read_bytes()
+        waiver = self.waive(approver="", scoped_artifact_hashes={"findings.json": sha(self.findings)})
+        code, _, err = self.main("--phase-audit-waived", waiver, "--out", self.findings)
+        self.assertEqual(code, 2, err)
+        self.assertIn("would overwrite", err)
+        self.assertEqual(self.findings.read_bytes(), before)
+
     def test_cli_exit_end_to_end(self):
         proc = subprocess.run([sys.executable, str(SCRIPTS / "report.py"), str(self.project),
             "--state-dir", str(self.external / "state"), "--root", str(self.external / "runs"),
@@ -628,7 +723,8 @@ class TestIndependenceAndDeclarations(unittest.TestCase):
             elif isinstance(node, ast.Call):
                 self.assertNotIn(getattr(node.func, "id", getattr(node.func, "attr", "")),
                                  ("__import__", "import_module", "spec_from_file_location"))
-        self.assertEqual(names, {"datetime", "hashlib", "os", "re", "stat", "subprocess", "completion_audit"})
+        self.assertEqual(names, {"datetime", "hashlib", "json", "os", "re", "stat", "subprocess",
+                                 "completion_audit"})
 
     def test_declarations_registered_and_references_check(self):
         for skill in ("brood-orchestrate", "brood-project"):
