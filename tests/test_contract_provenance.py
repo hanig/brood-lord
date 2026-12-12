@@ -620,5 +620,348 @@ class TestNonPromotedUnchanged(Base):
         self.assertTrue(self.contract()["repo"]["dirty"])
 
 
+
+class TestRound2Entrypoint(Base):
+    """The locked driver must be the program argv EXECUTES (round 2)."""
+
+    def test_argv_json_that_disagrees_with_command_is_refused(self):
+        ghost = self.scratch / "ghost.py"
+        ghost.write_text("print('ghost')\n")
+        self.assert_refused(
+            self.promoted_init("--argv-json",
+                               json.dumps(["python3", "scripts/train.py"]),
+                               command="python3 {}".format(ghost)),
+            "does not match --command")
+
+    def test_driver_as_trailing_argument_is_refused(self):
+        ghost = self.scratch / "ghost.py"
+        ghost.write_text("print('ghost')\n")
+        self.assert_refused(
+            self.promoted_init(command="python3 {} scripts/train.py".format(
+                ghost)),
+            "it executes {}".format(ghost))
+
+    def test_argv_json_equal_to_command_is_accepted(self):
+        self.assert_init_ok("--argv-json", json.dumps(
+            ["python3", "scripts/train.py", "--config", "c.json"]))
+
+    def test_pwd_in_command_is_expanded_to_cwd(self):
+        for cmd in ('python3 "$PWD/scripts/train.py"',
+                    "python3 ${PWD}/scripts/train.py --x 1"):
+            with self.subTest(command=cmd):
+                self.assert_init_ok("--force", command=cmd)
+                argv = self.contract()["provenance_contract"]["argv"]
+                self.assertEqual(argv[1], str(self.train))
+
+    def test_pwd_in_argv_json_is_expanded_before_comparing(self):
+        self.assert_init_ok(
+            "--argv-json", json.dumps(["python3", "$PWD/scripts/train.py"]),
+            command="python3 {}".format(self.train))
+
+    def test_quoted_literal_pwd_arguments_are_not_expanded(self):
+        self.assert_init_ok("--argv-json", json.dumps(
+            ["python3", "scripts/train.py", "$PWD", "${PWD}"]),
+            command=r"python3 scripts/train.py \$PWD '${PWD}'")
+        self.assertEqual(self.contract()["provenance_contract"]["argv"][-2:],
+                         ["$PWD", "${PWD}"])
+
+    def test_literal_pwd_is_not_mistaken_for_the_driver(self):
+        self.assert_refused(self.promoted_init(
+            command="python3 '$PWD/scripts/train.py'"),
+            "does not invoke the declared --script")
+
+    def test_symlink_parent_is_resolved_before_dotdot(self):
+        nested = self.scratch / "nested"
+        nested.mkdir()
+        (self.scratch / "train.py").write_text("print('not locked')\n")
+        (self.repo / "scripts" / "alias").symlink_to(nested)
+        self.assert_refused(self.promoted_init(
+            command="python3 scripts/alias/../train.py"),
+            "it executes {}".format(self.scratch / "train.py"))
+
+    def test_compound_command_is_not_a_static_argv(self):
+        self.assert_refused(self.promoted_init(
+            command="python3 scripts/train.py; python3 other.py"),
+            "single simple shell command")
+
+    def test_wrapper_must_be_the_executed_program(self):
+        wrapper = self.repo / "scripts" / "run.sh"
+        wrapper.write_text("#!/bin/sh\npython3 scripts/train.py\n")
+        self.commit("wrapper")
+        self.assert_refused(
+            self.promoted_init("--wrapper", "scripts/run.sh",
+                               command="python3 scripts/train.py"),
+            "does not invoke the declared --wrapper")
+
+    def test_launcher_forms_reach_the_driver(self):
+        P = C._provenance()
+        cwd = str(self.repo)
+        train = str(self.train)
+        for cmd in (
+                "python3 scripts/train.py",
+                "/usr/bin/python3.11 -u -B -W ignore scripts/train.py --x 1",
+                "python3 -X dev -OO scripts/train.py",
+                "env -u FOO OMP_NUM_THREADS=1 python3 scripts/train.py",
+                "CUDA_VISIBLE_DEVICES=0 python scripts/train.py",
+                "./scripts/train.py", "scripts/train.py --x",
+                "srun -n 4 -lN2 --mem=8G --ntasks 4 python3 scripts/train.py",
+                "srun --exclusive -- python3 scripts/train.py",
+                "torchrun --nproc_per_node 4 --standalone scripts/train.py",
+                "torchrun --nproc-per-node=4 scripts/train.py --lr 1",
+                "srun torchrun --nnodes 2 scripts/train.py",
+                "python3 -m torch.distributed.run --nproc_per_node 2 "
+                "scripts/train.py",
+                "accelerate launch --num_processes 2 --multi_gpu "
+                "--mixed_precision=bf16 scripts/train.py",
+                "mpirun -np 4 --mca btl self python3 scripts/train.py",
+                "python3 -m scripts.train", "bash -ex scripts/train.py",
+                "sh scripts/train.py"):
+            with self.subTest(command=cmd):
+                self.assertEqual(
+                    P.executed_entrypoint(P.resolve_argv(cmd, None, cwd), cwd),
+                    train)
+
+    def test_bypass_and_unclassifiable_forms_are_refused(self):
+        P = C._provenance()
+        cwd = str(self.repo)
+        ghost = str(self.scratch / "ghost.py")
+        for cmd in (
+                "python3 {g} scripts/train.py",
+                "python3 -u {g} scripts/train.py",
+                "python3 -W ignore {g} scripts/train.py",
+                "python3 -c 'import runpy' scripts/train.py",
+                "python3 -Bc pass scripts/train.py",
+                "python3 - scripts/train.py",
+                "bash -c 'python3 {g}' scripts/train.py",
+                "sh -s scripts/train.py", "sh -ec 'x' scripts/train.py",
+                "env -S 'python3 {g}' scripts/train.py",
+                "env -C /tmp python3 scripts/train.py",
+                "srun -l {g} scripts/train.py",
+                "srun -D /tmp python3 scripts/train.py",
+                "srun --chdir=/tmp python3 scripts/train.py",
+                "srun --made-up {g} scripts/train.py",
+                "torchrun --standalone {g} scripts/train.py",
+                "torchrun --stand {g} scripts/train.py",
+                "torchrun --bogus {g} scripts/train.py",
+                "accelerate launch --cpu {g} scripts/train.py",
+                "accelerate config scripts/train.py",
+                "mpirun -wdir /tmp python3 scripts/train.py",
+                "train.py", "python3", "env X=1"):
+            cmd = cmd.format(g=ghost)
+            with self.subTest(command=cmd):
+                try:
+                    ran = P.executed_entrypoint(
+                        P.resolve_argv(cmd, None, cwd), cwd)
+                except P._Refuse:
+                    continue
+                self.assertNotEqual(ran, str(self.train), cmd)
+
+
+class TestRound2TreeIdentity(Base):
+    """Imported library code is part of the lock (round 2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.train.write_text("import sys\nfrom pathlib import Path\n"
+                              "sys.path.insert(0, str(Path(__file__).parents[1]))\n"
+                              "from lib.util import X\nprint(X)\n")
+        self.commit("import the tracked library")
+
+    def submit(self):
+        return self.cli("submit", str(self.run_dir))
+
+    def test_library_edit_after_init_fails_submit_and_check(self):
+        self.assert_init_ok()
+        (self.repo / "lib" / "util.py").write_text("X = 99\n")
+        code, _, err = self.submit()
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("differ from the locked commit", err)
+        self.finish()
+        receipt = self.assert_violated("differ from the locked commit")
+        self.assertTrue(any("repo_clean_tracked no longer holds" in r
+                            for r in receipt["reasons"]), receipt["reasons"])
+
+    def test_staged_library_edit_after_init_fails(self):
+        self.assert_init_ok()
+        (self.repo / "lib" / "util.py").write_text("X = 98\n")
+        self.git("add", "lib/util.py")
+        code, _, err = self.submit()
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("staged files", err)
+
+    def test_head_moved_to_a_new_commit_fails_even_when_clean(self):
+        self.assert_init_ok()
+        (self.repo / "lib" / "util.py").write_text("X = 97\n")
+        self.commit("library change after init")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        code, _, err = self.submit()
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("differ from the locked commit", err)
+        self.finish()
+        self.assert_violated("differ from the locked commit")
+
+    def test_head_moved_to_an_empty_commit_fails(self):
+        self.assert_init_ok()
+        self.git("commit", "-q", "--allow-empty", "-m", "new identity")
+        self.assertEqual(self.git("diff", "HEAD^", "HEAD"), "")
+        self.finish()
+        self.assert_violated("moved from the locked commit")
+
+    def test_untouched_tree_still_passes(self):
+        self.assert_init_ok()
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+
+
+class TestRound2Outputs(Base):
+    def test_every_output_is_covered_by_provenance(self):
+        results = self.tmp / "out" / "results.ckpt"
+        unrelated = self.tmp / "out" / "unrelated.ckpt"
+        code, _, err = self.cli(
+            "init", str(self.run_dir), "--cwd", str(self.repo),
+            "--command", "python3 scripts/train.py",
+            "--output", str(results),
+            "--provenance-output", "checkpoint={}".format(unrelated),
+            "--promoted", "--phase-id", "demo-phase",
+            "--script", "scripts/train.py")
+        self.assertEqual(code, 0, err)
+        outs = self.contract()["provenance_contract"]["outputs"]
+        self.assertEqual(outs, [
+            {"role": "checkpoint", "path": str(unrelated)},
+            {"role": "output", "path": str(results)}])
+        unrelated.write_bytes(b"u" * 10)
+        (self.run_dir / "observed_counts.json").write_text(
+            json.dumps(GOOD_COUNTS))
+        self.cli("record", str(self.run_dir), "--exit-code", "0")
+        self.assert_violated("{} does not exist".format(results))
+        results.write_bytes(b"r" * 10)
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(
+            [(o["role"], o["path"]) for o in receipt["provenance"]["outputs"]],
+            [("checkpoint", str(unrelated)), ("output", str(results))])
+        self.assertEqual(receipt["provenance"]["outputs"][1]["sha256"],
+                         sha(b"r" * 10))
+
+    def test_explicit_role_for_an_output_is_not_duplicated(self):
+        self.assert_init_ok()
+        self.assertEqual(self.contract()["provenance_contract"]["outputs"],
+                         [{"role": "checkpoint", "path": str(self.out)}])
+
+
+    def test_explicit_role_follows_declared_output_not_a_retargeted_alias(self):
+        alias = self.out.with_name("alias.ckpt")
+        alias.symlink_to(self.out)
+        code, _, err = self.cli(
+            "init", str(self.run_dir), "--cwd", str(self.repo),
+            "--command", "python3 scripts/train.py", "--output", str(self.out),
+            "--provenance-output", "checkpoint={}".format(alias), "--promoted",
+            "--phase-id", "demo-phase", "--script", "scripts/train.py")
+        self.assertEqual(code, 0, err)
+        alias.unlink()
+        alias.write_bytes(b"not the declared output")
+        self.finish(payload=b"declared output")
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(receipt["provenance"]["outputs"], [{
+            "role": "checkpoint", "path": str(self.out), "size_bytes": 15,
+            "sha256": sha(b"declared output")}])
+
+
+class TestRound2StaleDigest(Base):
+    def digested_big_output(self):
+        self.assert_init_ok()
+        self.finish(payload=b"\2" * BIG)
+        code, _, err = self.cli("digest", str(self.run_dir))
+        self.assertEqual(code, 0, err)
+        return json.loads((self.run_dir / "output_digests.json").read_text())
+
+    def test_digest_records_stat_identity_but_receipt_schema_is_frozen(self):
+        doc = self.digested_big_output()
+        st = os.stat(str(self.out))
+        entry = doc["outputs"][0]
+        self.assertEqual((entry["mtime_ns"], entry["ino"], entry["dev"]),
+                         (st.st_mtime_ns, st.st_ino, st.st_dev))
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(list(receipt["provenance"]["outputs"][0]),
+                         FROZEN_OUTPUT)
+
+    def test_digest_remains_valid_across_mount_device_numbers(self):
+        doc = self.digested_big_output()
+        doc["outputs"][0]["dev"] += 1
+        (self.run_dir / "output_digests.json").write_text(json.dumps(doc))
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+
+    def test_same_length_rewrite_after_digest_is_stale(self):
+        self.digested_big_output()
+        before = os.stat(str(self.out)).st_mtime_ns
+        self.out.write_bytes(b"\3" * BIG)
+        os.utime(str(self.out), ns=(before + 10 ** 9, before + 10 ** 9))
+        receipt = self.assert_violated("stale compute-node digest")
+        self.assertIsNone(receipt["provenance"]["outputs"][0]["sha256"])
+
+    def test_replaced_file_with_restored_mtime_is_stale(self):
+        self.digested_big_output()
+        st = os.stat(str(self.out))
+        tmp = self.out.with_name("swap.tmp")
+        tmp.write_bytes(b"\4" * BIG)
+        os.replace(str(tmp), str(self.out))
+        os.utime(str(self.out), ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotEqual(os.stat(str(self.out)).st_ino, st.st_ino)
+        self.assert_violated("ino")
+
+
+class TestRound2Freshness(Base):
+    def test_counts_written_half_a_second_before_init_are_stale(self):
+        self.assert_init_ok()
+        self.finish()
+        created = self.contract()["provenance_contract"]["created_at_ns"]
+        self.assertIsInstance(created, int)
+        counts = str(self.run_dir / "observed_counts.json")
+        old = created - 500000000 + 123
+        os.utime(counts, ns=(old, old))
+        self.assert_violated("predate this contract")
+
+    def test_counts_written_after_init_are_fresh(self):
+        self.assert_init_ok()
+        self.finish()
+        created = self.contract()["provenance_contract"]["created_at_ns"]
+        counts = str(self.run_dir / "observed_counts.json")
+        os.utime(counts, ns=(created + 1000, created + 1000))
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+
+    def test_whole_second_mtime_in_the_declaration_second_is_stale(self):
+        P = C._provenance()
+        created = 1700000000 * 10 ** 9 + 400000000
+        self.assertFalse(P._counts_fresh(1700000000 * 10 ** 9, created, None))
+        self.assertTrue(P._counts_fresh(1700000001 * 10 ** 9, created, None))
+
+
+class TestRound2LargeDriver(Base):
+    def test_large_committed_driver_needs_hash_large(self):
+        big = self.repo / "scripts" / "big.py"
+        big.write_bytes(b"print('big')\n" + b"#" * BIG + b"\n")
+        self.commit("large driver")
+        P = C._provenance()
+        hashed = []
+        real = P.sha256_file
+        with mock.patch.object(P, "sha256_file",
+                               lambda p, *a: hashed.append(str(p))
+                               or real(p, *a)):
+            self.assert_refused(
+                self.promoted_init(script="scripts/big.py",
+                                   command="python3 scripts/big.py"),
+                "--hash-large")
+        self.assertNotIn(str(big), hashed)
+        self.assert_init_ok("--hash-large", script="scripts/big.py",
+                            command="python3 scripts/big.py")
+        self.assertEqual(
+            self.contract()["provenance_contract"]["entrypoint"]
+            ["script_sha256"], sha(big.read_bytes()))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -188,8 +188,20 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
 - **Committed driver.** `--script` (and `--wrapper`) must be a regular file
   inside the repository, tracked at `HEAD` (not a mode-`120000` symlink, not a
   link out of the repository), byte-identical to `HEAD`, with no tracked file
-  dirty or staged. The command's argv must invoke it. `check` re-hashes it, so
-  an edit after `init` is a violation even if committed.
+  dirty or staged. It must be the program the command *executes*: after `env`,
+  `VAR=val` and known launchers (`python*`, `bash`/`sh`/`zsh`, `srun`,
+  `torchrun`, `accelerate launch`, `mpirun`) with their options, the first
+  program operand must resolve to `--script` (or to `--wrapper` when one is
+  given). Use one simple command: inline `-c`, stdin, working-directory
+  changes, unknown launcher flags, and shell operators or expansions other
+  than `$PWD`/`${PWD}` are refused. Use a locked wrapper for complex setup.
+  `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped;
+  `--argv-json` must equal the parsed `--command`. The check validates the
+  declaration, not a runtime trace of an independently written batch script.
+  `submit` and `check` re-hash the driver and diff the tracked tree (work tree
+  and index) against the locked commit, so editing the driver or an imported
+  library, or moving `HEAD`, after `init` is a violation even if committed.
+  A driver over 2 MiB needs `--hash-large` at `init`.
 - **`--legacy-pinned`** is the narrow escape for an uncommitted driver: it
   needs both `--script-sha256 <64-hex>` and `--legacy-pin-reason TEXT`, and is
   recorded as `entrypoint.mode: legacy_pinned`.
@@ -198,10 +210,16 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   "sha256","source_run_id"}` metadata via `--provenance-input JSON`; larger
   outputs need `python3 "$C" digest <run-dir>` run at the end of the job (on
   the compute node), or `check --hash-large` as an explicit opt-in. Sizes
-  are always compared with `stat`.
+  are always compared with `stat`; `digest` also records the file's
+  `mtime_ns`, `ino` and `dev`. A changed mtime or inode after `digest`
+  is a stale-digest violation even at the same size; `dev` is diagnostic
+  because mount device numbers can differ by node. Every `--output`
+  is a promoted output; `--provenance-output ROLE=PATH` assigns roles and adds
+  outputs (an uncovered `--output` gets role `output`).
 - **Observed counts.** The job writes `<run-dir>/observed_counts.json` (or
-  `--observed-counts-file`), a non-empty object of non-negative numbers. It
-  is required, never filled from declared values, and every
+  `--observed-counts-file`), a non-empty object of non-negative numbers,
+  modified no earlier than `init` (nanosecond comparison). It is required,
+  never filled from declared values, and every
   `--expected-bounds` `min`/`max`/`equals` is enforced against it.
 
 `check` writes the frozen `provenance` block (`provenance_schema_version: 1`)

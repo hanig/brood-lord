@@ -1275,6 +1275,9 @@ def cmd_init(args):
         # Persisted, so submit/record/check enforce it without flags, and
         # digested, so it cannot be dropped to downgrade the contract.
         contract["promoted"] = True
+        # Integer nanoseconds: the float epoch above rounds, and the
+        # observed-counts freshness check must not have a sub-second gap.
+        provenance_contract["created_at_ns"] = time.time_ns()
         contract["provenance_contract"] = provenance_contract
     contract["criteria_digest"] = criteria_digest(contract)
     cpath.write_text(json.dumps(contract, indent=2) + "\n")
@@ -2404,14 +2407,16 @@ def main():
     g.add_argument("--wrapper", default=None,
                    help="wrapper script, locked like --script")
     g.add_argument("--argv-json", default=None,
-                   help="JSON list argv (default: --command split by shlex)")
+                   help="JSON list argv; must equal the parsed --command "
+                        "(after $PWD expansion)")
     g.add_argument("--provenance-input", action="append", default=[],
                    help='ROLE=PATH or JSON {"role","path","size_bytes",'
                         '"sha256","source_run_id"}; repeatable')
     g.add_argument("--provenance-inputs", default=None,
                    help="JSON file holding a list of input objects")
     g.add_argument("--provenance-output", action="append", default=[],
-                   help="ROLE=PATH; repeatable (default: each --output)")
+                   help="ROLE=PATH; repeatable. Every --output is also a "
+                        "promoted output (role 'output' unless named here)")
     g.add_argument("--observed-counts-file", default=None,
                    help="JSON counts the job writes (default: "
                         "<run-dir>/observed_counts.json)")
@@ -2426,8 +2431,8 @@ def main():
     g.add_argument("--script-sha256", default=None)
     g.add_argument("--legacy-pin-reason", default=None)
     g.add_argument("--hash-large", action="store_true",
-                   help="hash files over 2 MiB here instead of requiring a "
-                        "compute-node digest")
+                   help="hash files (and a driver) over 2 MiB here instead "
+                        "of requiring a compute-node digest")
     p.set_defaults(fn=cmd_init)
 
     p = sub.add_parser("submit", help="sbatch run_dir/job.sbatch and record it")
