@@ -68,6 +68,16 @@ def _sha(value):
     return isinstance(value, str) and bool(CA.SHA256_HEX.fullmatch(value))
 
 
+def _path_text(value):
+    if not _text(value) or "\0" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
 def _row_ok(key, row):
     """Validate a pin or provenance finding from the producer."""
     if not isinstance(row, dict) or not set(ROWS[key]) <= set(row):
@@ -81,7 +91,7 @@ def _row_ok(key, row):
             continue
         nullable = field in ("source_run_id", "repo_relpath") or (
             field == "path" and key == "pinned_scripts" and row["mode"] == "wrapper")
-        if not (_text(row[field]) and "\0" not in row[field] or nullable and row[field] is None):
+        if not (_path_text(row[field]) or nullable and row[field] is None):
             return False
     if key == "pinned_scripts":
         oid = row["git_commit"]
@@ -283,7 +293,7 @@ def validate_waiver(obj):
     if "scoped_artifact_hashes" in obj:
         scoped = obj["scoped_artifact_hashes"]
         if not (isinstance(scoped, dict) and scoped and all(
-                _text(p) and "\0" not in p and _sha(h) for p, h in scoped.items())):
+                _path_text(p) and _sha(h) for p, h in scoped.items())):
             errors.append("waiver scoped_artifact_hashes must map file paths "
                           "to 64-hex sha256 values")
     return errors
@@ -324,7 +334,12 @@ def _real_parent_path(path):
 
 
 def _norm_path(path, base):
-    return _real_parent_path(_resolve(path, base))
+    if not _path_text(path):
+        return None
+    try:
+        return _real_parent_path(_resolve(path, base))
+    except ValueError:  # Includes UnicodeError.
+        return None
 
 
 def _issue(code, path, detail):
@@ -365,7 +380,7 @@ def _check_digest(path, live, pinned):
 def _driver_matches(entry, entry_path, driver, project_dir):
     return (entry.get("script_sha256") == driver["sha256"]
             and entry.get("mode") == driver["mode"]
-            and entry_path == _real_parent_path(_resolve(driver["path"], project_dir))
+            and entry_path == _norm_path(driver["path"], project_dir)
             and (driver["mode"] != "committed" or all(
                 entry.get(k) == driver[k] for k in ("repo_relpath", "git_commit"))))
 
@@ -405,9 +420,9 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     if drivers:
         entry = prov.get("entrypoint")
         ep_path = entry.get("path") if isinstance(entry, dict) else None
-        if not _text(ep_path) or "\0" in ep_path:
-            return mismatch("entrypoint has no valid path")
         ep_path = _norm_path(ep_path, receipt_dir)
+        if ep_path is None:
+            return mismatch("entrypoint has no valid path")
         # A receipt attests one entrypoint. Other script pins still have their
         # own freshness checks, but need not be the receipt's entrypoint.
         if not any(_driver_matches(entry, ep_path, d, project_dir) for d in drivers):
@@ -415,11 +430,9 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     outputs = prov.get("outputs", [])
     if not isinstance(outputs, list):
         return mismatch("provenance outputs are not a list")
-    try:
-        out_pairs = {(_norm_path(o["path"], receipt_dir), o["sha256"]) for o in outputs
-                     if isinstance(o, dict) and _text(o.get("path")) and "\0" not in o["path"]
-                     and _sha(o.get("sha256"))}
-    except UnicodeError:
+    out_pairs = {(_norm_path(o["path"], receipt_dir), o["sha256"]) for o in outputs
+                 if isinstance(o, dict) and _text(o.get("path")) and _sha(o.get("sha256"))}
+    if any(p is None for p, _ in out_pairs):
         return mismatch("an output path cannot be represented on this host")
     for result in results:
         if (_norm_path(result["path"], project_dir), result["sha256"]) not in out_pairs:
@@ -490,13 +503,17 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
             drivers.setdefault(row["run_id"], []).append(row)
     for key in RESULT_ROWS:
         for row in verdict[key]:
+            # A digestless declaration is a provenance gap, not a receipt claim.
+            if (key == "pinned_binary_artifacts" and row["sha256"] is None
+                    and row["digest_source"] == "declared_only"):
+                continue
             if row["path"] is not None:
                 results.setdefault(row["source_run_id"], []).append(row)
     # The producer mirrors promoted binaries in pinned_artifacts. Only large
     # mirrors bypass the small-file check; the binary pin checks their size.
-    large_binaries = {(_resolve(r["path"], project_dir), r["sha256"])
-                      for r in verdict["pinned_binary_artifacts"]
-                      if r["size_bytes"] is not None and r["size_bytes"] > SMALL_LIMIT}
+    large_binaries = {(canonical, r["sha256"]) for r in verdict["pinned_binary_artifacts"]
+                      if r["size_bytes"] is not None and r["size_bytes"] > SMALL_LIMIT
+                      and (canonical := _norm_path(r["path"], project_dir)) is not None}
     for key in SMALL_ROWS:
         for row in verdict[key]:
             if row["path"] is None:
@@ -511,7 +528,8 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
                 problem = _check_receipt(row, path, verdict["phase_id"],
                                          drivers.get(run_id, ()), results.get(run_id, ()),
                                          project_dir)
-            elif key == "pinned_artifacts" and (path, row["sha256"]) in large_binaries:
+            elif (key == "pinned_artifacts"
+                  and (_norm_path(path, project_dir), row["sha256"]) in large_binaries):
                 continue
             else:
                 limit = MANIFEST_LIMIT if row.get("role") == "phase_manifest" else SMALL_LIMIT
@@ -589,9 +607,13 @@ def _waiver_row(path, waiver, project_dir, verify_large):
     return row
 
 
-def _inside(path, directory):
-    root = os.path.realpath(directory)
-    return os.path.commonpath((os.path.realpath(path), root)) == root
+def _inside(path, directory, *, keep_leaf=False):
+    try:
+        root = os.path.realpath(directory)
+        resolved = _real_parent_path(path) if keep_leaf else os.path.realpath(path)
+        return os.path.commonpath((resolved, root)) == root
+    except ValueError:  # Includes UnicodeError.
+        return False
 
 
 def _foreign_evidence(verdict, project_dir, allowed_roots):
@@ -603,10 +625,8 @@ def _foreign_evidence(verdict, project_dir, allowed_roots):
             if row["path"] is None or (key == "pinned_specs" and row["role"] == "spec"):
                 continue
             path = _resolve(row["path"], project_dir)
-            resolved = (_real_parent_path(path)
-                        if key == "pinned_scripts" and row["mode"] == "committed"
-                        else os.path.realpath(path))
-            if not any(os.path.commonpath((resolved, root)) == root for root in allowed_roots):
+            committed = key == "pinned_scripts" and row["mode"] == "committed"
+            if not any(_inside(path, root, keep_leaf=committed) for root in allowed_roots):
                 return path
     return None
 
@@ -623,16 +643,15 @@ def _project_mismatch(verdict, project_dir, repos, runs_root=None):
     if plan_sha is not None:
         if _check_pin(plan, plan_sha):
             return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
-    else:
-        if not in_project:
-            return _issue("PROJECT_MISMATCH", path, "without a plan pin the spec must be inside this project")
-        allowed_roots = [os.path.realpath(project_dir)] + [r["repo"] for r in repos.get("repos", ())]
-        if runs_root is not None:
-            allowed_roots.append(os.path.realpath(runs_root))
-        foreign = _foreign_evidence(verdict, project_dir, allowed_roots)
-        if foreign is not None:
-            return _issue("PROJECT_MISMATCH", foreign,
-                          "without a plan pin evidence must be in the project, a declared code repo, or the run root")
+    elif not in_project:
+        return _issue("PROJECT_MISMATCH", path, "without a plan pin the spec must be inside this project")
+    allowed_roots = [project_dir] + [r["repo"] for r in repos.get("repos", ())]
+    if runs_root is not None:
+        allowed_roots.append(runs_root)
+    foreign = _foreign_evidence(verdict, project_dir, allowed_roots)
+    if foreign is not None:
+        return _issue("PROJECT_MISMATCH", foreign,
+                      "evidence must be in the project, a declared code repo, or the run root")
     if not in_project and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
         return _issue("PROJECT_MISMATCH", path, "spec does not belong to this project")
     if repos["applicable"] and not any(_has_commit(r["repo"], verdict["repo_commit"])
@@ -777,13 +796,13 @@ def pinned_paths(result, project_dir):
                 if isinstance(rows, list):
                     for row in rows:
                         raw = row.get("path") if isinstance(row, dict) else None
-                        if _text(raw) and "\0" not in raw:
+                        if _path_text(raw):
                             yield _resolve(raw, project_dir)
     for path in result["waiver_files"]:
         obj, error = CA._read_json(path)
         scoped = obj.get("scoped_artifact_hashes") if not error and isinstance(obj, dict) else None
         if isinstance(scoped, dict):
-            yield from (_resolve(p, project_dir) for p in scoped if _text(p) and "\0" not in p)
+            yield from (_resolve(p, project_dir) for p in scoped if _path_text(p))
 
 
 def pinned_output_error(result, project_dir, out_path):

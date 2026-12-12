@@ -229,7 +229,7 @@ class TestPhaseAudit(Base):
         self.plan([{"id": "u", "kind": "code", "repo": "code", "phase": "phase-1"}])
         v = self.verdict()
         v["plan_sha256"] = sha(plan)
-        copy = self.tmp / "plan-copy.json"
+        copy = self.project / "plan-copy.json"
         copy.write_bytes(plan.read_bytes())
         v["pinned_specs"].append(dict(role="plan", path=str(copy), sha256=sha(copy)))
         self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0)
@@ -337,7 +337,7 @@ class TestPhaseAudit(Base):
         v["pinned_specs"][0]["path"] = str(link)
         self.assert_verdict(v, "STALE", 1)
         self.pin_plan(v)
-        self.assert_verdict(v, "PASS", 0)
+        self.assert_verdict(v, "PASS", 0, "--root", self.spec.parent)
 
     def test_relative_spec_binds_without_a_plan_pin(self):
         v = self.verdict()
@@ -349,23 +349,40 @@ class TestPhaseAudit(Base):
         self.assert_verdict(v, "PASS", 0)
 
     def test_copied_spec_cannot_bind_foreign_evidence_without_a_plan_pin(self):
-        v = self.verdict()
         self.project = self.tmp / "other"
         self.project.mkdir()
         copy = self.project / "PLAN.md"
         copy.write_bytes(self.spec.read_bytes())
+        self.spec = copy
+        self.repo = self.repo.rename(self.project / "code")
+        self.script = self.repo / "scripts" / self.script.name
+        self.manifest = self.manifest.rename(self.project / self.manifest.name)
+        self.findings = self.findings.rename(self.project / self.findings.name)
         self.plan([{"id": "different", "kind": "slurm", "phase": "phase-1"}])
-        for spec_path in (str(copy), "PLAN.md"):
-            v["pinned_specs"][0]["path"] = spec_path
-            for relative in (False, True):
-                with self.subTest(spec_path=spec_path, relative_evidence=relative):
-                    pins = {key: [dict(r, path=os.path.relpath(r["path"], self.project))
-                                  for r in v[key]] for key in PA.PIN_ROWS if key != "pinned_specs"}
-                    candidate = dict(v, **pins) if relative else v
-                    issue, = self.assert_verdict(candidate, "STALE", 1)["freshness_issues"]
-                    self.assertEqual(issue["code"], "PROJECT_MISMATCH")
-        self.pin_plan(v)
-        self.assert_verdict(v, "PASS", 0)
+        v = self.verdict()
+        for pinned in (False, True):
+            if pinned:
+                self.pin_plan(v)
+            for spec_path in (str(copy), "PLAN.md"):
+                v["pinned_specs"][0]["path"] = spec_path
+                for relative in (False, True):
+                    with self.subTest(pinned=pinned, spec_path=spec_path, relative_evidence=relative):
+                        pins = {key: [dict(r, path=os.path.relpath(r["path"], self.project))
+                                      for r in v[key]] for key in ("pinned_receipts", *PA.RESULT_ROWS)}
+                        candidate = dict(v, **pins) if relative else v
+                        issue, = self.assert_verdict(candidate, "STALE", 1)["freshness_issues"]
+                        self.assertEqual(issue["code"], "PROJECT_MISMATCH")
+
+        # Move the run under each allowed root and re-attest its paths.
+        for root in (self.external / "runs", self.project / "runs"):
+            with self.subTest(root=root):
+                root.mkdir(parents=True)
+                run = self.receipt.parent.rename(root / "run-a")
+                self.receipt, self.metrics, self.binary = (
+                    run / p.name for p in (self.receipt, self.metrics, self.binary))
+                v = self.verdict()
+                self.pin_plan(v)
+                self.assert_verdict(v, "PASS", 0)
 
     def test_relative_spec_binds_external_declared_repo_and_run_root(self):
         self.use_external_repo()
@@ -539,7 +556,9 @@ class TestPhaseAudit(Base):
                                         "path": str(self.binary)})
         self.assertEqual(PA.validate_verdict(v), [])
         self.assertTrue(PA.validate_verdict(dict(v, status="pass", missing_provenance=[])))
-        row = self.assert_status(("--phase-audit", self.audit(v)), "INCOMPLETE", 1)
+        row = self.assert_status(("--phase-audit", self.audit(v)), "INCOMPLETE", 1,
+                                 freshness="FRESH")
+        self.assertEqual(row["freshness_issues"], [])
         self.assertTrue(row["provenance_gaps"])
 
     def test_non_applicable_and_informational(self):
@@ -646,6 +665,24 @@ class TestPhaseAudit(Base):
         v["pinned_binary_artifacts"][0]["path"] = "linked-run/model.ckpt"
         self.assert_verdict(v, "PASS", 0)
 
+    def test_unrepresentable_json_paths_fail_cleanly(self):
+        for path in ("\ud800/PLAN.md", "\ud800"):
+            with self.subTest(spec_path=repr(path)):
+                v = self.verdict()
+                v["pinned_specs"][0]["path"] = path
+                audit, out = self.audit(v), self.tmp / "report.html"
+                row = self.assert_status(("--phase-audit", audit), "INVALID", 1)
+                self.assertIn("pinned_specs rows are malformed", row["errors"][0])
+                code, _, err = self.main("--require-phase-audit", "--phase-audit", audit,
+                                         "--out", out)
+                self.assertEqual(code, 1, err)
+                self.assertIn("pinned_specs rows are malformed", out.read_text())
+            with self.subTest(entrypoint_path=repr(path)):
+                v = self.verdict()
+                self.pin_receipt(v, path=path)
+                issue, = self.assert_verdict(v, "STALE", 1)["freshness_issues"]
+                self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+
     def test_receipt_binds_driver_identity_not_only_its_digest(self):
         v = self.verdict()
         scratch = self.tmp / "scratch.py"
@@ -734,8 +771,10 @@ class TestPhaseAudit(Base):
         v = self.verdict()
         binary = v["pinned_binary_artifacts"][0]
         # The producer mirrors promoted binaries in both lists.
-        v["pinned_artifacts"].append({k: binary[k] for k in ("role", "path", "sha256",
-                                                           "source_run_id")})
+        alias = self.tmp / "project-alias"
+        alias.symlink_to(self.project, target_is_directory=True)
+        mirror = {k: binary[k] for k in ("role", "sha256", "source_run_id")}
+        v["pinned_artifacts"].append(dict(mirror, path=str(alias / self.binary.relative_to(self.project))))
         path = self.audit(v)
         large = ("--phase-audit", path, "--verify-large-digests")
         self.assert_status(large, "PASS", 0)
