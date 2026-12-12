@@ -245,6 +245,22 @@ in no voted crux keeps the verdict `incomplete`. `tally`, `export` and `verdict 
 4 agree), `unresolved_dispute`, `clean`; `verdict --verify` rechecks it. Reproduce
 confirmed bugs before fixing; `clean` is not proof of no bugs.
 
+## Phase-audit mode
+
+Run before promoting a phase's `findings.json`, starting the next phase, or writing it up:
+`conclave new <board> --brief brief.md --mode phase-audit --phase-id ID --spec PLAN.md
+--repo PATH --manifest phase.json [--plan plan.json] [--verify-large-digests]`. The manifest
+(`schema_version` 1) lists `receipts` (`{run_id, path}` to promoted `verification.json` files with a
+`provenance` block) and `promoted_artifacts` (`{role, path, source_run_id?}`). `snapshot/` holds
+`spec/`, `executed_scripts/` (copied from the path that ran), `receipts/`, `artifacts/`, `repo/`
+(clean git blobs) and `provenance_index.json`. Files over 2 MiB are never copied and never hashed
+unless `--verify-large-digests` (compute nodes only): `receipt_attested` is fine, `declared_only`
+keeps the verdict `incomplete`. Seats answer a multi-stratum read challenge and all six checklist
+items with citations. Deterministic hard-fails (script, git-blob, lineage, binary, count, phase-id
+mismatches) force at least `hold_rework`; seats cannot outvote them. `verdict` / `verify-verdict`
+write and recheck `phase-audit-verdict.json`: `incomplete` > `hold_rework` > `unresolved_dispute` >
+`pass`, with hard-fails and confirmed bugs listed even when `incomplete` wins.
+
 ## Confidential material
 
 Claude Code's auto-mode classifier may block sending an unpublished
@@ -272,6 +288,7 @@ so the command matches the rule's prefix.
 - `templates/`: the round-0, cross-examination, devil's-advocate and
   ratification prompts
 - `scripts/audit.py`, `templates/audit_*.md`: code-audit mode
+- `scripts/phase_audit.py`, `templates/phase_audit_*.md`: phase-audit mode
 - state: `${XDG_STATE_HOME:-~/.local/state}/brood-conclave/` (`roster.json`,
   `doctor.json`, `lor_ids.json`), falling back to legacy `hanig-conclave/`
 - board: `brief.md`, `board.json`, `roster.json`, `r<k>/` (posts, meta,

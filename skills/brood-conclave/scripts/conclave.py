@@ -50,6 +50,7 @@ import urllib.request
 from pathlib import Path
 
 import audit
+import phase_audit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1237,7 +1238,7 @@ def crossexam_packet(reader, k, brief, cruxes, posts, labels, red,
             mine[seat], body,
             "\n\nClaims and confidences:\n" + listed if listed else ""))
     red_block = render("redteam.md") if reader == red else ""
-    return render("audit_crossexam.md" if audit_mode else "crossexam.md",
+    return render(audit_mode + "crossexam.md" if audit_mode else "crossexam.md",
                   round=str(k), n=str(len(labels)), **(extra or {}),
                   brief=brief, cruxes=format_cruxes(cruxes, reader, mine),
                   own=own["text"].strip() if own else
@@ -1368,14 +1369,23 @@ def cmd_new(args):
     brief = Path(args.brief).expanduser()
     if not brief.is_file():
         die("no brief at %s" % brief)
-    pin = None
-    if args.mode == "code-audit":
+    pin = phase = None
+    flags = (args.phase_id, args.spec, args.manifest, args.plan,
+             args.verify_large_digests)
+    if not all(flags[:3]) if args.mode == "phase-audit" else any(flags):
+        die("--mode phase-audit needs (and alone takes) --phase-id, --spec, "
+            "--manifest, --plan and --verify-large-digests")
+    if args.mode == "phase-audit":
+        phase = audit_call(phase_audit.load_manifest, args.manifest,
+                           args.phase_id, args.spec, args.plan,
+                           args.verify_large_digests)
+    if args.mode != "general":
         if not args.repo:
-            die("--mode code-audit needs --repo PATH")
+            die("--mode %s needs --repo PATH" % args.mode)
         pin = audit_call(audit.pin_repo, args.repo, args.ref or "HEAD",
                          args.focus or [], board)
     elif args.repo or args.ref or args.focus:
-        die("--repo, --ref and --focus need --mode code-audit")
+        die("--repo, --ref and --focus need an audit --mode")
     config = load_config()
     lor_mode = resolve_lor_mode(args.lor, config=config)
     if lor_mode:
@@ -1416,12 +1426,19 @@ def cmd_new(args):
         "effort": args.effort or roster["effort"],
         "max_rounds": args.max_rounds or config.get("max_rounds", 3),
         "lor": lor_mode}
-    if pin:
+    if phase:
+        board_meta.update(audit_call(phase_audit.init_phase_board, board,
+                                     board_id, pin, phase))
+        prov = audit_call(phase_audit.provenance, board,
+                          board_meta["audit"])
+        for item in prov["hard"] + prov["missing"]:
+            print("DETERMINISTIC %(code)s: %(detail)s" % item)
+    elif pin:
         board_meta.update(audit_call(audit.init_audit_board, board, board_id,
                                      pin))
-        if len(seats) < audit.MIN_SEATS:
-            print("WARNING: %d seats; the verdict stays incomplete below %d"
-                  % (len(seats), audit.MIN_SEATS))
+    if pin and len(seats) < audit.MIN_SEATS:
+        print("WARNING: %d seats; the verdict stays incomplete below %d"
+              % (len(seats), audit.MIN_SEATS))
     write_json(board / "board.json", board_meta)
     write_json(board / "roster.json", {
         "resolved_at": roster["resolved_at"],
@@ -1443,10 +1460,12 @@ def cmd_round(args):
     seats = meta["seats"]
     chosen = args.seats.split(",") if args.seats else seats
     prefer = dict(item.split("=", 1) for item in args.route or [])
-    audit_mode = audit.is_audit(meta)
+    audit = audit_for(meta)
+    audit_mode = audit.is_audit(meta) and template_prefix(audit)
     extra = audit.packet_values(board, meta) if audit_mode else {}
     if k == 0:
-        packets = {s: render("audit_round0.md" if audit_mode else "round0.md",
+        packets = {s: render(audit_mode + "round0.md" if audit_mode else
+                             "round0.md",
                              n=str(len(seats)), brief=brief, **extra)
                    for s in chosen}
     else:
@@ -1527,6 +1546,7 @@ def cmd_digest(args):
     k = args.round if args.round is not None else latest_round(board)
     if k is None:
         die("no rounds yet")
+    audit = audit_for(meta)
     if k == 0 and audit.is_audit(meta):
         return audit_call(audit.print_round0_digest, board, meta)
     print("# Round %d digest (moderator only: real names)\n" % k)
@@ -1697,8 +1717,10 @@ def cmd_ratify(args):
     last = latest_round(board)
     chosen = args.seats.split(",") if args.seats else meta["seats"]
     prefer = dict(item.split("=", 1) for item in args.route or [])
-    audit_mode = audit.is_audit(meta)
-    extra = {"dispositions": audit_call(audit.dispositions_text, board)} \
+    audit = audit_for(meta)
+    audit_mode = audit.is_audit(meta) and template_prefix(audit)
+    extra = {"dispositions": audit_call(audit.dispositions_text, board),
+             "phase_id": meta["audit"].get("phase_id")} \
         if audit_mode else {}
     attachments = audit.seat_attachments(board) if audit_mode else None
     jobs = []
@@ -1706,7 +1728,7 @@ def cmd_ratify(args):
         own = read_post(board, last, seat) if last is not None else None
         # The whole post, JSON included: the statement quotes bottom lines,
         # and a seat must see its own to check the quote.
-        packet = render("audit_ratify.md" if audit_mode else "ratify.md",
+        packet = render(audit_mode + "ratify.md" if audit_mode else "ratify.md",
                         statement=statement.read_text(),
                         own=own["text"].strip() if own else "(none)",
                         label="one of %d panelists" % len(meta["seats"]),
@@ -1766,8 +1788,8 @@ def cmd_tally(args):
     text = "\n".join(lines + [""] + detail) + "\n"
     (out_dir / "tally.md").write_text(text)
     print(text)
-    if audit.is_audit(meta):
-        write_audit_verdict(board)
+    if audit_for(meta).is_audit(meta):
+        write_audit_verdict(board, audit=audit_for(meta))
     if unvoted:
         # Silence is not consent: a failed, missing or unparsed vote leaves
         # the statement unratified whatever the other seats said.
@@ -1820,8 +1842,17 @@ def cmd_export(args):
     path = board / "transcript.md"
     path.write_text("\n".join(out) + "\n")
     print("wrote %s" % path)
-    if audit.is_audit(meta):
-        write_audit_verdict(board)
+    if audit_for(meta).is_audit(meta):
+        write_audit_verdict(board, audit=audit_for(meta))
+
+
+def audit_for(meta):
+    """The module behind an audit board; both share one interface."""
+    return phase_audit if phase_audit.is_phase_audit(meta) else audit
+
+
+def template_prefix(module):
+    return getattr(module, "TEMPLATE_PREFIX", "audit_")
 
 
 def audit_call(fn, *args, code=2):
@@ -1832,7 +1863,7 @@ def audit_call(fn, *args, code=2):
         die(str(exc), code)
 
 
-def write_audit_verdict(board, out=None):
+def write_audit_verdict(board, out=None, audit=audit):
     verdict, errors, path = audit_call(audit.write_verdict, board, out)
     print("wrote %s\n%s" % (path, audit.summary(verdict)))
     if errors:
@@ -1842,10 +1873,11 @@ def write_audit_verdict(board, out=None):
 
 def cmd_verdict(args):
     board, meta, roster = load_board(args.board)
+    audit = audit_for(meta)
     if not audit.is_audit(meta):
-        die("%s is not a code-audit board" % board)
+        die("%s is not a code-audit or phase-audit board" % board)
     if not args.verify:
-        write_audit_verdict(board, args.out)
+        write_audit_verdict(board, args.out, audit)
         return
     path = Path(args.out) if args.out else board / audit.VERDICT_NAME
     verdict = read_json(path)
@@ -1898,8 +1930,14 @@ def main(argv=None):
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--resolve", action="store_true",
                    help="re-resolve the roster even if it is fresh")
-    p.add_argument("--mode", choices=("general", "code-audit"),
-                   default="general", help="code-audit: see SKILL.md")
+    p.add_argument("--mode", choices=("general", "code-audit", "phase-audit"),
+                   default="general", help="audit modes: see SKILL.md")
+    p.add_argument("--phase-id", help="phase-audit: phase identifier")
+    p.add_argument("--spec", help="phase-audit: approved spec (PLAN.md)")
+    p.add_argument("--manifest", help="phase-audit: evidence manifest JSON")
+    p.add_argument("--plan", help="phase-audit: plan.json")
+    p.add_argument("--verify-large-digests", action="store_true",
+                   help="phase-audit: hash files over 2 MiB (compute nodes)")
     p.add_argument("--repo", help="code-audit: git worktree to audit")
     p.add_argument("--ref", help="code-audit: commit to pin (HEAD)")
     p.add_argument("--focus", action="append",
@@ -1963,6 +2001,10 @@ def main(argv=None):
     p.add_argument("--verify", action="store_true",
                    help="check an existing verdict against the board")
     p.set_defaults(func=cmd_verdict)
+    p = sub.add_parser("verify-verdict", help="verdict --verify")
+    p.add_argument("board")
+    p.add_argument("--out", help="verdict path (default: in BOARD)")
+    p.set_defaults(func=cmd_verdict, verify=True)
 
     args = parser.parse_args(argv)
     args.func(args)

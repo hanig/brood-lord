@@ -1,0 +1,72 @@
+{
+ "schema_version": 1,
+ "checked_at": "2026-12-01T12:00:00Z",
+ "contract_id": "demo-contract-0001",
+ "criteria_digest": "262d517bffd06484e2341b4a379c7f4fa4be9284a9a82631c03420953d60bd67",
+ "unchanged_outputs": [],
+ "state": "SCIENTIFIC_PASS",
+ "exit_code": 0,
+ "retrospective": false,
+ "reasons": [],
+ "evidence": {},
+ "predicates": [],
+ "provenance": {
+  "provenance_schema_version": 1,
+  "result_tier": "promoted",
+  "phase_id": "demo-phase",
+  "entrypoint": {
+   "mode": "committed",
+   "path": "/data/demo-project/repo/scripts/train.py",
+   "realpath": "/data/demo-project/repo/scripts/train.py",
+   "repo_relpath": "scripts/train.py",
+   "git_commit": "89e495e7941cf9e40e6980d14a16bf023ccd4c91",
+   "repo_clean_tracked": true,
+   "script_sha256": "ed183d67207df065a11e1289f19d34cc2abbc5448dea952683cfe9728c342b95",
+   "wrapper_path": null,
+   "wrapper_sha256": null,
+   "legacy_pin_reason": null
+  },
+  "argv": [
+   "python3",
+   "scripts/train.py",
+   "--config",
+   "configs/model_a.json"
+  ],
+  "inputs": [
+   {
+    "role": "dataset",
+    "path": "/data/demo-project/cache_v1/rows.tsv",
+    "size_bytes": 48000,
+    "sha256": "42e52510b200baecb4d4b5809d3276a1b0913af4eb83b1835416a78e3e2a6e16",
+    "source_run_id": null
+   }
+  ],
+  "outputs": [
+   {
+    "role": "checkpoint",
+    "path": "/data/demo-project/runs/run-a/model_a.ckpt",
+    "size_bytes": 3145728,
+    "sha256": "32697e130518d7d1f098c7daf92b8300ac2295837cba46d439af7de89e0a0eac"
+   },
+   {
+    "role": "metrics",
+    "path": "/data/demo-project/runs/run-a/metrics.tsv",
+    "size_bytes": 512,
+    "sha256": "c2b0d285f00a103d8d310d1bc3dc682f68974c4a90eb5b9f79a32f002f72a120"
+   }
+  ],
+  "observed_counts": {
+   "n_rows": 5000,
+   "n_folds": 5,
+   "n_seeds": 3
+  },
+  "expected_bounds": {
+   "n_rows": {
+    "min": 5000
+   },
+   "n_folds": {
+    "equals": 5
+   }
+  }
+ }
+}
