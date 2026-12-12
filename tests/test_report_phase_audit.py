@@ -784,6 +784,7 @@ class TestPhaseAudit(Base):
             (real_project, self.script, "runs/run-a/verification.json"),
             (workspace_link / "project", self.script, "runs/run-a/verification.json"),
             (project_link, "../code/scripts/train.py", "runs/run-a/verification.json"),
+            (project_link, "../code//scripts/./train.py", "runs/run-a/verification.json"),
             (real_project, project_link / "../code/scripts/train.py",
              project_link / "runs/run-a/verification.json"),
         ):
@@ -793,6 +794,16 @@ class TestPhaseAudit(Base):
                 v["pinned_receipts"][0]["path"] = str(receipt_path)
                 self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0, freshness="FRESH")
                 self.assertEqual(PA.check_freshness(v, project)["freshness"], "FRESH")
+
+    def test_relative_driver_symlink_parent(self):
+        self.use_external_repo()
+        anchor = self.tmp / 'anchor'
+        anchor.mkdir()
+        (self.project / 'link').symlink_to(anchor, target_is_directory=True)
+        v = self.verdict()
+        v['pinned_scripts'][0]['path'] = 'link/../code/scripts/train.py'
+        self.pin_receipt(v, path=str(self.script))
+        self.assert_verdict(v, 'PASS', 0)
 
     def test_missing_and_non_regular_pins(self):
         path = self.audit()

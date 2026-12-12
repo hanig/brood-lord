@@ -324,20 +324,17 @@ def sha256_file(path):
             digest.update(block)
 
 
-def _resolve(path, base, *, lexical_relative=False):
-    path = os.path.expanduser(str(path))
-    if os.path.isabs(path):
-        # Keep any symlink/.. segments in the absolute workspace prefix.
-        return path
-    path = os.path.join(base, path)
-    return os.path.normpath(path) if lexical_relative else path
+def _resolve(path, base):
+    # Join without collapsing symlink/.. in the workspace prefix.
+    return os.path.join(base, os.path.expanduser(str(path)))
 
 
 def _committed_repo_root(path, rel):
     if not rel:
         return None
-    # The Git path names a historical tree, so only the root prefix may be
-    # resolved through today's filesystem (including workspace symlinks).
+    # Collapse only redundant separators and '.' before matching the Git path.
+    # Resolve symlinks and '..' only in the root prefix, not the historical tree.
+    path = re.sub(r"/(?:/|\./)*", "/", path)
     prefix, sep, tail = path.rpartition("/" + rel)
     return os.path.realpath(prefix or "/") if sep and not tail else None
 
@@ -534,7 +531,7 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
                 issues.append(_issue("UNPINNED", None, "no path for %s" % label))
                 continue
             committed = key == "pinned_scripts" and row["mode"] == "committed"
-            path = _resolve(row["path"], project_dir, lexical_relative=committed)
+            path = _resolve(row["path"], project_dir)
             if committed:
                 problem = _check_blob(row, path, verify_large, repo_roots)
             elif key == "pinned_receipts":
@@ -639,7 +636,7 @@ def _foreign_evidence(verdict, project_dir, allowed_roots):
             if row["path"] is None or (key == "pinned_specs" and row["role"] == "spec"):
                 continue
             committed = key == "pinned_scripts" and row["mode"] == "committed"
-            path = _resolve(row["path"], project_dir, lexical_relative=committed)
+            path = _resolve(row["path"], project_dir)
             location = path
             if committed:
                 rel = row["repo_relpath"]
