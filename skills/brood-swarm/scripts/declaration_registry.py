@@ -115,7 +115,7 @@ CLOSED_DECLARATIONS = {
         merge.flake-triage
         code.merge-command limit.merge-command
         tracker.authority tracker.reconcile tracker.drain tracker.dag report.three-parts
-        handoff.contents handoff.transfer takeover.verify
+        phase.spec-audit handoff.contents handoff.transfer takeover.verify
         limit.session-liveness report.timezone
         completion.codebase-audit
     """),
@@ -145,7 +145,7 @@ CLOSED_DECLARATIONS = {
         closure.by-kind drain.block-intent outbox.receipt outbox.idempotency
         report.required report.evidence-source report.contents
         findings.contract findings.bound adoption.remaining-work
-        completion.codebase-audit
+        completion.codebase-audit phase.spec-audit
     """),
 }
 

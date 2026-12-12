@@ -186,6 +186,7 @@ ORCHESTRATE_DECLARATIONS = (
     "tracker.drain",
     "tracker.dag",
     "report.three-parts",
+    "phase.spec-audit",
     "handoff.contents",
     "handoff.transfer",
     "takeover.verify",
@@ -271,6 +272,7 @@ PROJECT_DECLARATIONS = (
     "findings.bound",
     "adoption.remaining-work",
     "completion.codebase-audit",
+    "phase.spec-audit",
 )
 
 DEBRIEF_DECLARATIONS = ("purpose.scope", "capability.programs",
@@ -302,6 +304,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/literature-grounding.md', 'plan.literature-grounding', 14),
         ('references/reporting-evidence.md', 'findings.bound', 3),
         ('references/reporting-evidence.md', 'completion.codebase-audit', 7),
+        ('references/reporting-evidence.md', 'phase.spec-audit', 7),
         ('references/reporting-evidence.md', 'findings.contract', 2),
         ('references/reporting-evidence.md', 'findings.interview', 2),
         ('references/reporting-evidence.md', 'placement.reference-elaboration', 1),
@@ -405,6 +408,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/delegation-evidence.md", "delegation.whole-loop", 1),
         ("references/delegation-evidence.md", "evidence.checkable", 1),
         ("references/delegation-evidence.md", "evidence.detector-ledger", 1),
+        ("references/delegation-evidence.md", "phase.spec-audit", 2),
         ("references/delegation-evidence.md", "retry.boundary", 1),
         ("references/delegation-evidence.md", "review.cost", 1),
         ("references/delegation-evidence.md", "review.effort", 1),
@@ -440,6 +444,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/operating-loop.md", "watch.proof", 3),
         ("references/operating-loop.md", "watch.source", 1),
         ("references/operating-loop.md", "completion.codebase-audit", 6),
+        ("references/operating-loop.md", "phase.spec-audit", 7),
     ),
 }
 

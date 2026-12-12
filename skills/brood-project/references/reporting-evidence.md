@@ -57,3 +57,20 @@ An owner waiver is a JSON file passed as `--completion-audit-waived FILE`; `scop
 ```
 
 Without `--require-audit` the section is informational and `report.py` keeps exit 0, so draft reports read as before. A `clean` verdict bounds what a four-seat panel found; it is not proof of no bugs. <!-- declaration: completion.codebase-audit -->
+
+## Phase spec-vs-results audits
+
+Promote `findings.json` or a final phase report only on exit 0 from `report.py --require-phase-audit`, supplying each verdict with `--phase-audit FILE`. <!-- declaration: phase.spec-audit -->
+Repeat `--phase ID` to gate only the selected phases, for example `--phase phase-1` while phase-2 is still unstarted. Unknown IDs are refused when phases are declared. Otherwise required phases default to the ordered union of `phases` and unit `phase`/`phase_id`. Without phase metadata, evaluate every supplied verdict; a plan with units needs evidence. <!-- declaration: phase.spec-audit -->
+A `pass` needs pinned scripts, receipts and results. Bind it to the live plan hash when pinned, an in-project spec or matching `PLAN.md`, and a commit in a declared code repo when applicable. Verify committed drivers at their pinned Git blobs, not at HEAD or in the working tree; blobs over 2 MiB require `--verify-large-digests`. <!-- declaration: phase.spec-audit -->
+Binary pins default to size and digest-source checks; `--verify-large-digests` rehashes. `declared_only` blocks. <!-- declaration: phase.spec-audit -->
+Show status and freshness separately. Missing or changed pins are `STALE`; duplicate verdicts are invalid. <!-- declaration: phase.spec-audit -->
+An owner waiver (`--phase-audit-waived FILE`) renders `WAIVED` with its approver, reason and date. A wildcard (`*` or `all`) cannot waive a legacy-pinned phase or a named phase without a verdict. A changed scoped pin is `WAIVER_STALE` even on an unused waiver; large scoped pins require `--verify-large-digests`. <!-- declaration: phase.spec-audit -->
+
+```json
+{"schema_version": 1, "phase_id": "phase-2", "approver": "Owner Name",
+ "reason": "why the phase audit is waived", "date": "2026-12-12",
+ "scoped_artifact_hashes": {"/abs/path/findings.json": "<64-hex sha256>"}}
+```
+
+Without `--require-phase-audit` the section is informational. Even in informational mode, `--out` cannot overwrite evidence. Offline validation checks schema consistency and live content pins, not cryptographic panel origin. A `pass` bounds what the panel found; it does not prove the results right. <!-- declaration: phase.spec-audit -->

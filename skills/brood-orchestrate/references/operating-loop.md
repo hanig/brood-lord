@@ -282,6 +282,16 @@ Fix each reproduced bug through the normal worker, `brood-review-gate`, CI and m
 Automatic fix-and-re-audit cycles stop at two after the initial audit: when the audit after the second cycle is still not `clean`, stop and escalate to the owner with every verdict and reproduction. <!-- declaration: completion.codebase-audit -->
 `unresolved_dispute`, `incomplete`, `STALE`, `DIRTY` and `FOCUSED` results block completion and never convert into a pass; a dispute goes to the owner, and an incomplete panel is rerun or escalated, never reported as clean. <!-- declaration: completion.codebase-audit -->
 
+## Phase spec-vs-results audits
+
+Run `brood-conclave --mode phase-audit` on the phase spec, executed drivers, promoted receipts and results. <!-- declaration: phase.spec-audit -->
+Promote `findings.json` or the final phase report only on exit 0 from `report.py --phase ID --phase-audit FILE --require-phase-audit`. <!-- declaration: phase.spec-audit -->
+Withhold dependent next-phase units until the audit passes or an owner waiver covers it. <!-- declaration: phase.spec-audit -->
+Apply the same gate before calling external writing, figure or manuscript skills. <!-- declaration: phase.spec-audit -->
+Use committed drivers with `contract.py init --promoted --phase-id`; `legacy_pinned` needs a waiver naming the phase. <!-- declaration: phase.spec-audit -->
+Repair and rerun on `hold_rework`; escalate disputes and rerun or escalate incomplete or stale audits. <!-- declaration: phase.spec-audit -->
+The completion audit checks the final codebase, not the scientific audits again. <!-- declaration: phase.spec-audit -->
+
 ## Tracker and the hourly report
 
 The tracker mirrors coordinator state, and GitHub's pull-request attachment does not perform the issue transition. <!-- declaration: tracker.authority -->

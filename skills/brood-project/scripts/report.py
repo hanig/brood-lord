@@ -23,6 +23,8 @@ Usage: report.py [PROJECT] [--state-dir DIR] [--root RUNS]
                  [--completion-audit FILE]... [--completion-audit-waived FILE]...
                  [--require-audit]
                  [--results-check FILE] [--require-results-check]
+                 [--phase-audit FILE]... [--phase-audit-waived FILE]...
+                 [--phase ID]... [--require-phase-audit] [--verify-large-digests]
 
 The Completion Codebase Audit section is informational unless
 --require-audit is given; then the report is still written, and the exit
@@ -39,6 +41,10 @@ INVALID); every column-level comparison was made there, not here. Without
 --results-check the section reads UNCHECKED and the exit status is unchanged;
 under --require-results-check the report is still written, and the exit
 status is 1 unless the receipt validates as PASS against unchanged inputs.
+
+Phase audits are informational unless --require-phase-audit is set. Required
+phases need a fresh pass or an owner waiver; a blocked gate writes the report
+and exits 1. An --out that would overwrite phase audit evidence exits 2.
 
 Explicit state and run directories use the shared coordinator path policy:
 relative paths are resolved from the invocation directory, user homes and
@@ -58,6 +64,7 @@ import sys
 from pathlib import Path
 
 import completion_audit as CA
+import phase_audit_check as PA
 import results_check as RC
 import tracker_audit as TA
 
@@ -1211,6 +1218,7 @@ def render(data, title=None):
 
     _completion_audit_section(a, data.get("completion_audit"))
     _results_check_section(a, data.get("results_check"))
+    _phase_audit_section(a, data.get("phase_audit"))
 
     # tracker
     a("<section>")
@@ -1487,6 +1495,50 @@ def _results_check_section(a, rc):
     a("</section>")
 
 
+def _phase_audit_section(a, pa):
+    """Show the offline result without folding status and freshness together."""
+    if not pa:
+        return
+    a('<section><div class="sec-head"><h2>Phase Spec-vs-Results Audits</h2>'
+      '<p>Verdict and freshness are separate. A waiver is not a pass.</p></div>')
+    a('<p><strong>%s</strong> (%s)</p>' % (e(pa["summary_status"]),
+      'large digests requested' if pa["verify_large_digests"] else 'size-only binary checks'))
+    if pa["phases"]:
+        a('<div class="tablewrap"><table><thead><tr>')
+        for h in ("phase", "status", "verdict", "freshness", "repo commit",
+                  "legacy pinned", "hard fails"):
+            a("<th>%s</th>" % h)
+        a("</tr></thead><tbody>")
+        for r in pa["phases"]:
+            cells = (r["phase_id"], r["display_status"], r.get("verdict_status") or "-",
+                     r.get("freshness") or "-", r.get("repo_commit") or "-",
+                     len(r.get("legacy_pinned_runs", [])), len(r.get("hard_fails", [])))
+            a('<tr>%s</tr>' % ''.join('<td class="mono wrap-cell">%s</td>' % e(x)
+                                      for x in cells))
+        a("</tbody></table></div>")
+    for r in pa["phases"]:
+        notes = list(r["errors"])
+        for w in r.get("waivers", []):
+            notes.append("%s by %s on %s: %s (%s)" % (
+                "WAIVER_STALE" if w["stale"] else "Owner waiver", w["approver"],
+                w["date"], w["reason"], w["file"]))
+            notes.extend(w["stale"])
+        for key in ("hard_fails", "missing_provenance", "freshness_issues"):
+            notes.extend("%s %s: %s" % (x["code"], x["path"] or "", x["detail"])
+                         for x in r.get(key, []))
+        for key in ("provenance_gaps", "notes", "advisory_notes"):
+            notes.extend(r.get(key, []))
+        if r.get("verdict_status") != "pass":
+            notes.extend(r.get("status_reasons", []))
+        if notes:
+            a('<div class="note"><strong>Phase %s</strong><ul>%s</ul></div>' % (
+                e(r["phase_id"]), ''.join("<li>%s</li>" % e(x) for x in notes)))
+    problems = pa["errors"] + pa["stale_waivers"]
+    if problems:
+        a('<ul>%s</ul>' % ''.join('<li>%s</li>' % e(x) for x in problems))
+    a('</section>')
+
+
 def wrap_standalone(body, title):
     return ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,'
@@ -1548,6 +1600,22 @@ def main(argv=None):
     ap.add_argument("--require-results-check", action="store_true",
                     help="still write the report, then exit non-zero unless "
                          "the results-check receipt validates as PASS")
+    ap.add_argument("--phase", action="append", default=[], metavar="ID",
+                    help="gate only the named phase(s), instead of all phases")
+    ap.add_argument("--phase-audit", action="append", default=[],
+                    metavar="FILE",
+                    help="path to a brood-conclave phase-audit-verdict.json "
+                         "(repeatable, one per phase)")
+    ap.add_argument("--phase-audit-waived", action="append", default=[],
+                    metavar="FILE",
+                    help="path to an owner-authored phase-audit waiver JSON "
+                         "(phase_id, approver, reason, date)")
+    ap.add_argument("--require-phase-audit", action="store_true",
+                    help="still write the report, then exit non-zero unless "
+                         "every required phase has a fresh pass verdict or a "
+                         "valid owner waiver")
+    ap.add_argument("--verify-large-digests", action="store_true",
+                    help="verify binary pins and large waiver pins or script blobs")
     args = ap.parse_args(argv)
 
     if not os.path.isdir(args.project):
@@ -1580,6 +1648,15 @@ def main(argv=None):
         data["results_check"]["detail"] = (
             "plan declares no project or name to match results-check "
             "receipt")
+    if args.phase:
+        declared, _, _, _ = PA.plan_phases(plan)
+        for pid in args.phase:
+            if not PA.SLUG.fullmatch(pid) or declared and pid not in declared:
+                sys.stderr.write("error: unknown or invalid --phase ID: %r\n" % pid)
+                return 2
+    data["phase_audit"] = PA.evaluate_phase_audits(
+        plan, args.project, audit_paths=args.phase_audit, waiver_paths=args.phase_audit_waived,
+        verify_large=args.verify_large_digests, selected=args.phase, runs_root=data["runs_root"])
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")
@@ -1591,7 +1668,8 @@ def main(argv=None):
                    "units": rows, "gaps": evidence_gaps(rows),
                    "tracker_section": data["tracker_section"],
                    "completion_audit": data["completion_audit"],
-                   "results_check": data["results_check"]},
+                   "results_check": data["results_check"],
+                   "phase_audit": data["phase_audit"]},
                   sys.stdout, indent=1, default=str)
         sys.stdout.write("\n")
         return _gate_exit(args, data)
@@ -1603,6 +1681,10 @@ def main(argv=None):
         if clobber:
             sys.stderr.write("error: %s\n" % clobber)
             return 2
+    clobber = PA.pinned_output_error(data["phase_audit"], args.project, out)
+    if clobber:
+        sys.stderr.write("error: %s\n" % clobber)
+        return 2
 
     plan = data["plan"]
     title = (args.title or plan.get("project") or plan.get("name")
@@ -1619,10 +1701,21 @@ def main(argv=None):
 
 
 def _gate_exit(args, data):
-    """Both opt-in gates are evaluated; either refusing exits 1."""
+    """Every opt-in gate is evaluated; any refusing exits 1."""
     audit = _audit_exit(args, data)
     results = _results_exit(args, data)
-    return 1 if 1 in (audit, results) else 0
+    phases = _phase_exit(args, data)
+    return 1 if 1 in (audit, results, phases) else 0
+
+
+def _phase_exit(args, data):
+    """0 unless --require-phase-audit was asked for and a phase refuses."""
+    pa = data["phase_audit"]
+    if not args.require_phase_audit or pa["eligible"]:
+        return 0
+    sys.stderr.write("phase audit refused (%s): %s\n"
+                     % (pa["summary_status"], PA.refusal_reason(pa)))
+    return 1
 
 
 def _results_exit(args, data):
