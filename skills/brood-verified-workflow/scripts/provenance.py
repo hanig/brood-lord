@@ -2,12 +2,11 @@
 """provenance.py -- opt-in promoted provenance for contract.py (schema v1).
 
 A promoted result (a phase's findings, checkpoints, benchmark tables) needs
-more than "the predicates held": it needs to name the exact code that ran, the
-exact bytes it read and wrote, and the counts the job itself observed. This
-module locks that at `init --promoted` and re-verifies it at `check`, so a
-ghost driver in scratch space, a dirty tracked library, an edit to the driver
-between declaration and verification, a missing digest, or an observed count
-outside its declared bounds is CONTRACT_VIOLATED, never SCIENTIFIC_PASS.
+more than "the predicates held": it needs a locked driver declaration, input
+and output digests, and the counts the job observed. `init --promoted` locks
+inputs and the driver; `check` verifies the locks and checks the job's evidence.
+Large-file digests remain compute-node attestations unless rehashed locally.
+A provenance breach is CONTRACT_VIOLATED, never SCIENTIFIC_PASS.
 
 Loaded by contract.py only for promoted contracts; a non-promoted contract
 never imports it. Standard library only, no network, Python 3.7+.
@@ -39,7 +38,11 @@ MODES = ("committed", "legacy_pinned")
 ENTRYPOINT_KEYS = ("mode", "path", "realpath", "repo_relpath", "git_commit",
                    "repo_clean_tracked", "script_sha256", "wrapper_path",
                    "wrapper_sha256", "legacy_pin_reason")
-INPUT_KEYS = ("role", "path", "size_bytes", "sha256", "source_run_id")
+INPUT_RECEIPT_KEYS = ("role", "path", "size_bytes", "sha256", "source_run_id")
+# Device numbers depend on the mount; dev is diagnostic, not cross-node identity.
+DIGEST_STAT_KEYS = (("mtime_ns", "st_mtime_ns"), ("ino", "st_ino"))
+INPUT_STAT_KEYS = tuple(key for key, _ in DIGEST_STAT_KEYS) + ("dev",)
+INPUT_KEYS = INPUT_RECEIPT_KEYS + INPUT_STAT_KEYS
 OUTPUT_KEYS = ("role", "path", "size_bytes", "sha256")
 # Ambient git variables would point every call below at some other repository
 # than the one the driver lives in.
@@ -86,8 +89,8 @@ def _git(top, *args):
 def sha256_file(path, stat_out=None):
     """(hexdigest, bytes read) of a regular file; OSError on anything else.
 
-    `stat_out`, a list, receives the fstat taken BEFORE reading, so a write
-    during or after hashing moves mtime past what a digest records."""
+    `stat_out`, a list, receives the fstat taken BEFORE reading so a later
+    stat check can detect writes that change the file's identity."""
     fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(fd, "rb", closefd=True) as fh:
         st = os.fstat(fh.fileno())
@@ -301,8 +304,10 @@ class _Refuse(Exception):
 
 
 _ENV_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
-_STARTUP_ENV = {"BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH", "PYTHONSTARTUP",
-                "PYTHONSAFEPATH", "LD_PRELOAD"}
+_STARTUP_ENV = {"PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
+                "PYTHONSTARTUP", "PYTHONSAFEPATH", "PYTHONHOME", "PYTHONUSERBASE",
+                "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+                "DYLD_LIBRARY_PATH"}
 _PWD = re.compile(r"\$(?:\{PWD\}|PWD(?![A-Za-z0-9_]))")
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?\Z")
 _SHELLS = ("bash", "sh", "zsh")
@@ -314,10 +319,10 @@ _PY_NOARG = set("bBdEhiIOPqsSuvVx")
 _PY_ARG = set("WX")
 _PY_LONG_ARG = {"--check-hash-based-pycs"}
 
-_SH_LONG_NOARG = {"--login", "--noprofile", "--norc", "--posix",
+_SH_LONG_NOARG = {"--noprofile", "--norc", "--posix",
                   "--restricted", "--verbose", "--noediting", "--debugger",
                   "--no-rcs", "--no-globalrcs"}
-_SH_STARTUP = {"--interactive", "--rcfile", "--init-file"}
+_SH_STARTUP = {"--login", "--interactive", "--rcfile", "--init-file"}
 
 # srun: getopt_long. Short options with a required argument; optional-argument
 # letters (I, K, k) only ever take an attached value. -D/--chdir is refused.
@@ -338,8 +343,7 @@ _SRUN_LONG_ARG = {"account", "begin", "constraint", "cpus-per-task",
                   "ntasks-per-node", "ntasks-per-socket", "ntasks-per-core",
                   "ntasks-per-gpu", "cpu-bind", "mem-bind", "gpu-bind",
                   "mpi", "export", "jobid", "reservation", "comment",
-                  "signal", "het-group", "priority", "task-prolog",
-                  "task-epilog", "prolog", "epilog", "sockets-per-node",
+                  "signal", "het-group", "priority", "sockets-per-node",
                   "cores-per-socket", "threads-per-core", "hint", "network",
                   "time-min", "tmp", "wckey", "open-mode", "mail-type",
                   "mail-user", "container", "uid", "gid", "cpu-freq",
@@ -402,9 +406,22 @@ def _module_file(module, cwd):
                     module):
         raise _Refuse("python -m {!r} is not a module name".format(module))
     base = os.path.join(str(cwd), *module.split("."))
-    for cand in (base + ".py", os.path.join(base, "__main__.py")):
-        if os.path.isfile(cand):
-            return cand
+    module_file = base + ".py"
+    if os.path.isdir(base):
+        main = os.path.join(base, "__main__.py")
+        if not os.path.isfile(main):
+            raise _Refuse("python -m {} has no package __main__.py; invoke "
+                          "the locked script by path".format(module))
+        # Regular packages precede modules. A namespace directory does not;
+        # refuse that collision rather than attributing the wrong driver.
+        if not os.path.isfile(os.path.join(base, "__init__.py")) \
+                and os.path.isfile(module_file):
+            raise _Refuse("python -m {} names both a namespace directory and "
+                          "a module file; invoke the locked script by path"
+                          .format(module))
+        return main
+    if os.path.isfile(module_file):
+        return module_file
     raise _Refuse("python -m {} does not resolve to a file under {}; invoke "
                   "the locked script by path".format(module, cwd))
 
@@ -420,15 +437,21 @@ def _argparse_option(tok, bools, args):
     raise _Refuse("cannot classify launcher option {!r}".format(tok))
 
 
-def _skip_assignments(argv, i):
+def _guard_startup_env(name):
+    if name in _STARTUP_ENV:
+        raise _Refuse("{} changes startup or import behavior; use a "
+                      "locked wrapper for explicit setup".format(name))
+
+
+def _skip_assignments(argv, i, *, env=False):
     while i < len(argv):
         assignment = _ENV_ASSIGN.match(argv[i])
         if assignment is None:
+            if env and "=" in argv[i]:
+                # env treats this as an assignment, not as a program path.
+                raise _Refuse("env assignment name must be a shell identifier")
             break
-        name = assignment[1]
-        if name in _STARTUP_ENV:
-            raise _Refuse("{} changes startup or import behavior; use a "
-                          "locked wrapper for explicit setup".format(name))
+        _guard_startup_env(assignment[1])
         i += 1
     return i
 
@@ -510,7 +533,7 @@ def _python(argv, i):
 def _shell(argv, i, shell):
     while i < len(argv):
         tok = argv[i]
-        if tok == "--" or tok == "-":
+        if tok in ("--", "-") or (shell == "zsh" and tok == "-b"):
             i += 1
             break
         if tok.startswith("--"):
@@ -523,17 +546,23 @@ def _shell(argv, i, shell):
         if not (tok.startswith("-") or tok.startswith("+")) or len(tok) < 2:
             break
         letters = tok[1:]
-        if "c" in letters or "s" in letters:
+        if "c" in letters or (tok[0] == "-" and "s" in letters):
             raise _Refuse("shell -c/-s runs inline or stdin code, not the "
                           "locked script")
-        if "i" in letters:
+        if "i" in letters or (tok[0] == "-" and "l" in letters):
             raise _Refuse("shell option {!r} permits startup files".format(tok))
         arg_flags = "oO" if shell == "bash" else "o"
         if (not letters.isascii() or not letters.isalpha()
                 or (shell != "bash" and "O" in letters)
+                or (shell == "zsh" and tok[0] == "-" and "b" in letters)
                 or any(ch in arg_flags for ch in letters[:-1])):
             raise _Refuse("cannot classify shell option {!r}".format(tok))
         # Bash's -O/+O take a shopt name; zsh uses -o/+o, not -O/+O.
+        if letters[-1] == "o" and i + 1 < len(argv):
+            option = argv[i + 1].lower().replace("_", "")
+            if option in ("interactive", "login"):
+                raise _Refuse("shell option {!r} permits startup files".format(
+                    tok + " " + argv[i + 1]))
         i += 2 if letters[-1] in arg_flags else 1
     if i >= len(argv):
         raise _Refuse("the shell reads its program from stdin here")
@@ -546,10 +575,19 @@ def _srun(argv, i):
         if tok == "--":
             return i + 1
         if tok.startswith("--"):
-            name, eq, _ = tok[2:].partition("=")
+            name, eq, value = tok[2:].partition("=")
             if name == "chdir":
                 raise _Refuse("srun --chdir moves the working directory away "
                               "from the contract's cwd")
+            if name in ("prolog", "epilog", "task-prolog", "task-epilog"):
+                raise _Refuse("srun --{} runs an additional executable".format(name))
+            if name == "export":
+                if not eq:
+                    if i + 1 >= len(argv):
+                        raise _Refuse("srun --export needs an argument")
+                    value = argv[i + 1]
+                for entry in value.split(","):
+                    _guard_startup_env(entry.partition("=")[0].strip())
             if name in _SRUN_LONG_OPT or name in _SRUN_LONG_NOARG:
                 i += 1
             elif name in _SRUN_LONG_ARG:
@@ -602,13 +640,19 @@ def _mpirun(argv, i):
             return i + 1
         if not tok.startswith("-") or tok == "-":
             return i
-        name, eq, _ = tok.lstrip("-").partition("=")
+        name, eq, value = tok.lstrip("-").partition("=")
         if name in ("wdir", "wd", "cwd", "chdir"):
             raise _Refuse("mpirun -{} moves the working directory away from "
                           "the contract's cwd".format(name))
         if name in _MPI_NOARG and not eq:
             i += 1
         elif name in _MPI_ARG and (not eq or _MPI_ARG[name] == 1):
+            if name in ("x", "genv", "env"):
+                if not eq:
+                    if i + _MPI_ARG[name] >= len(argv):
+                        raise _Refuse("mpirun -{} needs an argument".format(name))
+                    value = argv[i + 1]
+                _guard_startup_env(value.partition("=")[0].strip())
             i += 1 if eq else 1 + _MPI_ARG[name]
         else:
             raise _Refuse("cannot classify mpirun option {!r}".format(tok))
@@ -658,7 +702,7 @@ def executed_entrypoint(argv, cwd, repo_roots=()):
             # it cannot vouch for some other driver in its argument list.
             return os.path.realpath(_abs(tok, cwd))
         if base == "env":
-            i = _skip_assignments(argv, _skip_env(argv, i + 1))
+            i = _skip_assignments(argv, _skip_env(argv, i + 1), env=True)
         elif _PYTHON.match(base):
             kind, operand, rest = _python(argv, i + 1)
             if kind == "path":
@@ -673,10 +717,12 @@ def executed_entrypoint(argv, cwd, repo_roots=()):
         elif base in _SHELLS:
             i = _shell(argv, i + 1, base)
             return os.path.realpath(_abs(argv[i], cwd))
-        elif base == "srun":
-            i = _srun(argv, i + 1)
-        elif base == "mpirun" or base == "mpiexec":
-            i = _mpirun(argv, i + 1)
+        elif base in ("srun", "mpirun", "mpiexec"):
+            if ":" in argv[i + 1:]:
+                raise _Refuse("{} standalone ':' can launch another program"
+                              .format(base))
+            parser = _srun if base == "srun" else _mpirun
+            i = parser(argv, i + 1)
         elif base == "torchrun":
             i, module, no_python = _argparse_launcher(
                 argv, i + 1, _TORCHRUN_BOOL, _TORCHRUN_ARG)
@@ -836,6 +882,10 @@ def _lock_input(obj, cwd, hash_large):
     if src is not None and not isinstance(src, str):
         raise ProvenanceError("input {} source_run_id must be a string or "
                               "null".format(path))
+    identity = {key: obj[key] for key in INPUT_STAT_KEYS if key in obj}
+    for key, value in identity.items():
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ProvenanceError("input {} {} is not an integer".format(path, key))
     try:
         st = os.stat(path)
     except OSError:
@@ -856,6 +906,10 @@ def _lock_input(obj, cwd, hash_large):
         if pre_size is not None and pre_size != size:
             raise ProvenanceError("input {} is {} bytes, not the declared "
                                   "{}".format(path, size, pre_size))
+        stale = _stale_digest(identity, st, require_all=False)
+        if stale:
+            raise ProvenanceError("input {} differs from its compute-node "
+                                  "stat identity ({})".format(path, stale))
         if size <= SMALL_FILE_BYTES or hash_large:
             try:
                 sha, _ = sha256_file(path)
@@ -876,6 +930,7 @@ def _lock_input(obj, cwd, hash_large):
            "sha256": sha, "source_run_id": src, "locally_verified": local}
     if local and size > SMALL_FILE_BYTES:
         rec.update(_stat_identity(st))
+    rec.update(identity)
     return rec
 
 
@@ -998,6 +1053,9 @@ def build(args, cwd, run_dir):
             k: ident[k] for k in ("path", "realpath", "repo_root",
                                   "repo_relpath", "git_commit", "sha256")}
 
+    bounds = args.expected_bounds
+    if bounds is not None and not bounds.strip().startswith("{"):
+        bounds = _abs(bounds, cwd)
     return {
         "provenance_schema_version": PROVENANCE_SCHEMA_VERSION,
         "result_tier": RESULT_TIER,
@@ -1025,7 +1083,7 @@ def build(args, cwd, run_dir):
                                     or os.path.join(str(run_dir),
                                                     OUTPUT_DIGESTS_DEFAULT),
                                     cwd),
-        "expected_bounds": parse_bounds(args.expected_bounds),
+        "expected_bounds": parse_bounds(bounds),
     }
 
 
@@ -1146,7 +1204,9 @@ def verify_inputs(pc, hash_large):
                 breaches.append("input {} content changed since "
                                 "init".format(path))
         else:
-            stale = _stale_digest(rec, st)
+            # Off-node declarations can lack either identity field. Size was
+            # already checked; compare only what was recorded in that case.
+            stale = _stale_digest(rec, st, require_all=rec.get("locally_verified"))
             if stale:
                 breaches.append("input {} does not match its locked file "
                                 "identity ({}); re-declare against the intended "
@@ -1170,24 +1230,18 @@ def _load_digests(path, cwd):
     return found, None
 
 
-# Device numbers are local to a mount and may differ on compute and login
-# nodes; keep dev as diagnostic metadata, not a cross-node identity check.
-DIGEST_STAT_KEYS = (("mtime_ns", "st_mtime_ns"), ("ino", "st_ino"))
-
-
 def _stat_identity(st):
     return dict(((key, getattr(st, attr)) for key, attr in DIGEST_STAT_KEYS),
                 dev=st.st_dev)
 
 
-def _stale_digest(entry, st):
-    """Why stored stat identity cannot vouch for the digest, or None.
-
-    Size alone cannot tell a same-length rewrite from the bytes that were
-    hashed; require both inode and nanosecond mtime without rehashing."""
+def _stale_digest(entry, st, *, require_all=True):
+    """Compare recorded stat identity; a match does not re-verify bytes."""
     for key, attr in DIGEST_STAT_KEYS:
         if key not in entry:
-            return "missing {}".format(key)
+            if require_all:
+                return "missing {}".format(key)
+            continue
         v = entry[key]
         if not isinstance(v, int) or isinstance(v, bool):
             return "{} is not an integer".format(key)
@@ -1342,7 +1396,7 @@ def check(contract, cwd, contract_path, terminal, hash_large):
         "phase_id": pc.get("phase_id"),
         "entrypoint": {k: ep.get(k) for k in ENTRYPOINT_KEYS},
         "argv": pc.get("argv"),
-        "inputs": [{k: r.get(k) for k in INPUT_KEYS}
+        "inputs": [{k: r.get(k) for k in INPUT_RECEIPT_KEYS}
                    for r in pc.get("inputs") or [] if isinstance(r, dict)],
         "outputs": [{k: r.get(k) for k in OUTPUT_KEYS} for r in outputs],
         "observed_counts": observed,
@@ -1361,8 +1415,8 @@ def write_digests(contract, cwd):
             sha, size = sha256_file(out["path"], st)
         except (OSError, KeyError, TypeError):
             continue
-        # The pre-read stat: check compares it against the file it finds, so
-        # a same-length rewrite after this digest is a stale-digest breach.
+        # Default check compares pre-read stat identity; same-stat rewrites
+        # can only be detected by hashing again.
         items.append({"role": out.get("role"), "path": out["path"],
                       "size_bytes": size, "sha256": sha,
                       **_stat_identity(st[0])})

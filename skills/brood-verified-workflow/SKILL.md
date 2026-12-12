@@ -195,10 +195,12 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   Assignments go only before the first command or after `env` options.
   Launchers must be bare names on a trusted `PATH` or explicit paths in a
   trusted system or active environment prefix, not in the repo or `/tmp`.
-  Use one simple command. Inline code, stdin, cwd changes, unrecognized
-  launcher options, interactive/custom shell startup, and explicit startup
-  or import environment overrides (e.g. `BASH_ENV`, `PYTHONPATH`) are refused.
-  Use a script path instead of `python -m` with `-I`, `-P`, or `-s`.
+  Use one simple command. Inline code, stdin, cwd changes, scheduler hooks,
+  multi-program `:` separators, unrecognized launcher options, login or
+  interactive/custom shell startup, and explicit startup or import environment
+  overrides (e.g. `PATH`, `BASH_ENV`, `PYTHONPATH`) are refused.
+  Use a script path instead of `python -m` with `-I`, `-P`, or `-s`, or when
+  a same-named namespace directory and module file make the declaration ambiguous.
   `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped; other
   shell operators/expansions are refused. `--argv-json` must equal the parsed
   `--command`, including any empty arguments. Use a locked wrapper for
@@ -212,24 +214,33 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   needs both `--script-sha256 <64-hex>` and `--legacy-pin-reason TEXT`, and is
   recorded as `entrypoint.mode: legacy_pinned`.
 - **Digests without bulk login-node reads.** Files up to 2 MiB are hashed
-  directly. Larger inputs take compute-node `{"role","path","size_bytes",
-  "sha256","source_run_id"}` metadata via `--provenance-input JSON`; larger
-  outputs need `python3 "$C" digest <run-dir>` run at the end of the job (on
-  the compute node), or `check --hash-large` as an explicit opt-in. Sizes
-  are always compared with `stat`. Locally present large inputs at `init`
-  and outputs at `digest` also record `mtime_ns`, `ino` and `dev`. Without
-  local hashing, a large file's mtime and inode must both be present and
-  match the file; `dev` is diagnostic because mount device numbers can
-  differ by node. Every `--output`
-  is a promoted output; `--provenance-output ROLE=PATH` assigns roles and adds
-  outputs (an uncovered `--output` gets role `output`).
+  directly when accessible. For larger inputs, pass compute-node `role`, `path`,
+  `size_bytes` and `sha256` via `--provenance-input JSON` (optional
+  `source_run_id`, `mtime_ns`, `ino` and `dev`). Capture stat identity with the
+  digest rather than letting `init` record it later. For larger outputs run
+  `python3 "$C" digest <run-dir>` on the compute node at the end of the job;
+  it records the digest and stat identity together.
+
+  Default login-node checks carry compute-node-attested digests into the receipt
+  and compare size and recorded `mtime_ns`/`ino`, not bytes. For an input absent
+  at `init`, only supplied identity fields can be compared when it becomes
+  accessible, falling back to size alone if neither field was supplied. Large
+  output digest records need both fields. `dev` is diagnostic: mount device
+  numbers can differ by node. Stat checks cannot prove a supplied digest matches
+  the bytes already on disk or detect a same-size in-place rewrite that preserves
+  inode and mtime, including within one filesystem tick. Run `check --hash-large`
+  on a compute node with the files accessible to re-verify the bytes.
+
+  Every `--output` is a promoted output; `--provenance-output ROLE=PATH` assigns
+  roles and adds outputs (an uncovered `--output` gets role `output`).
 - **Observed counts.** The job writes `<run-dir>/observed_counts.json` (or
   `--observed-counts-file`), a non-empty object of non-negative numbers,
   with a filesystem timestamp no older than `contract.json`. Keep the files
   on a filesystem that uses the same clock; equal timestamps are allowed for
   writes in one filesystem tick. Use a fresh run directory so stale counts
   cannot share that tick. Counts are never filled from declared values, and every
-  `--expected-bounds` `min`/`max`/`equals` is enforced against it.
+  `--expected-bounds` `min`/`max`/`equals` is enforced against it. Relative bounds
+  file paths are resolved against `--cwd`.
 
 `check` writes the frozen `provenance` block (`provenance_schema_version: 1`)
 into `verification.json`. Contracts declared without `--promoted` are

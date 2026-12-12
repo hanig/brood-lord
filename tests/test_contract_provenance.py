@@ -786,12 +786,43 @@ class TestRound3Entrypoint(Base):
                     ], self.repo), str(self.train))
 
     def test_required_srun_options_still_consume_a_separate_argument(self):
-        P = C._provenance()
-        for option in ("--prolog", "--epilog"):
-            with self.subTest(option=option):
-                self.assertEqual(P.executed_entrypoint([
-                    "srun", option, "hook.sh", "python3", "-B", "scripts/train.py"
-                ], self.repo), str(self.train))
+        self.assert_init_ok(command=(
+            "srun --account lab --export ALL,OMP_NUM_THREADS=2 "
+            "python3 -B scripts/train.py"))
+
+    def test_srun_refuses_unlocked_hooks(self):
+        for name in ("prolog", "epilog", "task-prolog", "task-epilog"):
+            for sep in (" ", "="):
+                with self.subTest(name=name, sep=sep):
+                    self.assert_command_refused(
+                        "srun --{}{}hook.sh python3 scripts/train.py".format(
+                            name, sep), "additional executable")
+
+    def test_parallel_launchers_refuse_multiple_programs(self):
+        for launcher in ("srun", "mpirun", "mpiexec"):
+            with self.subTest(launcher=launcher):
+                self.assert_command_refused(
+                    "{} -n 1 python3 scripts/train.py : -n 1 ./other.py".format(
+                        launcher), "standalone ':'")
+        self.assert_init_ok(command=(
+            "srun -n 1 python3 scripts/train.py --range 1:5"))
+
+    def test_parallel_launchers_refuse_startup_exports(self):
+        for options, name in (
+                ("srun --export=ALL,PYTHONPATH=", "PYTHONPATH"),
+                ("srun --export ALL,PATH", "PATH"),
+                ("mpirun -x LD_PRELOAD=", "LD_PRELOAD"),
+                ("mpirun -x=DYLD_INSERT_LIBRARIES=", "DYLD_INSERT_LIBRARIES"),
+                ("mpirun -genv PYTHONHOME value", "PYTHONHOME"),
+                ("mpiexec -env BASH_ENV value", "BASH_ENV")):
+            with self.subTest(options=options):
+                self.assert_command_refused(
+                    options + " python3 scripts/train.py", name)
+        for options in ("mpirun -x OMP_NUM_THREADS=2",
+                        "mpiexec -genv FOO a -env BAR b"):
+            with self.subTest(options=options):
+                self.assert_init_ok("--force", command=(
+                    options + " python3 scripts/train.py"))
 
     def test_assignments_only_in_shell_prefix_or_env(self):
         P = C._provenance()
@@ -827,6 +858,50 @@ class TestRound3Entrypoint(Base):
             with self.subTest(flags=flags):
                 self.assert_command_refused(
                     "bash {} scripts/train.py".format(flags), "shell option")
+
+    def test_shell_plus_s_does_not_read_stdin(self):
+        driver = self.repo / "scripts" / "train.sh"
+        driver.write_text("#!/bin/sh\n:\n")
+        self.commit("shell driver")
+        self.assert_command_refused("bash -s scripts/train.sh", "stdin")
+        self.assert_init_ok(script="scripts/train.sh",
+                            command="bash +s scripts/train.sh")
+
+    def test_zsh_b_ends_option_parsing(self):
+        driver = self.repo / "-e"
+        driver.write_text("# inert script operand\n")
+        self.commit("option-shaped script")
+        self.assert_command_refused("zsh -b -e scripts/train.py", "it executes")
+        self.assert_init_ok(script="./-e", command="zsh -b -e scripts/train.py")
+
+    def test_login_and_interactive_shell_modes_are_refused(self):
+        for shell in ("bash", "zsh", "sh"):
+            for flags in ("-l", "-xl", "--login", "-i", "--interactive",
+                          "-o interactive", "-o login", "-o INTER_ACTIVE",
+                          "--rcfile empty", "--init-file=empty"):
+                with self.subTest(shell=shell, flags=flags):
+                    self.assert_command_refused(
+                        "{} {} scripts/train.py".format(shell, flags),
+                        "startup files")
+
+    def test_added_startup_environment_names_are_refused(self):
+        for name in ("PATH", "PYTHONHOME", "PYTHONUSERBASE", "LD_LIBRARY_PATH",
+                     "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"):
+            for prefix in ("", "env ", "env -- "):
+                with self.subTest(name=name, prefix=prefix):
+                    self.assert_command_refused(
+                        "{}{}= python3 scripts/train.py".format(prefix, name),
+                        name)
+
+    def test_env_refuses_non_identifier_assignment_operands(self):
+        name = "scripts/option=value"
+        (self.repo / name).write_text("# inert file\n")
+        self.commit("equals-shaped operand")
+        for prefix in ("env ", "env -- "):
+            with self.subTest(prefix=prefix):
+                self.assert_refused(self.promoted_init(
+                    script=name, command=prefix + name), "shell identifier")
+        self.assert_init_ok(command="env FOO=1 python3 scripts/train.py a=b")
 
     def test_startup_and_import_assignments_are_refused(self):
         for name in ("BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
@@ -866,6 +941,59 @@ class TestRound3Entrypoint(Base):
                 lambda p, **kw: target if p == program else canonicalize(p, **kw))):
             self.assert_command_refused(
                 program + " scripts/train.py", "does not invoke")
+
+
+class TestCycle2Init(Base):
+    def test_regular_package_wins_over_same_named_module(self):
+        (self.repo / "task.py").write_text("# module\n")
+        pkg = self.repo / "task"
+        pkg.mkdir()
+        (pkg / "__init__.py").touch()
+        (pkg / "__main__.py").write_text("# package entrypoint\n")
+        self.commit("module and package")
+        self.assert_refused(self.promoted_init(
+            script="task.py", command="python3 -m task"), "it executes")
+        self.assert_init_ok(script="task/__main__.py", command="python3 -m task")
+
+    def test_package_without_main_is_not_resolved_to_same_named_module(self):
+        (self.repo / "task.py").write_text("# module\n")
+        pkg = self.repo / "task"
+        pkg.mkdir()
+        for regular in (False, True):
+            if regular:
+                (pkg / "__init__.py").touch()
+            self.commit("module and directory without a package entrypoint")
+            with self.subTest(regular=regular):
+                self.assert_refused(self.promoted_init(
+                    script="task.py", command="python3 -m task"),
+                    "package __main__.py")
+
+    def test_namespace_package_and_same_named_module_are_ambiguous(self):
+        (self.repo / "task.py").write_text("# module\n")
+        pkg = self.repo / "task"
+        pkg.mkdir()
+        (pkg / "__main__.py").write_text("# namespace entrypoint\n")
+        self.commit("module and namespace directory")
+        for script in ("task.py", "task/__main__.py"):
+            with self.subTest(script=script):
+                self.assert_refused(self.promoted_init(
+                    script=script, command="python3 -m task"),
+                    "namespace directory")
+
+    def test_relative_bounds_file_is_resolved_against_declared_cwd(self):
+        (self.repo / "bounds.json").write_text(json.dumps(BOUNDS))
+        # Do not let a file in the process cwd shadow the declared bounds.
+        (self.tmp / "bounds.json").write_text('{"n_rows":{"min":1}}')
+        start = os.getcwd()
+        try:
+            os.chdir(self.tmp)
+            self.assert_init_ok("--expected-bounds", "bounds.json", bounds=None)
+        finally:
+            os.chdir(start)
+        self.assertEqual(self.contract()["provenance_contract"]["expected_bounds"],
+                         BOUNDS)
+        self.finish(counts={"n_rows": 1, "n_folds": 5})
+        self.assert_violated("below min")
 
 
 class TestRound2TreeIdentity(Base):
@@ -1123,6 +1251,121 @@ class TestRound3FileIdentity(Base):
         self.out.write_bytes(b"b" * BIG)
         receipt = self.assert_violated("missing mtime_ns")
         self.assertIsNone(receipt["provenance"]["outputs"][0]["sha256"])
+        self.assert_violated("does not match its compute-node sha256",
+                             "--hash-large")
+
+
+class TestCycle2StatIdentity(Base):
+    PAYLOAD = b"a" * BIG
+
+    def input_args(self, **identity):
+        return ("--provenance-input", json.dumps({
+            "role": "dataset", "path": str(self.data), "size_bytes": BIG,
+            "sha256": sha(self.PAYLOAD), **identity,
+        }))
+
+    def test_off_node_large_input_without_identity_uses_size_when_staged(self):
+        self.data.unlink()
+        self.assert_init_ok(*self.input_args(), inputs=False)
+        locked = self.contract()["provenance_contract"]["inputs"][0]
+        self.assertFalse(locked["locally_verified"])
+        self.assertNotIn("mtime_ns", locked)
+        self.assertNotIn("ino", locked)
+        self.data.write_bytes(self.PAYLOAD)
+        self.finish()
+        P = C._provenance()
+        with mock.patch.object(P, "sha256_file", wraps=P.sha256_file) as hashed:
+            code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertNotIn(mock.call(str(self.data)), hashed.call_args_list)
+        self.assertEqual(receipt["provenance"]["inputs"][0]["sha256"],
+                         sha(self.PAYLOAD))
+        self.data.write_bytes(self.PAYLOAD + b"a")
+        self.assert_violated("bytes, not the locked")
+        self.data.write_bytes(self.PAYLOAD)
+        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as run:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        run.assert_called_once()
+
+    def test_compute_node_identity_is_locked_and_compared_when_staged(self):
+        self.data.write_bytes(self.PAYLOAD)
+        st = self.data.stat()
+        staged = self.data.with_name("staged")
+        self.data.rename(staged)
+        identity = {"mtime_ns": st.st_mtime_ns, "ino": st.st_ino,
+                    "dev": st.st_dev + 1}
+        self.assert_init_ok(*self.input_args(**identity), inputs=False)
+        locked = self.contract()["provenance_contract"]["inputs"][0]
+        self.assertFalse(locked["locally_verified"])
+        self.assertEqual({key: locked[key] for key in identity}, identity)
+        staged.rename(self.data)
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(list(receipt["provenance"]["inputs"][0]), FROZEN_INPUT)
+        changed = st.st_mtime_ns + 2 * 10 ** 9
+        os.utime(self.data, ns=(changed, changed))
+        self.assert_violated("mtime_ns")
+        staged.write_bytes(self.PAYLOAD)
+        os.utime(staged, ns=(st.st_atime_ns, st.st_mtime_ns))
+        staged.replace(self.data)
+        self.assert_violated("ino")
+
+    def test_partial_compute_identity_is_checked_and_invalid_values_refused(self):
+        self.data.unlink()
+        for key in ("mtime_ns", "ino", "dev"):
+            with self.subTest(key=key):
+                self.assert_refused(self.promoted_init(
+                    *self.input_args(**{key: True}), inputs=False),
+                    key + " is not an integer")
+        tick = 1700000000 * 10 ** 9
+        self.assert_init_ok(*self.input_args(mtime_ns=tick), inputs=False)
+        self.data.write_bytes(self.PAYLOAD)
+        os.utime(self.data, ns=(tick, tick))
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        os.utime(self.data, ns=(tick, tick + 10 ** 9))
+        self.assert_violated("mtime_ns")
+
+    def test_init_refuses_a_stale_attested_input_identity(self):
+        self.data.write_bytes(self.PAYLOAD)
+        st = self.data.stat()
+        tick = st.st_mtime_ns + 10 ** 9
+        self.data.write_bytes(b"b" * BIG)
+        os.utime(self.data, ns=(tick, tick))
+        self.assert_refused(self.promoted_init(
+            *self.input_args(mtime_ns=st.st_mtime_ns, ino=st.st_ino), inputs=False),
+            "differs from its compute-node stat identity (mtime_ns")
+
+    def test_stale_digest_without_compute_stat_is_attestation_until_rehashed(self):
+        self.data.write_bytes(b"b" * BIG)
+        self.assert_init_ok(*self.input_args(), inputs=False)
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(receipt["provenance"]["inputs"][0]["sha256"],
+                         sha(self.PAYLOAD))
+        self.assert_violated("input {} content changed".format(self.data),
+                             "--hash-large")
+
+    def test_same_stat_output_rewrite_is_detected_only_when_rehashed(self):
+        self.assert_init_ok()
+        self.finish(payload=self.PAYLOAD)
+        second = 10 ** 9
+        tick = (self.out.stat().st_mtime_ns // second + 1) * second
+        os.utime(self.out, ns=(tick, tick))
+        code, _, err = self.cli("digest", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        self.out.write_bytes(b"b" * BIG)
+        os.utime(self.out, ns=(tick, tick))
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(receipt["provenance"]["outputs"][0]["sha256"],
+                         sha(self.PAYLOAD))
         self.assert_violated("does not match its compute-node sha256",
                              "--hash-large")
 
