@@ -186,6 +186,55 @@ class TestPhaseAudit(Base):
             self.assertEqual(row[k], v)
         return row
 
+    def test_foreign_project_rejected_even_without_plan_pin(self):
+        path = self.audit()
+        self.project = self.tmp / "other"
+        self.project.mkdir()
+        (self.project / "PLAN.md").write_text("Different spec\n")
+        self.plan([{"id": "u", "kind": "slurm", "phase": "phase-1"}])
+        row = self.assert_status(("--phase-audit", path), "STALE", 1,
+                                 eligible=False, freshness="STALE")
+        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+
+    def test_live_plan_and_declared_code_repo_bindings(self):
+        plan = self.project / "plan.json"
+        self.plan([{"id": "u", "kind": "code", "repo": "../code", "phase": "phase-1"}])
+        v = self.verdict()
+        v["plan_sha256"] = sha(plan)
+        copy = self.tmp / "plan-copy.json"
+        copy.write_bytes(plan.read_bytes())
+        v["pinned_specs"].append(dict(role="plan", path=str(copy), sha256=sha(copy)))
+        self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0)
+        v["repo_commit"] = "0" * 40
+        for restore in (False, True):
+            if restore:
+                v["repo_commit"] = self.commit
+                plan.write_bytes(plan.read_bytes() + b"\n")
+            row = self.assert_status(("--phase-audit", self.audit(v)), "STALE", 1)
+            self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+
+    def test_pass_needs_executed_driver_receipt_and_result(self):
+        for keys in (("pinned_scripts", "pinned_artifacts", "pinned_binary_artifacts"),
+                     ("pinned_scripts",), ("pinned_receipts",),
+                     ("pinned_artifacts", "pinned_binary_artifacts")):
+            with self.subTest(keys=keys):
+                v = dict(self.verdict(), **dict.fromkeys(keys, []))
+                self.assert_status(("--phase-audit", self.audit(v)), "INVALID", 1)
+
+    def test_pass_cannot_claim_an_unpinned_wrapper(self):
+        v = self.verdict()
+        self.script.unlink()
+        wrapper = dict(v["pinned_scripts"][0], mode="wrapper", repo_relpath=None, git_commit=None)
+        for changes in (dict(path=None, sha256=None, digest_source="declared_only"),
+                        dict(path=None), dict(sha256=None), dict(sha256="bad"),
+                        dict(digest_source="declared_only")):
+            v["pinned_scripts"] = [dict(wrapper, **changes)]
+            self.assert_status(("--phase-audit", self.audit(v)), "INVALID", 1)
+        v["pinned_scripts"] = [dict(wrapper, path=None)]
+        fresh = PA.check_freshness(v, str(self.project))
+        self.assertEqual(fresh["freshness"], "STALE")
+        self.assertEqual(fresh["issues"][0]["code"], "UNPINNED")
+
     def test_all_four_statuses_and_precedence(self):
         for status in PA.STATUSES:
             with self.subTest(status=status):
@@ -266,7 +315,7 @@ class TestPhaseAudit(Base):
         self.assertEqual(row["freshness_issues"][0]["code"], "COMMIT_MISSING")
 
     def test_all_small_pins_detect_live_edits(self):
-        for name in ("findings", "receipt", "script", "spec", "metrics", "manifest"):
+        for name in ("findings", "receipt", "spec", "metrics", "manifest"):
             with self.subTest(file=name):
                 path = self.audit()
                 target = getattr(self, name)
@@ -388,7 +437,57 @@ class TestPhaseAudit(Base):
         self.assert_status(flags + ("--phase-audit-waived", self.waive(phase_id="all")),
                            "LEGACY_PINNED", 1)
         self.assert_status(flags + ("--phase-audit-waived", self.waive()), "WAIVED", 0)
-        self.assertFalse(PA._waiver_covers({"phase_id": "all"}, "all", legacy=True))
+        self.assertFalse(PA._waiver_covers({"phase_id": "all"}, "all", named_only=True))
+
+    def test_omitting_legacy_verdict_does_not_allow_wildcard(self):
+        receipt = json.loads(self.receipt.read_text())
+        receipt["provenance"] = {"mode": "legacy_pinned", "phase_id": "phase-1"}
+        self.receipt.write_text(json.dumps(receipt))
+        for wildcard in ("*", "all"):
+            self.assert_status(("--phase-audit-waived", self.waive(phase_id=wildcard)),
+                               "NOT RUN", 1)
+        self.assert_status(("--phase-audit-waived", self.waive()), "WAIVED", 0)
+
+    def test_unused_stale_wildcard_blocks_gate(self):
+        wild = self.tmp / "wild.json"
+        wild.write_bytes(Path(self.waive(phase_id="all", scoped_artifact_hashes={
+            str(self.spec): "0" * 64})).read_bytes())
+        v = self.verdict()
+        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
+        v["legacy_pinned_runs"] = ["run-a"]
+        code, result, err = self.gate("--phase-audit", self.audit(v),
+                                      "--phase-audit-waived", wild,
+                                      "--phase-audit-waived", self.waive())
+        self.assertEqual(code, 1)
+        self.assertFalse(result["eligible"])
+        self.assertIn("WAIVER_STALE", err)
+        self.assertIn(str(wild), err)
+
+    def test_repeatable_phase_selectors_gate_only_selected_phases(self):
+        self.plan([], phases=["phase-1", "phase-2", "phase-3"])
+        path = self.audit()
+        flags = ("--phase-audit", path)
+        self.assert_status(flags, "PASS", 1)
+        self.assert_status(flags + ("--phase", "phase-1"), "PASS", 0)
+        flags += ("--phase", "phase-1", "--phase", "phase-2")
+        code, result, _ = self.gate(*flags, "--phase-audit-waived", self.waive(phase_id="phase-2"))
+        self.assertEqual(code, 0)
+        self.assertEqual([r["phase_id"] for r in result["phases"]], ["phase-1", "phase-2"])
+        code, _, err = self.main("--phase", "typo")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown", err)
+
+    def test_two_phases_share_driver_at_distinct_commits(self):
+        self.plan([], phases=["phase-1", "phase-2"])
+        first = self.audit(name="phase1.json")
+        self.script.write_text("print('v2')\n")
+        git(self.repo, "commit", "-qam", "phase 2")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
+        second = self.audit(self.verdict(phase="phase-2"), "phase2.json")
+        code, result, err = self.gate("--phase-audit", first, "--phase-audit", second)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(r["freshness"], r["display_status"]) for r in result["phases"]],
+                         [("FRESH", "PASS"), ("FRESH", "PASS")])
 
     def test_gate_composition(self):
         self.plan([{"id": "u", "kind": "code", "repo": str(self.repo), "phase": "phase-1"}])
@@ -413,14 +512,19 @@ class TestPhaseAudit(Base):
     def test_out_cannot_clobber_audit_or_waiver_evidence(self):
         audit = self.audit()
         waiver = self.waive(scoped_artifact_hashes={str(self.spec): sha(self.spec)})
-        for target in (self.findings, self.spec, Path(audit), Path(waiver)):
-            with self.subTest(target=target):
-                before = target.read_bytes()
-                code, _, err = self.main("--require-phase-audit", "--phase-audit", audit,
-                                         "--phase-audit-waived", waiver, "--out", target)
-                self.assertEqual(code, 2, err)
-                self.assertIn("would overwrite", err)
-                self.assertEqual(target.read_bytes(), before)
+        hardlink, symlink = self.tmp / "hardlink", self.tmp / "symlink"
+        os.link(self.script, hardlink)
+        symlink.symlink_to(self.receipt)
+        for flags in ((), ("--require-phase-audit",)):
+            for target in (Path(audit), Path(waiver), self.findings, self.spec,
+                           self.binary, hardlink, symlink):
+                with self.subTest(target=target, flags=flags):
+                    before = target.read_bytes()
+                    code, _, err = self.main(*flags, "--phase-audit", audit,
+                                             "--phase-audit-waived", waiver, "--out", target)
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("would overwrite", err)
+                    self.assertEqual(target.read_bytes(), before)
 
     def test_cli_exit_end_to_end(self):
         proc = subprocess.run([sys.executable, str(SCRIPTS / "report.py"), str(self.project),

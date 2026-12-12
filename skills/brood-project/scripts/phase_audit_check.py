@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Offline phase verdict and waiver gate (stdlib, Python 3.9+).
 
-Mirrors brood-conclave's v1 schema without importing it. A valid pass must
-also be content-fresh: live pins, not current HEAD, decide freshness. An
-owner waiver renders WAIVED, never PASS; large binaries default to size-only.
+Mirrors brood-conclave's v1 schema without importing it. Live pins and
+committed driver blobs decide freshness, not HEAD. A waiver is never PASS.
 """
 import datetime as _dt
 import hashlib
@@ -178,6 +177,12 @@ def validate_verdict(verdict):
          "snapshot_verified must be a boolean"),
         (bool(rows["pinned_specs"]) and bool(rows["pinned_receipts"]),
          "pinned specs and receipts are empty"),
+        (status != "pass" or rows["pinned_scripts"] and (
+            rows["pinned_artifacts"] or rows["pinned_binary_artifacts"]),
+         "pass needs pinned scripts and result artifacts"),
+        (status != "pass" or all(r["path"] is not None and _sha(r["sha256"])
+             and r["digest_source"] != "declared_only" for r in rows["pinned_scripts"]),
+         "pass needs a path and verified or attested digest for every script"),
         (status == "incomplete" or all(r["mode"] != "committed" or (
             isinstance(r["git_commit"], str)
             and CA.OBJECT_ID.fullmatch(r["git_commit"])
@@ -275,9 +280,9 @@ def load_waiver(path):
     return (None if errors else obj), errors
 
 
-def _waiver_covers(waiver, phase_id, legacy=False):
+def _waiver_covers(waiver, phase_id, named_only=False):
     scope = waiver["phase_id"]
-    return not legacy if scope in WAIVE_ALL else scope == phase_id
+    return not named_only if scope in WAIVE_ALL else scope == phase_id
 
 
 def sha256_file(path):
@@ -326,21 +331,50 @@ def _check_pin(path, pinned, *, limit=None, size=None, rehash=True):
     return None
 
 
-def _has_commit(repo, oid):
-    # Do not allow cat-file to fetch a missing promisor object.
+def _git(repo, *args):
     try:
         return subprocess.run(
-            ["git", "--no-optional-locks", "-c", "protocol.allow=never", "-C", repo,
-             "cat-file", "-e", oid + "^{commit}"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CA.GIT_TIMEOUT,
-            env=dict(os.environ, GIT_NO_LAZY_FETCH="1")).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+            ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs",
+             "-c", "protocol.allow=never", "-C", repo, *args], check=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=CA.GIT_TIMEOUT, env=dict(os.environ, GIT_NO_LAZY_FETCH="1")).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _has_commit(repo, oid):
+    return _git(repo, "cat-file", "-t", oid) == b"commit\n"
+
+
+def _check_blob(row, path, verify_large):
+    oid, rel = row["git_commit"], row["repo_relpath"]
+    if not oid or not rel or any(p in ("", ".", "..") for p in rel.split("/")):
+        return _issue("UNPINNED", path, "missing or invalid commit or repository path")
+    root, sep, tail = os.path.normpath(path).rpartition("/" + rel)
+    repo = CA.git_toplevel(root or "/") if sep and not tail else None
+    if not repo or not _has_commit(repo, oid):
+        return _issue("COMMIT_MISSING", path, "commit %s not found in local repo" % oid)
+    ref = "%s:%s" % (oid, rel)
+    entry = _git(repo, "ls-tree", "-z", "-l", oid, "--", rel) or b""
+    meta, _, name = entry.partition(b"\t")
+    fields = meta.split()
+    if (len(fields) != 4 or name != os.fsencode(rel) + b"\0"
+            or fields[0] not in (b"100644", b"100755") or not fields[3].isdigit()):
+        return _issue("MISSING", path, "no regular committed blob at " + ref)
+    size = int(fields[3])
+    if size > SMALL_LIMIT and not verify_large:
+        return _issue("OVERSIZE", path, "use --verify-large-digests for " + ref)
+    blob = _git(repo, "cat-file", "blob", ref)
+    if blob is None or len(blob) != size:
+        return _issue("UNREADABLE", path, "could not read committed blob " + ref)
+    if hashlib.sha256(blob).hexdigest() != row["sha256"]:
+        return _issue("SHA_MISMATCH", path, "commit blob digest differs at " + ref)
+    return None
 
 
 def check_freshness(verdict, project_dir, verify_large=False):
     """Check a validated verdict; `gaps` are provenance, not freshness."""
-    issues, gaps, notes = [], [], []
+    issues, gaps = [], []
     # PR A also emits a pinned_artifacts row for a promoted binary. Skip its
     # small-file check only if the same path and digest are already covered.
     binaries = {(_resolve(r["path"], project_dir), r["sha256"])
@@ -348,27 +382,18 @@ def check_freshness(verdict, project_dir, verify_large=False):
     for key in SMALL_ROWS:
         for row in verdict[key]:
             if row["path"] is None:
-                continue  # an absent wrapper path in an incomplete producer verdict
-            path = _resolve(row["path"], project_dir)
-            if key == "pinned_artifacts" and (path, row["sha256"]) in binaries:
+                issues.append(_issue("UNPINNED", None, "no path for run " + row["run_id"]))
                 continue
-            limit = (MANIFEST_LIMIT if row.get("role") == "phase_manifest"
-                     else SMALL_LIMIT)
-            problem = _check_pin(path, row["sha256"], limit=limit)
+            path = _resolve(row["path"], project_dir)
+            if key == "pinned_scripts" and row["mode"] == "committed":
+                problem = _check_blob(row, path, verify_large)
+            elif key == "pinned_artifacts" and (path, row["sha256"]) in binaries:
+                continue
+            else:
+                limit = MANIFEST_LIMIT if row.get("role") == "phase_manifest" else SMALL_LIMIT
+                problem = _check_pin(path, row["sha256"], limit=limit)
             if problem:
                 issues.append(problem)
-    for row in verdict["pinned_scripts"]:
-        if row["mode"] != "committed" or row["git_commit"] is None:
-            continue
-        path = _resolve(row["path"], project_dir)
-        repo = CA.git_toplevel(os.path.dirname(path))
-        if repo is None:
-            notes.append("%s: no local repository, so commit %s was not "
-                         "checked" % (path, row["git_commit"][:12]))
-            continue
-        if not _has_commit(repo, row["git_commit"]):
-            issues.append(_issue("COMMIT_MISSING", path, "commit %s does not "
-                                 "exist in %s" % (row["git_commit"], repo)))
     for row in verdict["pinned_binary_artifacts"]:
         path = _resolve(row["path"], project_dir)
         if row["digest_source"] == "declared_only":
@@ -380,7 +405,7 @@ def check_freshness(verdict, project_dir, verify_large=False):
         elif row["size_bytes"] is None:
             issues.append(_issue("UNPINNED", path, "no size was pinned"))
     return {"freshness": "STALE" if issues else "FRESH", "issues": issues,
-            "gaps": gaps, "notes": notes}
+            "gaps": gaps}
 
 
 def plan_phases(plan):
@@ -439,8 +464,24 @@ def _waiver_row(path, waiver, project_dir, verify_large):
     return row
 
 
+def _project_mismatch(verdict, project_dir, repos):
+    plan = os.path.join(project_dir, "plan.json")
+    spec = os.path.join(project_dir, "PLAN.md")
+    pin = next(r for r in verdict["pinned_specs"] if r["role"] == "spec")
+    path = os.path.realpath(_resolve(pin["path"], project_dir))
+    root = os.path.realpath(project_dir)
+    if verdict["plan_sha256"] and os.path.lexists(plan) and _check_pin(plan, verdict["plan_sha256"]):
+        return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
+    if os.path.commonpath([root, path]) != root and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
+        return _issue("PROJECT_MISMATCH", path, "spec does not belong to this project")
+    if repos["applicable"] and not any(_has_commit(r["repo"], verdict["repo_commit"])
+                                       for r in repos["repos"]):
+        return _issue("PROJECT_MISMATCH", plan, "verdict commit not in a declared code repo")
+    return None
+
+
 def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
-                          verify_large=False):
+                          verify_large=False, selected=()):
     """Judge phase-audit eligibility from files and offline git."""
     project_dir = os.path.abspath(str(project_dir))
     declared, applicable, plan_error, errors = plan_phases(plan)
@@ -471,7 +512,10 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
         order.append(pid)
 
     phases = []
-    ids = list(dict.fromkeys(declared + order + [w["phase_id"] for w in waivers
+    repos = CA.discover_plan_repos(plan, project_dir) if verdicts else None
+    stale_waivers = ["WAIVER_STALE %s: %s" % (w["file"], s)
+                     for w in waivers for s in w["stale"]]
+    ids = list(dict.fromkeys(list(selected) or declared + order + [w["phase_id"] for w in waivers
                                                 if w["phase_id"] not in WAIVE_ALL]))
     if applicable and not ids:
         ids = ["*" if any(w["phase_id"] in WAIVE_ALL for w in waivers) else "(any)"]
@@ -489,19 +533,24 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
             row["errors"].append("phase %s has %d verdict files (%s); supply "
                                  "exactly one" % (pid, len(dupes[pid]),
                                                   ", ".join(dupes[pid])))
+        mismatch = None
         if verdict is not None:
             row.update(_facts(verdict))
-            fresh = check_freshness(verdict, project_dir, verify_large)
-            row.update(freshness=fresh["freshness"],
-                       freshness_issues=fresh["issues"],
-                       provenance_gaps=fresh["gaps"], notes=fresh["notes"])
+            mismatch = _project_mismatch(verdict, project_dir, repos)
+            fresh = check_freshness(verdict, project_dir, verify_large) if not mismatch else {
+                "freshness": "STALE", "issues": [mismatch], "gaps": []}
+            row.update(freshness=fresh["freshness"], freshness_issues=fresh["issues"],
+                       provenance_gaps=fresh["gaps"])
         legacy = bool(row.get("legacy_pinned_runs"))
-        covering = [w for w in waivers if _waiver_covers(w, pid, legacy)]
+        named_only = legacy or (verdict is None and pid != "*")
+        covering = [w for w in waivers if _waiver_covers(w, pid, named_only)]
         if covering:
             row["waiver"] = covering[0]
             row["waivers"] = covering
         if row["errors"]:
             row["display_status"] = "INVALID"
+        elif mismatch:
+            row["display_status"] = "STALE"
         elif covering:
             stale = [s for w in covering for s in w["stale"]]
             row["display_status"] = "WAIVER_STALE" if stale else "WAIVED"
@@ -521,17 +570,19 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
             row["eligible"] = True
         phases.append(row)
 
-    eligible = not errors and all(r["eligible"] for r in phases)
+    eligible = not (errors or stale_waivers) and all(r["eligible"] for r in phases)
     blocking = []
     for r in phases:
         if not r["eligible"] and r["display_status"] not in blocking:
             blocking.append(r["display_status"])
     if errors and "INVALID" not in blocking:
         blocking.append("INVALID")
+    if stale_waivers and "WAIVER_STALE" not in blocking:
+        blocking.append("WAIVER_STALE")
     if plan_error:
         summary = "INVALID PLAN"
-    elif not applicable and not phases:
-        summary = "NOT APPLICABLE" if eligible else "BLOCKED (INVALID)"
+    elif not applicable and not phases and eligible:
+        summary = "NOT APPLICABLE"
     elif eligible:
         summary = " + ".join(sorted({r["display_status"] for r in phases}))
     elif blocking == ["NOT RUN"]:
@@ -541,6 +592,7 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
     return {"applicable": applicable, "eligible": eligible,
             "summary_status": summary, "declared_phases": declared,
             "phases": phases, "errors": errors, "plan_error": plan_error,
+            "stale_waivers": stale_waivers,
             "verify_large_digests": bool(verify_large),
             "audit_files": [str(p) for p in audit_paths],
             "waiver_files": [str(p) for p in waiver_paths]}
@@ -551,9 +603,14 @@ def pinned_paths(result, project_dir):
     yield from result["audit_files"] + result["waiver_files"]
     for path in result["audit_files"]:
         obj, error = CA._read_json(path)
-        if not error and not validate_verdict(obj):
+        if not error and isinstance(obj, dict):
             for key in SMALL_ROWS + ("pinned_binary_artifacts",):
-                yield from (_resolve(r["path"], project_dir) for r in obj[key] if r["path"])
+                rows = obj.get(key)
+                if isinstance(rows, list):
+                    for row in rows:
+                        raw = row.get("path") if isinstance(row, dict) else None
+                        if _text(raw) and "\0" not in raw:
+                            yield _resolve(raw, project_dir)
     for path in result["waiver_files"]:
         waiver, errors = load_waiver(path)
         if not errors:
@@ -589,7 +646,7 @@ def refusal_reason(result):
         elif status == "WAIVER_STALE":
             why = "; ".join(s for w in r.get("waivers") or [] for s in w["stale"])
         elif status == "NOT RUN":
-            why = "no phase-audit verdict or owner waiver supplied"
+            why = "no verdict or owner waiver naming this phase"
         elif status == "LEGACY_PINNED":
             why = ("legacy-pinned runs %s need an owner waiver naming this "
                    "phase" % ", ".join(r["legacy_pinned_runs"]))
@@ -598,6 +655,7 @@ def refusal_reason(result):
         else:
             why = "; ".join((r.get("status_reasons") or [])[:1]) or status
         return "phase %s: %s (%s)" % (r["phase_id"], status, why)
-    if result["errors"]:
-        return result["errors"][0]
+    problems = result["errors"] + result["stale_waivers"]
+    if problems:
+        return problems[0]
     return result["summary_status"]

@@ -24,7 +24,7 @@ Usage: report.py [PROJECT] [--state-dir DIR] [--root RUNS]
                  [--require-audit]
                  [--results-check FILE] [--require-results-check]
                  [--phase-audit FILE]... [--phase-audit-waived FILE]...
-                 [--require-phase-audit] [--verify-large-digests]
+                 [--phase ID]... [--require-phase-audit] [--verify-large-digests]
 
 The Completion Codebase Audit section is informational unless
 --require-audit is given; then the report is still written, and the exit
@@ -1533,8 +1533,9 @@ def _phase_audit_section(a, pa):
         if notes:
             a('<div class="note"><strong>Phase %s</strong><ul>%s</ul></div>' % (
                 e(r["phase_id"]), ''.join("<li>%s</li>" % e(x) for x in notes)))
-    if pa["errors"]:
-        a('<ul>%s</ul>' % ''.join('<li>%s</li>' % e(x) for x in pa["errors"]))
+    problems = pa["errors"] + pa["stale_waivers"]
+    if problems:
+        a('<ul>%s</ul>' % ''.join('<li>%s</li>' % e(x) for x in problems))
     a('</section>')
 
 
@@ -1599,6 +1600,8 @@ def main(argv=None):
     ap.add_argument("--require-results-check", action="store_true",
                     help="still write the report, then exit non-zero unless "
                          "the results-check receipt validates as PASS")
+    ap.add_argument("--phase", action="append", default=[], metavar="ID",
+                    help="gate only the named phase(s), instead of all phases")
     ap.add_argument("--phase-audit", action="append", default=[],
                     metavar="FILE",
                     help="path to a brood-conclave phase-audit-verdict.json "
@@ -1612,7 +1615,7 @@ def main(argv=None):
                          "every required phase has a fresh pass verdict or a "
                          "valid owner waiver")
     ap.add_argument("--verify-large-digests", action="store_true",
-                    help="stream-hash binary pins and verify large waiver pins")
+                    help="verify binary pins and large waiver pins or script blobs")
     args = ap.parse_args(argv)
 
     if not os.path.isdir(args.project):
@@ -1645,10 +1648,15 @@ def main(argv=None):
         data["results_check"]["detail"] = (
             "plan declares no project or name to match results-check "
             "receipt")
+    if args.phase:
+        declared, _, _, _ = PA.plan_phases(plan)
+        for pid in args.phase:
+            if not PA.SLUG.fullmatch(pid) or declared and pid not in declared:
+                sys.stderr.write("error: unknown or invalid --phase ID: %r\n" % pid)
+                return 2
     data["phase_audit"] = PA.evaluate_phase_audits(
-        data.get("plan") or {}, args.project,
-        audit_paths=args.phase_audit, waiver_paths=args.phase_audit_waived,
-        verify_large=args.verify_large_digests)
+        plan, args.project, audit_paths=args.phase_audit, waiver_paths=args.phase_audit_waived,
+        verify_large=args.verify_large_digests, selected=args.phase)
     sources = tracker_sources(args.project, data["state_dir"])
     data["tracker_section"] = (TA.section(args.tracker_audit, **sources)
                                if args.tracker_audit else "Tracker: UNKNOWN (no audit)")
@@ -1673,11 +1681,10 @@ def main(argv=None):
         if clobber:
             sys.stderr.write("error: %s\n" % clobber)
             return 2
-    if args.require_phase_audit:
-        clobber = PA.pinned_output_error(data["phase_audit"], args.project, out)
-        if clobber:
-            sys.stderr.write("error: %s\n" % clobber)
-            return 2
+    clobber = PA.pinned_output_error(data["phase_audit"], args.project, out)
+    if clobber:
+        sys.stderr.write("error: %s\n" % clobber)
+        return 2
 
     plan = data["plan"]
     title = (args.title or plan.get("project") or plan.get("name")

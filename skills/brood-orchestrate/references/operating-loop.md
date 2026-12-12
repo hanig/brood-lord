@@ -285,7 +285,7 @@ Automatic fix-and-re-audit cycles stop at two after the initial audit: when the 
 ## Phase spec-vs-results audits
 
 Run `brood-conclave --mode phase-audit` on the phase spec, executed drivers, promoted receipts and results. <!-- declaration: phase.spec-audit -->
-Promote `findings.json` or the final phase report only on exit 0 from `report.py --phase-audit FILE --require-phase-audit`. <!-- declaration: phase.spec-audit -->
+Promote `findings.json` or the final phase report only on exit 0 from `report.py --phase ID --phase-audit FILE --require-phase-audit`. <!-- declaration: phase.spec-audit -->
 Withhold dependent next-phase units until the audit passes or an owner waiver covers it. <!-- declaration: phase.spec-audit -->
 Apply the same gate before calling external writing, figure or manuscript skills. <!-- declaration: phase.spec-audit -->
 Use committed drivers with `contract.py init --promoted --phase-id`; `legacy_pinned` needs a waiver naming the phase. <!-- declaration: phase.spec-audit -->
