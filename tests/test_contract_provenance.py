@@ -1006,6 +1006,19 @@ class TestRound3Entrypoint(Base):
                         prefix + assignment + " " + launcher +
                         "python3 scripts/train.py", assignment.split("=", 1)[0])
 
+    def test_mpirun_refuses_hydra_startup_assignments(self):
+        for name in ("HYDRA_LAUNCHER_EXEC", "HYDRA_BOOTSTRAP_EXEC",
+                     "HYDRA_PROXY_EXEC"):
+            for prefix in (f"{name}=unused mpirun", f"env {name}=unused mpirun",
+                           f"mpirun -genv {name} unused", f"mpirun -env {name} unused"):
+                with self.subTest(prefix=prefix):
+                    self.assert_command_refused(prefix + " python3 scripts/train.py",
+                                                name)
+
+    def test_shell_refuses_debugger(self):
+        self.assert_command_refused("bash --debugger scripts/train.py",
+                                    "shell option '--debugger'")
+
     def test_shell_refuses_named_options_for_stdin_or_startup(self):
         (self.repo / "scripts" / "train.sh").write_text("#!/bin/sh\n:\n")
         self.commit("inert shell driver")
@@ -1100,6 +1113,36 @@ class TestRound2TreeIdentity(Base):
         receipt = self.assert_violated("differ from the locked commit")
         self.assertTrue(any("repo_clean_tracked no longer holds" in r
                             for r in receipt["reasons"]), receipt["reasons"])
+
+    def assert_hidden_library_edit_refused(self, flag, tag):
+        self.assert_init_ok()
+        self.git("update-index", "--" + flag, "lib/util.py")
+        (self.repo / "lib" / "util.py").write_text("X = 99\n")
+        self.assertIn(tag + " lib/util.py", self.git("ls-files", "-v").splitlines())
+        self.assertEqual(self.git("diff", "HEAD", "--"), "")
+
+        self.finish()
+        with self.subTest(stage="check"):
+            self.assert_violated(flag)
+
+        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
+        with self.subTest(stage="submit"), \
+                mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as run:
+            code, _, err = self.submit()
+            self.assertEqual(code, VIOLATED, err)
+            self.assertIn(flag, err)
+            run.assert_not_called()
+
+        self.run_dir = self.tmp / "flagged-init"
+        with self.subTest(stage="init"):
+            self.assert_refused(self.promoted_init(), flag)
+
+    def test_assume_unchanged_library_edit_is_refused(self):
+        self.assert_hidden_library_edit_refused("assume-unchanged", "h")
+
+    def test_skip_worktree_library_edit_is_refused(self):
+        self.assert_hidden_library_edit_refused("skip-worktree", "S")
 
     def test_staged_library_edit_after_init_fails(self):
         self.assert_init_ok()
@@ -1380,6 +1423,12 @@ class TestCycle2StatIdentity(Base):
             code, _, err = self.cli("submit", str(self.run_dir))
         self.assertEqual(code, PASS, err)
         run.assert_called_once()
+
+    def test_hash_large_init_refuses_unreadable_attested_input(self):
+        self.data.unlink()
+        self.assert_refused(
+            self.promoted_init("--hash-large", *self.input_args(), inputs=False),
+            "cannot be read with --hash-large")
 
     def test_hash_large_requires_unstaged_off_node_input(self):
         self.data.unlink()

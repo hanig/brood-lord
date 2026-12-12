@@ -168,6 +168,20 @@ def _head_commit(top):
 
 def _tracked_clean(top):
     """True when no tracked file differs from HEAD, staged or not."""
+    # Git can hide work-tree edits from both diffs with these index bits.
+    # -v lowercases assume-unchanged tags; S (or s) is skip-worktree.
+    rc, out, err = _git(top, "ls-files", "-v", "-z")
+    if rc != 0:
+        raise ProvenanceError("cannot read tracked index flags in {}: {}"
+                              .format(top, err))
+    for entry in out.split(b"\0"):
+        tag = entry[:1]
+        if tag == b"S" or tag.islower():
+            path = entry[2:].decode("utf-8", "backslashreplace")
+            raise ProvenanceError(
+                "tracked file {!r} in {} has assume-unchanged or "
+                "skip-worktree set; clear the index flags before verifying "
+                "the tracked tree".format(path, top))
     for extra in (("HEAD",), ("--cached",)):
         rc, _, err = _git(top, "diff", "--quiet", "--no-ext-diff",
                           "--no-textconv", *extra, "--")
@@ -308,7 +322,7 @@ _STARTUP_ENV = {"PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
                 "PYTHONSTARTUP", "PYTHONSAFEPATH", "PYTHONHOME", "PYTHONUSERBASE",
                 "PYTHONINSPECT", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
                 "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"}
-_STARTUP_ENV_PREFIXES = ("SLURM_", "OMPI_MCA_", "PRTE_MCA_", "PMIX_MCA_")
+_STARTUP_ENV_PREFIXES = ("SLURM_", "OMPI_MCA_", "PRTE_MCA_", "PMIX_MCA_", "HYDRA_")
 _PWD = re.compile(r"\$(?:\{PWD\}|PWD(?![A-Za-z0-9_]))")
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?\Z")
 _SHELLS = ("bash", "sh", "zsh")
@@ -324,7 +338,7 @@ _PY_ARG = set("WX")
 _PY_LONG_ARG = {"--check-hash-based-pycs"}
 
 _SH_LONG_NOARG = {"--noprofile", "--norc", "--posix",
-                  "--restricted", "--verbose", "--noediting", "--debugger",
+                  "--restricted", "--verbose", "--noediting",
                   "--no-rcs", "--no-globalrcs"}
 _SH_STARTUP = {"--login", "--interactive", "--rcfile", "--init-file"}
 _SH_NAMED_OPTIONS = {"errexit", "nounset", "pipefail", "xtrace", "noclobber"}
@@ -869,7 +883,10 @@ def _lock_input(obj, cwd, hash_large):
             raise ProvenanceError("input {} {} is not an integer".format(path, key))
     try:
         st = os.stat(path)
-    except OSError:
+    except OSError as e:
+        if hash_large:
+            raise ProvenanceError("input {} cannot be read with --hash-large: {}"
+                                  .format(path, e))
         st = None
     if st is None:
         if pre_sha is None:
