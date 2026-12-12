@@ -198,8 +198,8 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   trusted system or active environment prefix, not in the repo or `/tmp`.
   `init` records the matched environment prefixes for `submit` and `check`;
   those commands do not need the same environment activated.
-  Invoke the locked script by path (e.g. `python3 scripts/train.py` or
-  `torchrun --nproc_per_node 2 scripts/train.py`). `python -m` and launcher
+  Invoke the locked script by path (e.g. `python3 src/train.py` or
+  `torchrun --nproc_per_node 2 src/train.py`). `python -m` and launcher
   module modes are refused: resolving a module can run package initialization,
   so a static path check cannot establish which file will execute.
   Use one simple command. Inline code, stdin, cwd changes, scheduler hooks,
