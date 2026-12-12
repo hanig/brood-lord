@@ -168,26 +168,52 @@ def _head_commit(top):
     return commit
 
 
-def _large_input_exclusions(top, inputs):
-    """Literal paths checked by input provenance instead of work-tree diff."""
-    paths = set()
-    for rec in inputs:
-        if not isinstance(rec, dict) or not isinstance(rec.get("path"), str) \
-                or not _is_size(rec.get("size_bytes")) \
-                or rec["size_bytes"] <= SMALL_FILE_BYTES:
+def _symlink_component(path):
+    """Find a symlink in the original spelling, without collapsing '..'."""
+    path = path.rstrip(os.sep) or os.sep
+    while True:
+        if os.path.islink(path):
+            return path
+        parent = os.path.dirname(path)
+        if parent == path or not parent:
+            return None
+        path = parent
+
+
+def declared_data_paths(pc):
+    """Paths eligible for the large-data work-tree exception."""
+    inputs = [rec["path"] for rec in pc.get("inputs") or ()
+              if isinstance(rec, dict) and isinstance(rec.get("path"), str)
+              and _is_size(rec.get("size_bytes"))
+              and rec["size_bytes"] > SMALL_FILE_BYTES]
+    outputs = [rec["path"] for rec in pc.get("outputs") or ()
+               if isinstance(rec, dict) and isinstance(rec.get("path"), str)]
+    return tuple(dict.fromkeys(inputs + outputs))
+
+
+def _large_file_exclusions(top, commit, paths):
+    """Exclude only same-sized large regular blobs from the work-tree diff."""
+    excluded = set()
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except (OSError, ValueError):
             continue
-        real = os.path.realpath(rec["path"])
-        rel = _inside(real, top)
+        # Never omit a directory subtree or let an alias exclude another path.
+        if (not stat.S_ISREG(st.st_mode) or st.st_size <= SMALL_FILE_BYTES
+                or _symlink_component(path)):
+            continue
+        rel = _inside(os.path.realpath(path), top)
         if rel is None:
             continue
-        try:
-            st = os.lstat(real)
-        except OSError:
-            continue
-        # Never exclude a directory (Git would omit its entire subtree).
-        if stat.S_ISREG(st.st_mode) and st.st_size > SMALL_FILE_BYTES:
-            paths.add(rel)
-    return tuple(sorted(paths))
+        rc, out, _ = _git(top, "ls-tree", "-l", "-z", commit, "--", rel)
+        meta, _, name = out.partition(b"\t")
+        fields = meta.split()
+        if (rc == 0 and name == os.fsencode(rel) + b"\0" and len(fields) == 4
+                and fields[0] in (b"100644", b"100755") and fields[1] == b"blob"
+                and fields[3] == str(st.st_size).encode("ascii")):
+            excluded.add(rel)
+    return tuple(sorted(excluded))
 
 
 def _diff(top, *args, exclude=()):
@@ -196,18 +222,24 @@ def _diff(top, *args, exclude=()):
                 literal_pathspecs=not exclude)
 
 
-def diff_without_large_inputs(cwd, inputs):
+def diff_without_large_data(cwd, paths):
     """Informational work-tree diff; None when no exclusion is needed."""
     top = _toplevel(cwd)
-    exclude = _large_input_exclusions(top, inputs) if top else ()
+    if not top:
+        return None
+    try:
+        commit = _head_commit(top)
+    except ProvenanceError:
+        return None
+    exclude = _large_file_exclusions(top, commit, paths)
     if not exclude:
         return None
-    rc, out, _ = _diff(top, "HEAD", exclude=exclude)
+    rc, out, _ = _diff(top, commit, exclude=exclude)
     return out.decode("utf-8", "replace").strip() if rc == 0 else ""
 
 
-def _tracked_clean(top, exclude=()):
-    """Check the entire index and the work tree apart from excluded inputs."""
+def _tracked_clean(top, commit, exclude=()):
+    """Check the entire index and the work tree apart from excluded data."""
     # Git can hide work-tree edits from both diffs with these index bits.
     # -v lowercases assume-unchanged tags; S (or s) is skip-worktree.
     rc, out, err = _git(top, "ls-files", "-v", "-z")
@@ -224,7 +256,7 @@ def _tracked_clean(top, exclude=()):
                 "the tracked tree".format(path, top))
     # Git can compare the full staged index without reading the work tree.
     for extra, excluded in (((), exclude), (("--cached",), ())):
-        rc, _, err = _diff(top, "--quiet", *extra, "HEAD", exclude=excluded)
+        rc, _, err = _diff(top, "--quiet", *extra, commit, exclude=excluded)
         if rc == 1:
             return False
         if rc != 0:
@@ -241,7 +273,7 @@ def _size_guard(label, path, size, hash_large):
             "on this node without --hash-large".format(label, path, size))
 
 
-def _committed_identity(label, raw, cwd, hash_large=False, *, large_inputs=()):
+def _committed_identity(label, raw, cwd, hash_large=False, *, data_paths=()):
     joined = _abs(raw, cwd)
     try:
         lst = os.lstat(joined)
@@ -304,7 +336,7 @@ def _committed_identity(label, raw, cwd, hash_large=False, *, large_inputs=()):
     if disk != hashlib.sha256(blob).hexdigest():
         raise ProvenanceError("{} {} differs from HEAD:{} (an uncommitted "
                               "edit); commit it first".format(label, real, rel))
-    if not _tracked_clean(top, _large_input_exclusions(top, large_inputs)):
+    if not _tracked_clean(top, commit, _large_file_exclusions(top, commit, data_paths)):
         raise ProvenanceError(
             "tracked files in {} differ from HEAD; commit changes to the "
             "tracked tree before a promoted run".format(top))
@@ -315,7 +347,7 @@ def _committed_identity(label, raw, cwd, hash_large=False, *, large_inputs=()):
             "repo_clean_tracked": True, "sha256": disk}
 
 
-def _legacy_identity(label, raw, cwd, pinned, hash_large=False, *, large_inputs=()):
+def _legacy_identity(label, raw, cwd, pinned, hash_large=False, *, data_paths=()):
     joined = _abs(raw, cwd)
     real = os.path.realpath(joined)
     try:
@@ -333,10 +365,10 @@ def _legacy_identity(label, raw, cwd, pinned, hash_large=False, *, large_inputs=
     rel = _inside(real, top) if top else None
     if rel is not None:
         try:
-            exclude = _large_input_exclusions(top, large_inputs)
-            ident.update(repo_root=top, repo_relpath=rel,
-                         git_commit=_head_commit(top),
-                         repo_clean_tracked=_tracked_clean(top, exclude))
+            commit = _head_commit(top)
+            exclude = _large_file_exclusions(top, commit, data_paths)
+            ident.update(repo_root=top, repo_relpath=rel, git_commit=commit,
+                         repo_clean_tracked=_tracked_clean(top, commit, exclude))
         except ProvenanceError:
             pass
     return ident
@@ -358,7 +390,7 @@ class _Refuse(Exception):
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_ASSIGN = re.compile("(" + _ENV_NAME.pattern + ")=")
-_STARTUP_ENV = {"PATH", "BASH_ENV", "ENV", "ZDOTDIR", "LD_PRELOAD",
+_STARTUP_ENV = {"PATH", "HOME", "BASH_ENV", "ENV", "ZDOTDIR", "LD_PRELOAD",
                 "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
                 "DYLD_LIBRARY_PATH"}
 _STARTUP_ENV_PREFIXES = ("SLURM_", "OMPI_MCA_", "PRTE_MCA_", "PMIX_MCA_",
@@ -375,7 +407,7 @@ _SYSTEM_PREFIXES = ("/usr", "/bin", "/opt", "/Library")
 _MODULE_REFUSAL = ("promoted runs must invoke the locked script path directly, "
                    "e.g. 'python3 scripts/train.py', not '-m' or '--module'")
 _PY_NOARG = set("bBdEhIOPqsSuvVx")
-_PY_ARG = {"W"}
+_PY_WARN_ACTIONS = {"default", "error", "ignore", "always", "module", "once"}
 
 _SH_LONG_NOARG = {"--noprofile", "--norc", "--posix",
                   "--restricted", "--verbose", "--noediting",
@@ -539,8 +571,16 @@ def _python(argv, i):
                 # Resolving a module can execute package initializers. No
                 # filesystem lookup can prove which code Python will run.
                 raise _Refuse(_MODULE_REFUSAL)
-            if ch in _PY_ARG:
-                i += 0 if tok[j + 1:] else 1
+            if ch == "W":
+                action = tok[j + 1:]
+                if not action:
+                    i += 1
+                    action = argv[i] if i < len(argv) else ""
+                # A colon-delimited warning filter can import a category
+                # from an arbitrary module during Python startup.
+                if action not in _PY_WARN_ACTIONS:
+                    raise _Refuse("python -W requires a built-in warning action "
+                                  "without filter fields")
                 break
             if ch not in _PY_NOARG:
                 raise _Refuse("unknown python option -{} in {!r}".format(
@@ -713,6 +753,15 @@ def _trusted_program_path(tok, cwd, repo_roots):
                for p in (spelling, target))
 
 
+def _script_operand(path, cwd):
+    absolute = _abs(path, cwd)
+    link = _symlink_component(absolute)
+    if link is not None:
+        raise _Refuse("script operand {!r} uses symlink {!r}; use the locked "
+                      "file's own path".format(path, link))
+    return os.path.realpath(absolute)
+
+
 def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
     """The absolute path of the program `argv` executes, or raise _Refuse.
 
@@ -732,15 +781,15 @@ def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
                 and not _trusted_program_path(tok, cwd, repo_roots)):
             # This can still be a locked driver named e.g. `scripts/python3`;
             # it cannot vouch for some other driver in its argument list.
-            return os.path.realpath(_abs(tok, cwd))
+            return _script_operand(tok, cwd)
         if base == "env":
             i = _skip_assignments(argv, _skip_env(argv, i + 1), env=True)
         elif _PYTHON.match(base):
             i = _python(argv, i + 1)
-            return os.path.realpath(_abs(argv[i], cwd))
+            return _script_operand(argv[i], cwd)
         elif base in _SHELLS:
             i = _shell(argv, i + 1, base)
-            return os.path.realpath(_abs(argv[i], cwd))
+            return _script_operand(argv[i], cwd)
         elif base in ("srun", "mpirun", "mpiexec"):
             if ":" in argv[i + 1:]:
                 raise _Refuse("{} standalone ':' can launch another program"
@@ -766,13 +815,13 @@ def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
                 raise _Refuse("program {!r} is looked up on PATH; name the "
                               "locked script by path (./{} or "
                               "scripts/...)".format(tok, tok))
-            return os.path.realpath(_abs(tok, cwd))
+            return _script_operand(tok, cwd)
 
 
 def _launcher_script(argv, i, cwd):
     if i >= len(argv):
         raise _Refuse("the launcher names no script")
-    return os.path.realpath(_abs(argv[i], cwd))
+    return _script_operand(argv[i], cwd)
 
 
 def _split_command(command, cwd):
@@ -868,6 +917,28 @@ def resolve_argv(command, argv_json, cwd):
         raise ProvenanceError("argv must be a non-empty list of strings with "
                               "a non-empty first element")
     return argv, shell_assignments
+
+
+def _verify_command(command, cwd, script, wrapper, argv_json=None):
+    argv, shell_assignments = resolve_argv(command, argv_json, cwd)
+    # The executed entrypoint is the wrapper when one is declared (it then
+    # runs the script), otherwise the script itself.
+    target, what = ((wrapper["realpath"], "--wrapper") if wrapper
+                    else (script["realpath"], "--script"))
+    try:
+        roots = [ident.get("repo_root") for ident in (script, wrapper) if ident]
+        ran = executed_entrypoint(argv, cwd, roots,
+                                  shell_assignments=shell_assignments)
+    except _Refuse as e:
+        raise ProvenanceError(
+            "argv {} does not invoke the declared {}: {}; the code that runs "
+            "must be the code that was locked".format(argv, what, e))
+    if ran != target:
+        raise ProvenanceError(
+            "argv {} does not invoke the declared {}: it executes {}, not {}; "
+            "the code that runs must be the code that was locked".format(
+                argv, what, ran, target))
+    return argv
 
 
 # --- declarations -----------------------------------------------------------
@@ -1031,40 +1102,6 @@ def build(args, cwd, run_dir):
         specs.extend(val)
     inputs = [_lock_input(_parse_spec(s, "--provenance-input", INPUT_KEYS),
                           cwd, hash_large) for s in specs]
-    large_inputs = () if hash_large else inputs
-    if legacy:
-        script = _legacy_identity("--script", args.script, cwd,
-                                  args.script_sha256, hash_large,
-                                  large_inputs=large_inputs)
-        wrapper = (_legacy_identity("--wrapper", args.wrapper, cwd, None,
-                                    hash_large, large_inputs=large_inputs)
-                   if args.wrapper else None)
-    else:
-        script = _committed_identity("--script", args.script, cwd, hash_large,
-                                      large_inputs=large_inputs)
-        wrapper = (_committed_identity("--wrapper", args.wrapper, cwd,
-                                       hash_large, large_inputs=large_inputs)
-                   if args.wrapper else None)
-
-    argv, shell_assignments = resolve_argv(args.command, args.argv_json, cwd)
-    # The executed entrypoint is the wrapper when one is declared (it then
-    # runs the script), otherwise the script itself.
-    target, what = ((wrapper["realpath"], "--wrapper") if wrapper
-                    else (script["realpath"], "--script"))
-    try:
-        roots = [ident["repo_root"] for ident in (script, wrapper) if ident]
-        ran = executed_entrypoint(argv, cwd, roots,
-                                  shell_assignments=shell_assignments)
-    except _Refuse as e:
-        raise ProvenanceError(
-            "argv {} does not invoke the declared {}: {}; the code that runs "
-            "must be the code that was locked".format(argv, what, e))
-    if ran != target:
-        raise ProvenanceError(
-            "argv {} does not invoke the declared {}: it executes {}, not {}; "
-            "the code that runs must be the code that was locked".format(
-                argv, what, ran, target))
-
     # Every --output is a promoted output. --provenance-output names roles
     # (matched by resolved path) and may add outputs; it never drops one.
     declared = {}
@@ -1088,6 +1125,24 @@ def build(args, cwd, run_dir):
         raise ProvenanceError("a promoted run must declare at least one "
                               "output (--provenance-output ROLE=PATH or "
                               "--output)")
+
+    data_paths = () if hash_large else declared_data_paths(
+        {"inputs": inputs, "outputs": outputs})
+    if legacy:
+        script = _legacy_identity("--script", args.script, cwd,
+                                  args.script_sha256, hash_large,
+                                  data_paths=data_paths)
+        wrapper = (_legacy_identity("--wrapper", args.wrapper, cwd, None,
+                                    hash_large, data_paths=data_paths)
+                   if args.wrapper else None)
+    else:
+        script = _committed_identity("--script", args.script, cwd, hash_large,
+                                      data_paths=data_paths)
+        wrapper = (_committed_identity("--wrapper", args.wrapper, cwd,
+                                       hash_large, data_paths=data_paths)
+                   if args.wrapper else None)
+
+    argv = _verify_command(args.command, cwd, script, wrapper, args.argv_json)
 
     def lock(ident):
         return None if ident is None else {
@@ -1130,19 +1185,19 @@ def build(args, cwd, run_dir):
 
 # --- verification -----------------------------------------------------------
 
-def _verify_tree(repo_root, commit, large_inputs):
-    """Breaches of the commit, index or work tree (except attested inputs)."""
+def _verify_tree(repo_root, commit, data_paths):
+    """Breaches of the commit, index or work tree (except declared large data)."""
     if not isinstance(repo_root, str) or not isinstance(commit, str) \
             or not COMMIT_HEX.match(commit):
         return ["locked repo_root/git_commit is missing or malformed"]
     breaches = []
-    exclude = _large_input_exclusions(repo_root, large_inputs)
+    exclude = _large_file_exclusions(repo_root, commit, data_paths)
     try:
         head = _head_commit(repo_root)
         if head != commit:
             breaches.append("HEAD in {} moved from the locked commit {} to {}"
                             .format(repo_root, commit, head))
-        if not _tracked_clean(repo_root, exclude):
+        if not _tracked_clean(repo_root, commit, exclude):
             breaches.append("tracked files in {} differ from HEAD since init "
                             "(repo_clean_tracked no longer holds)".format(
                                 repo_root))
@@ -1162,10 +1217,10 @@ def _verify_tree(repo_root, commit, large_inputs):
     return breaches
 
 
-def verify_entrypoint(pc, hash_large=False):
+def verify_entrypoint(pc, command, cwd, hash_large=False):
     """Breaches of the locked driver, wrapper and tracked tree."""
     breaches = []
-    large_inputs = () if hash_large else pc.get("inputs") or ()
+    data_paths = () if hash_large else declared_data_paths(pc)
     ep = pc.get("entrypoint") if isinstance(pc.get("entrypoint"), dict) else {}
     mode = ep.get("mode")
     if mode not in MODES:
@@ -1209,7 +1264,15 @@ def verify_entrypoint(pc, hash_large=False):
             tree = (lk.get("repo_root"), lk.get("git_commit"))
             if tree not in trees:
                 trees.append(tree)
-                breaches += _verify_tree(*tree, large_inputs)
+                breaches += _verify_tree(*tree, data_paths)
+    if not breaches:
+        try:
+            argv = _verify_command(command, cwd, locks["script"],
+                                   locks.get("wrapper"))
+            if argv != pc.get("argv"):
+                breaches.append("command argv no longer matches the locked argv")
+        except (ProvenanceError, OSError, TypeError, ValueError) as e:
+            breaches.append(str(e))
     return breaches
 
 
@@ -1412,7 +1475,7 @@ def check(contract, cwd, contract_path, terminal, hash_large):
             or not pc["phase_id"].strip():
         breaches.append("provenance_contract is not a promoted schema-v1 "
                         "declaration with a phase_id")
-    breaches += verify_entrypoint(pc, hash_large)
+    breaches += verify_entrypoint(pc, contract.get("command"), cwd, hash_large)
     breaches += verify_inputs(pc, hash_large)
     outputs = [o for o in pc.get("outputs") or [] if isinstance(o, dict)
                and isinstance(o.get("path"), str)]

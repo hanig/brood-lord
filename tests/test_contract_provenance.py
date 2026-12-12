@@ -671,14 +671,14 @@ class TestRound2Entrypoint(Base):
             command="python3 '$PWD/scripts/train.py'"),
             "does not invoke the declared --script")
 
-    def test_symlink_parent_is_resolved_before_dotdot(self):
+    def test_symlink_parent_is_refused_before_dotdot(self):
         nested = self.scratch / "nested"
         nested.mkdir()
         (self.scratch / "train.py").write_text("print('not locked')\n")
         (self.repo / "scripts" / "alias").symlink_to(nested)
         self.assert_refused(self.promoted_init(
             command="python3 scripts/alias/../train.py"),
-            "it executes {}".format(self.scratch / "train.py"))
+            "uses symlink")
 
     def test_compound_command_is_not_a_static_argv(self):
         self.assert_refused(self.promoted_init(
@@ -979,6 +979,59 @@ class TestRound3Entrypoint(Base):
             self.assert_command_refused(
                 program + " scripts/train.py", "does not invoke")
 
+    def test_python_warning_policy_cannot_name_a_category(self):
+        for option in ("-W default::evil.Warning", "-Wdefault::evil.Warning",
+                       "-BW default::evil.Warning", "-W d", "-W ''"):
+            with self.subTest(option=option):
+                self.assert_command_refused(
+                    "python3 {} scripts/train.py".format(option),
+                    "python -W requires a built-in warning action")
+
+    def test_bare_python_warning_actions_are_allowed(self):
+        for option in ("-W default", "-Werror", "-BWignore", "-W always",
+                       "-Wmodule", "-W once"):
+            with self.subTest(option=option):
+                self.assert_init_ok("--force", command=(
+                    "python3 {} scripts/train.py".format(option)))
+
+    def test_home_cannot_redirect_startup(self):
+        home = shlex.quote(str(self.tmp / "fakehome"))
+        for prefix in ("HOME={}", "env HOME={}", "srun --export=ALL,HOME={}",
+                       "mpirun -x HOME={}", "mpirun -genv HOME {}",
+                       "mpirun -env HOME {}"):
+            with self.subTest(prefix=prefix):
+                self.assert_command_refused(prefix.format(home) +
+                                            " python3 scripts/train.py", "HOME")
+
+    def test_symlink_entrypoint_operands_are_refused(self):
+        alias = self.repo / "alias.py"
+        alias.symlink_to(self.train)
+        (self.repo / "alias-dir").symlink_to(self.train.parent)
+        for command in ("python3 alias.py", "sh alias.py", "./alias.py",
+                        "torchrun alias.py", "accelerate launch alias.py",
+                        "python3 alias-dir/train.py",
+                        "python3 alias-dir/../scripts/train.py"):
+            with self.subTest(command=command):
+                self.assert_command_refused(command, "symlink")
+
+    def test_command_operand_is_rechecked_at_submit_and_check(self):
+        # The declared path stays intact. A separate path component in the
+        # command becomes a symlink only after init (and still resolves to the
+        # same driver), so checking the declared lock alone cannot catch it.
+        component = self.repo / "untracked-dir"
+        component.mkdir()
+        self.assert_init_ok(command="python3 untracked-dir/../scripts/train.py")
+        component.rmdir()
+        component.symlink_to(self.train.parent)
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as submit:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("symlink", err)
+        submit.assert_not_called()
+        self.finish()
+        self.assert_violated("symlink")
+
     def test_python_interactive_option_is_refused(self):
         for flag in ("-i", "-Bi"):
             with self.subTest(flag=flag):
@@ -1224,6 +1277,69 @@ class TestRound2TreeIdentity(Base):
         self.assertEqual(code, PASS, receipt["reasons"])
 
 
+class TestPromotedSubmit(Base):
+    def test_submit_refuses_a_batch_script_running_a_different_program(self):
+        self.assert_init_ok()
+        script = self.run_dir / "job.sbatch"
+        other = self.scratch / "other.py"
+        other.write_text("# inert alternative program\n")
+        unrelated = "#!/bin/sh\npython3 {}\n".format(shlex.quote(str(other)))
+        script.write_text(unrelated)
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as submit:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("job.sbatch", err)
+        self.assertEqual(script.read_text(), unrelated)
+        self.assertFalse((self.run_dir / "attempts.jsonl").exists())
+        submit.assert_not_called()
+
+    def test_submit_force_sends_regenerated_batch_to_scheduler(self):
+        script = self.run_dir / "job.sbatch"
+        driver = self.repo / "scripts" / "train.sh"
+        driver.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" > "$1"\n')
+        self.commit("add a shell driver")
+        renamed = self.tmp / "operator's repo"
+        self.repo.rename(renamed)
+        self.repo = renamed
+        command = 'sh "$PWD/scripts/train.sh" ' + shlex.quote(str(self.out))
+        self.assert_init_ok(script="scripts/train.sh", command=command)
+        script.write_text("#!/bin/sh\nexit 0\n")
+
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        received = self.tmp / "received.sbatch"
+        flags = self.tmp / "scheduler-args"
+        sbatch = bin_dir / "sbatch"
+        sbatch.write_text(
+            "#!/bin/sh\ncat > {}\nprintf '%s\\n' \"$@\" > {}\nprintf '123\\n'\n"
+            .format(shlex.quote(str(received)), shlex.quote(str(flags))))
+        sbatch.chmod(0o700)
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir) + os.pathsep +
+                                          os.environ["PATH"]}):
+            code, _, err = self.cli("submit", str(self.run_dir), "--force",
+                                    "--sbatch-arg=--time=01:00:00")
+        self.assertEqual(code, PASS, err)
+        self.assertEqual(received.read_bytes(), script.read_bytes())
+        self.assertEqual(flags.read_text().splitlines(),
+                         ["--parsable", "--time=01:00:00"])
+        local = subprocess.run(["/bin/sh", str(received)], cwd=self.run_dir,
+                               capture_output=True, text=True)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertEqual(self.out.read_text().strip(), str(self.repo))
+
+    def test_submit_refuses_scheduler_arguments_that_replace_the_batch(self):
+        self.assert_init_ok()
+        for arg in ("other.sbatch", "--wrap=true", "--wra=true", "--export=HOME"):
+            with self.subTest(arg=arg), \
+                    mock.patch.object(C, "run") as submit:
+                code, _, err = self.cli("submit", str(self.run_dir),
+                                        "--sbatch-arg=" + arg)
+                self.assertEqual(code, VIOLATED, err)
+                self.assertIn("unsupported promoted --sbatch-arg", err)
+                submit.assert_not_called()
+
+
 class TestRound2Outputs(Base):
     def test_every_output_is_covered_by_provenance(self):
         results = self.tmp / "out" / "results.ckpt"
@@ -1441,8 +1557,9 @@ class TestCycle2StatIdentity(Base):
 
     def input_args(self, **identity):
         return ("--provenance-input", json.dumps({
-            "role": "dataset", "path": str(self.data), "size_bytes": BIG,
-            "sha256": sha(self.PAYLOAD), **identity,
+            "role": "dataset", "path": str(self.data),
+            "size_bytes": len(self.PAYLOAD), "sha256": sha(self.PAYLOAD),
+            **identity,
         }))
 
     def track_large_input(self):
@@ -1452,6 +1569,7 @@ class TestCycle2StatIdentity(Base):
         self.commit("track large input and a neighboring path")
 
     def test_touched_large_tracked_input_is_not_bulk_read_by_git(self):
+        self.PAYLOAD = b"a" * (3 << 20)
         self.track_large_input()
         # Git sends a stat-changed file's bytes to its clean filter if read.
         # tee is an identity filter; the marker is outside the temporary repo.
@@ -1467,7 +1585,6 @@ class TestCycle2StatIdentity(Base):
         touch()
         self.assert_init_ok(*self.input_args(), inputs=False)
         self.assertFalse(marker.exists(), "init diff read the large input")
-        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
         with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
                 mock.patch.object(C, "run", return_value=(0, "123", "")) as submit:
             code, _, err = self.cli("submit", str(self.run_dir))
@@ -1482,6 +1599,52 @@ class TestCycle2StatIdentity(Base):
         touch()
         self.assert_violated("mtime_ns")
         self.assertFalse(marker.exists(), "input stat verification read its content")
+        code, receipt = self.check("--hash-large")
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertEqual(marker.read_bytes(), self.PAYLOAD)
+
+    def test_small_committed_library_cannot_be_padded_out_of_diff(self):
+        library = self.repo / "lib" / "util.py"
+        padded = b"X = 2\n" + b"#" * BIG
+        library.write_bytes(padded)
+        self.assert_refused(self.promoted_init(
+            "--provenance-input", json.dumps({"role": "data", "path": str(library),
+                                              "size_bytes": len(padded),
+                                              "sha256": sha(padded)}), inputs=False),
+            "tracked files in")
+
+    def test_large_tracked_output_must_match_committed_size_to_skip_diff(self):
+        self.out = self.repo / "model.ckpt"
+        self.out.write_bytes(self.PAYLOAD)
+        self.commit("track a large output")
+        self.out.write_bytes(self.PAYLOAD + b"b")
+        self.assert_refused(self.promoted_init(inputs=False), "tracked files in")
+
+    def test_touched_large_tracked_output_is_not_bulk_read(self):
+        self.PAYLOAD = b"a" * (3 << 20)
+        self.out = self.repo / "model.ckpt"
+        self.out.write_bytes(self.PAYLOAD)
+        (self.repo / ".gitattributes").write_text("model.ckpt filter=readprobe\n")
+        self.commit("track and instrument large output")
+        marker = self.tmp / "git-read-output"
+        self.git("config", "filter.readprobe.clean", "tee " + shlex.quote(str(marker)))
+        st = self.out.stat()
+        os.utime(self.out, ns=(st.st_atime_ns, st.st_mtime_ns - 2 * 10 ** 9))
+        with mock.patch.object(C, "sha256_file", wraps=C.sha256_file) as hashed:
+            self.assert_init_ok(inputs=False)
+        self.assertFalse(marker.exists(), "init diff read the large output")
+        self.assertNotIn(self.out, [call.args[0] for call in hashed.call_args_list])
+        self.assertFalse(self.contract()["repo"]["dirty"])
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")):
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        self.finish(payload=self.PAYLOAD)
+        code, _, err = self.cli("digest", str(self.run_dir))
+        self.assertEqual(code, PASS, err)
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertFalse(marker.exists(), "submit, record or check diff read the output")
         code, receipt = self.check("--hash-large")
         self.assertEqual(code, PASS, receipt["reasons"])
         self.assertEqual(marker.read_bytes(), self.PAYLOAD)
@@ -1517,7 +1680,6 @@ class TestCycle2StatIdentity(Base):
         self.data.write_bytes(self.PAYLOAD + b"a")
         self.assert_violated("bytes, not the locked")
         self.data.write_bytes(self.PAYLOAD)
-        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
         with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
                 mock.patch.object(C, "run", return_value=(0, "123", "")) as run:
             code, _, err = self.cli("submit", str(self.run_dir))
