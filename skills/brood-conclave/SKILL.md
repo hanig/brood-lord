@@ -249,16 +249,20 @@ confirmed bugs before fixing; `clean` is not proof of no bugs.
 
 Run before promoting a phase's `findings.json`, starting the next phase, or writing it up:
 `conclave new <board> --brief brief.md --mode phase-audit --phase-id ID --spec PLAN.md
---repo PATH --manifest phase.json [--plan plan.json] [--verify-large-digests]`. The manifest
+--repo PATH --manifest phase.json [--plan plan.json] [--ref REF] [--verify-large-digests]`. The manifest
 (`schema_version` 1) lists `receipts` (`{run_id, path}` to promoted `verification.json` files with a
 `provenance` block) and `promoted_artifacts` (`{role, path, source_run_id?}`). `snapshot/` holds
 `spec/`, `executed_scripts/` (copied from the path that ran), `receipts/`, `artifacts/`, `repo/`
 (clean git blobs) and `provenance_index.json`. Files over 2 MiB are never copied and never hashed
 unless `--verify-large-digests` (compute nodes only): `receipt_attested` is fine, `declared_only`
 keeps the verdict `incomplete`, as do unhashed committed git blobs over 2 MiB and receipt files
-absent on this host (`MISSING_IO_FILE`). The manifest (at most 16 MiB) is always hashed. Seats answer
+absent on this host (`MISSING_IO_FILE`), as does a committed run whose `git_commit` is not the
+pinned `--ref` commit (`repo/` would show another library tree; audit each commit on its own board)
+or is absent from the clone. A declared size or digest is still checked when the other is missing.
+The manifest (at most 16 MiB) is always hashed. Seats answer
 a multi-stratum read challenge and all six checklist items with evidence citations (`path:line`,
-snapshot or JSON path, digest, or `name=count`). Deterministic hard-fails (script, git-blob, lineage, binary, count, phase-id
+snapshot or JSON path, digest, or `name=count`); every cited path, and its line range, must exist in
+the snapshot (a bare `path:line` may name the tail of a snapshot path). Deterministic hard-fails (script, git-blob, lineage, binary, count, phase-id
 mismatches) force at least `hold_rework`; seats cannot outvote them. `verdict` / `verify-verdict`
 write and recheck `phase-audit-verdict.json`: `incomplete` > `hold_rework` > `unresolved_dispute` >
 `pass`, with hard-fails and confirmed bugs listed even when `incomplete` wins.

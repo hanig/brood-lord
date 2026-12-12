@@ -382,8 +382,62 @@ class Provenance(Base):
         self.build()
         prov = self.prov()
         with mock.patch.object(os, "stat", side_effect=AssertionError("disk")):
-            again = P.evaluate(prov["manifest"], prov["receipts_data"], prov["index"], "demo-phase")
+            again = P.evaluate(prov["manifest"], prov["receipts_data"], prov["index"], "demo-phase",
+                               self.commit)
         self.assertEqual((again["hard"], again["missing"]), ([], []))
+
+    def test_run_commit_other_than_the_pinned_repo_commit_is_missing_evidence(self):
+        self.scenario()  # both receipts record commit A
+        commit_a, lib = self.commit, self.repo / "lib" / "model.py"
+        lib.write_text("def fit_0(rows):\n    return sum(rows[:1200])\n")
+        git(self.repo, "commit", "-q", "-am", "truncate")
+        commit_b = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.assertIsNone(self.new()[0])  # pins HEAD, commit B
+        self.assertIn("rows[:1200]", (self.board / "snapshot" / "repo" / "lib" / "model.py").read_text())
+        details = [x["detail"] for x in self.prov()["missing"]]
+        for run_id in ("run-a", "run-b"):
+            self.assertIn("%s: snapshot/repo is pinned at %s, which does not match the run's executed "
+                          "commit %s (pass --ref %s to audit that run's library tree)"
+                          % (run_id, commit_b, commit_a, commit_a), details)
+        self.assertEqual(self.codes(), {"MISSING_PROMOTED_PROVENANCE"})
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual((verdict["status"], verdict["repo_commit"]), ("incomplete", commit_b))
+        self.board = self.root / "b2"
+        self.assertIsNone(self.new("--ref", commit_a)[0])
+        self.assertEqual(self.codes(), set())
+        self.assertNotIn("1200", (self.board / "snapshot" / "repo" / "lib" / "model.py").read_text())
+
+    def test_commit_absent_from_this_clone_is_missing_evidence_not_a_mismatch(self):
+        absent = "0" * 40
+        self.scenario(a={"ep_git_commit": absent})
+        self.assertIsNone(self.new()[0])
+        prov = self.prov()
+        self.assertEqual(prov["hard"], [])
+        self.assertTrue(any("git_commit %s is not in this clone" % absent in x["detail"]
+                            for x in prov["missing"] if x["code"] == "MISSING_PROMOTED_PROVENANCE"))
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertNotIn("SCRIPT_GIT_BLOB_MISMATCH", [x["code"] for x in verdict["provenance_hard_fails"]])
+
+    def test_declared_size_or_digest_is_checked_when_the_other_is_missing(self):
+        for i, (name, edit, want) in enumerate((
+                ("3 MiB file, receipt 4 MiB, no sha256",
+                 lambda a, b: a["outputs"][0].update(size_bytes=4 << 20, sha256=None),
+                 [("DECLARED_ONLY_BINARY", self.ckpt)]),
+                ("small file, wrong sha256, no size_bytes",
+                 lambda a, b: a["inputs"][0].update(size_bytes=None, sha256="ab" * 32),
+                 [("MISSING_PROMOTED_PROVENANCE", self.root / "data" / "rows.tsv")]))):
+            with self.subTest(name):
+                self.board = self.root / ("b%d" % i)
+                self.scenario(edit=edit)
+                self.assertIsNone(self.new()[0])
+                prov = self.prov()
+                self.assertEqual([(x["code"], x["path"]) for x in prov["missing"]],
+                                 [(code, str(path)) for code, path in want])
+                self.assertEqual([(x["code"], x["path"]) for x in prov["hard"]],
+                                 [("BINARY_INTEGRITY_MISMATCH", str(want[0][1]))])
 
 
 class Status(Base):
@@ -429,16 +483,36 @@ class Status(Base):
         self.assertTrue(P.round0_report(self.board, self.meta())[0]["checklist_complete"])
 
     def test_citations_must_name_evidence(self):
+        index = {p: {"lines": 20} for p in ("executed_scripts/run-a/train.py", "receipts/run-a.json",
+                                            "repo/src/file.py")}
         for text in ("executed_scripts/run-a/train.py:12", "receipts/run-a.json#provenance.observed_counts.n_rows",
                      "sha256:ed183d67", "n_rows=5000", "file.py:10-20", "$.provenance.inputs", "folds: 16"):
-            self.assertTrue(P._valid_citation(text), text)
+            self.assertTrue(P._valid_citation(text, index), text)
         for text in ("x", "looks good", "ok", "PLAN.md", "sha256:xyz", "", None, 3):
-            self.assertFalse(P._valid_citation(text), text)
+            self.assertFalse(P._valid_citation(text, index), text)
         self.build()
         self.honest(checklist={i: {"status": "pass", "citations": ["x"]} for i in P.CHECKLIST})
         row = P.round0_report(self.board, self.meta())[0]
         self.assertFalse(row["checklist_complete"])
         self.assertEqual(self.verdict()["status"], "incomplete")
+
+    def test_cited_paths_must_exist_in_the_snapshot(self):
+        self.build()
+        index = audit._index(self.board)
+        for text in ("spec/PLAN.md:3", "spec/PLAN.md", "train.py:13", "scripts/train.py:1-13",
+                     "lib/model.py:2", "repo/lib", "receipts/run-a/verification.json#provenance.argv",
+                     "n_rows=1200 (executed_scripts/run-a/driver/train.py:13)."):
+            self.assertTrue(P._valid_citation(text, index), text)
+        for text in ("spec/nonexistent", "spec/PLAN.md:99", "nonexistent.py:3", "repo/lib/missing.py",
+                     "n_rows=1200 per spec/nonexistent", "receipts/run-c/verification.json#provenance"):
+            self.assertFalse(P._valid_citation(text, index), text)
+        self.honest(checklist={i: {"status": "pass", "citations": ["spec/nonexistent"]} for i in P.CHECKLIST})
+        row = P.round0_report(self.board, self.meta())[0]
+        self.assertEqual((row["checklist_complete"], set(row["checklist"].values())), (False, {"missing"}))
+        self.assertEqual(self.verdict()["status"], "incomplete")
+        self.honest(checklist={i: {"status": "pass", "citations": ["train.py:13", "spec/PLAN.md:3"]}
+                               for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
 
     def test_boundary_tampering_is_detected(self):
         self.build()

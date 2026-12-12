@@ -45,6 +45,9 @@ CITATION = re.compile(
     r"|\$\.\w|\bprovenance\.\w+\.\w"
     r"|\bsha256:[0-9a-f]{8,64}\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
     r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
+# File references inside a citation; each must resolve in the board snapshot.
+CITE_REF = re.compile(r"(?<![\w/.$-])(?P<path>[\w.-]+(?:/[\w.-]+)*)(?P<lines>:\d+(?:-\d+)?)?")
+FILE_NAME = re.compile(r"\.[A-Za-z0-9]+$")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -87,9 +90,25 @@ def _name(path):
     return name if name not in ("", ".", "..") else "file"
 
 
-def _valid_citation(text):
-    """True when text names concrete evidence (see CITATION)."""
-    return _text(text) and bool(CITATION.search(text))
+def _ref_resolves(match, index):
+    """A cited file reference names a snapshot file (and its line range when given); a bare
+    path:line may name the tail of one (repo/<path>, executed_scripts/.../<path>)."""
+    path, lines = match.group("path").rstrip("."), match.group("lines") or ""
+    names = [path] if path in index else [p for p in sorted(index) if p.endswith("/" + path)]
+    if not names and not lines and path.split("/")[0] in STRATA:  # a stratum directory
+        return any(p.startswith(path + "/") for p in index)
+    return any(not audit.location_problem(name + lines, index) for name in names)
+
+
+def _valid_citation(text, index):
+    """True when text names concrete evidence (see CITATION) and every snapshot path or
+    path:line it cites (a #json-path suffix aside) exists in index, the board's snapshot."""
+    if not (_text(text) and CITATION.search(text)):
+        return False
+    refs = [m for m in CITE_REF.finditer(text) if (
+        "/" in m.group("path") and m.group("path").split("/")[0] in STRATA) or (
+        m.group("lines") and FILE_NAME.search(m.group("path")))]
+    return all(_ref_resolves(m, index) for m in refs)
 
 
 def load_manifest(path, phase_id, spec, plan=None, verify_large=False):
@@ -161,11 +180,16 @@ def _observe(path, limit, verify_large):
 
 
 def _git_blob(repo, commit, rel, limit=MAX_COPY_BYTES, verify_large=False):
-    """{mode, size_bytes, sha256} of commit:rel, or {error}. A blob over limit is neither
+    """{mode, size_bytes, sha256} of commit:rel, {missing_commit: True} when this clone lacks
+    the commit (missing evidence, not a mismatch), or {error}. A blob over limit is neither
     loaded nor hashed (sha256 None) unless verify_large."""
     if not (isinstance(commit, str) and audit.OBJECT_ID.match(commit)) or rel.startswith("/") \
             or any(p in ("", ".", "..") for p in rel.split("/")):
         return {"error": "invalid git_commit or repo_relpath"}
+    try:
+        audit._git(repo, "cat-file", "-e", commit + "^{commit}", data=b"")
+    except AuditError:
+        return {"missing_commit": True}
     try:
         record = audit._git(repo, "ls-tree", "-z", "-l", commit, "--", rel,
                             data=b"").split(b"\0")[0]
@@ -265,7 +289,8 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
         index = {"schema_version": 1, "max_copy_bytes": limit, "verify_large_digests": verify,
                  "observed": observed, "git": git}
         prov = evaluate(manifest, {r["run_id"]: _read_json(snap / observed[r["path"]]["snapshot"])
-                                   for r in manifest["receipts"]}, index, manifest["phase_id"])
+                                   for r in manifest["receipts"]}, index, manifest["phase_id"],
+                        pin["commit"])
         index.update(binary_artifacts=prov["binaries"], provenance_hard_fails=prov["hard"],
                      missing_provenance=prov["missing"], advisory_notes=prov["notes"],
                      repo_excluded=excluded)
@@ -347,13 +372,14 @@ def provenance(board, fields):
     rels = {r["run_id"]: (index["observed"].get(r["path"]) or {}).get("snapshot")
             for r in manifest["receipts"]}
     receipts = {k: rel and _read_json(snap / rel) for k, rel in rels.items()}
-    return dict(evaluate(manifest, receipts, index, fields["phase_id"]), manifest=manifest,
+    return dict(evaluate(manifest, receipts, index, fields["phase_id"], fields["commit"]),
+                manifest=manifest,
                 index=index, receipts_data=receipts)
 
 
-def evaluate(manifest, receipts, index, phase_id):
+def evaluate(manifest, receipts, index, phase_id, repo_commit):
     """Deterministic provenance from data alone (no disk access); receipts maps run_id to the
-    parsed receipt, or None when unreadable."""
+    parsed receipt, or None when unreadable; repo_commit is the commit snapshot/repo holds."""
     observed, git = index.get("observed") or {}, index.get("git") or {}
     limit = index.get("max_copy_bytes", MAX_COPY_BYTES)
     out = {k: [] for k in ("hard", "missing", "notes", "scripts", "binaries", "artifacts",
@@ -383,7 +409,7 @@ def evaluate(manifest, receipts, index, phase_id):
         if prov.get("phase_id") != phase_id:
             flag("hard", "PHASE_ID_MISMATCH", "%s: receipt phase_id %r" % (run_id, prov.get(
                 "phase_id")), path)
-        _entrypoint(run_id, prov.get("entrypoint"), base, observed, git, flag, out)
+        _entrypoint(run_id, prov.get("entrypoint"), base, (observed, git, repo_commit), flag, out)
         _counts(run_id, prov, flag, path)
         for kind in ("inputs", "outputs"):
             entries = prov.get(kind)
@@ -409,7 +435,8 @@ def evaluate(manifest, receipts, index, phase_id):
     return out
 
 
-def _entrypoint(run_id, ep, base, observed, git, flag, out):
+def _entrypoint(run_id, ep, base, facts, flag, out):
+    observed, git, repo_commit = facts
     if not isinstance(ep, dict) or ep.get("mode") not in SCRIPT_MODES[:2] or not _text(ep.get("path")):
         return flag("missing", MISSING, "%s: entrypoint lacks a known mode and path" % run_id)
     mode, want = ep["mode"], ep.get("script_sha256")
@@ -448,13 +475,21 @@ def _entrypoint(run_id, ep, base, observed, git, flag, out):
         _text(commit) and _text(rel))
     if mode == "committed" and unpinned:
         flag("missing", MISSING, "%s: committed entrypoint lacks git_commit or repo_relpath" % run_id)
-    why = "" if mode != "committed" or unpinned else \
+    absent = mode == "committed" and not unpinned and blob.get("missing_commit") is True
+    if absent:
+        flag("missing", MISSING, "%s: git_commit %s is not in this clone; fetch it to check %s "
+             "against the executed driver" % (run_id, commit, rel), rel)
+    if mode == "committed" and not unpinned and commit != repo_commit:
+        flag("missing", MISSING, "%s: snapshot/repo is pinned at %s, which does not match the "
+             "run's executed commit %s (pass --ref %s to audit that run's library tree)"
+             % (run_id, repo_commit, commit, commit))
+    why = "" if mode != "committed" or unpinned or absent else \
         "is not a file at %s (%s)" % (commit, blob["error"]) if blob.get("error") else \
         "is a git symlink at %s" % commit if blob["mode"] == "120000" else "" \
         if not _sha(blob["sha256"]) else "git blob sha256 %s is not the executed %s" % (
             blob["sha256"], want) if _sha(want) and blob["sha256"] != want else ""
-    if mode == "committed" and not unpinned and not why and not blob.get("error") and \
-            not _sha(blob["sha256"]):
+    if mode == "committed" and not unpinned and not absent and not why and \
+            not blob.get("error") and not _sha(blob["sha256"]):
         flag("missing", MISSING, "%s: git blob %s:%s is over the copy limit and was not hashed "
              "(--verify-large-digests)" % (run_id, commit, rel), rel)
     if why:
@@ -496,10 +531,12 @@ def _io_entry(run_id, kind, entry, base, observed, limit, flag, out):
              "%s has no receipt size_bytes and sha256" % what, path)
     elif not obs.get("exists"):  # its receipt size and digest cannot be checked here
         flag("missing", ABSENT, "%s is not a regular file on this host" % what, path)
-    elif obs.get("exists") and (obs["size_bytes"], obs["sha256"] or digest) != (size, digest):
+    # whatever the receipt does declare is checked, even when the rest is missing
+    if obs.get("exists") and (_size(size) and obs["size_bytes"] != size or _sha(digest) and
+                              obs["sha256"] and obs["sha256"] != digest):
         flag("hard", "BINARY_INTEGRITY_MISMATCH", "%s on disk is %s bytes sha256 %s; receipt says "
              "%s bytes %s" % (what, obs["size_bytes"], obs["sha256"] or "(not hashed)", size,
-                              digest), path)
+                              digest if _sha(digest) else "(no sha256)"), path)
     row = {"role": entry["role"], "path": path, "size_bytes": seen,
            "sha256": obs.get("sha256") or (digest if _sha(digest) else None),
            "source_run_id": run_id if kind == "outputs" else entry.get("source_run_id"),
@@ -555,8 +592,9 @@ def seat_attachments(board):
     return [str(Path(board) / "snapshot")]
 
 
-def checklist_problems(checklist, findings):
-    """({item: stance}, errors); an unsupported item is 'missing', never 'pass'."""
+def checklist_problems(checklist, findings, index):
+    """({item: stance}, errors); an unsupported item is 'missing', never 'pass'. index is the
+    board's snapshot manifest ({path: entry}) that every cited path must exist in."""
     stances, errors = {}, []
     checklist = checklist if isinstance(checklist, dict) else {}
     named = {f.get("checklist_item") for f in findings if isinstance(f, dict)}
@@ -564,8 +602,9 @@ def checklist_problems(checklist, findings):
         entry = checklist.get(item) if isinstance(checklist.get(item), dict) else {}
         status, cites = entry.get("status"), entry.get("citations")
         why = "is missing or has no valid status" if status not in CHECK_STATUSES else \
-            "is %s without evidence citations" % status if status != "unverifiable" and not (
-                isinstance(cites, list) and cites and all(map(_valid_citation, cites))) else \
+            "is %s without evidence citations that resolve in the snapshot" % status \
+            if status != "unverifiable" and not (isinstance(cites, list) and cites and all(
+                _valid_citation(c, index) for c in cites)) else \
             "is fail but no finding names it in checklist_item" \
             if status == "fail" and item not in named else ""
         stances[item] = "missing" if why else status
@@ -598,7 +637,7 @@ def seat_round0(board, seat, index, challenges):
         row["invalid_scope_paths"])] if row["invalid_scope_paths"] else []
     row["errors"] += ["inspected_scope omits %d evidence file(s): %s" % (
         len(uncovered), ", ".join(uncovered[:5]))] if uncovered else []
-    row["checklist"], errors = checklist_problems(data.get("checklist"), data["findings"])
+    row["checklist"], errors = checklist_problems(data.get("checklist"), data["findings"], index)
     row["checklist_complete"] = not errors
     row["findings"], found = audit._findings(data["findings"], seat + ":", index, 0)
     row["errors"] += errors + found
