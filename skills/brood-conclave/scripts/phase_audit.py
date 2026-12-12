@@ -55,11 +55,7 @@ CITE_JSON_REF = re.compile(r"\.json[:#]", re.IGNORECASE)
 CITE_LEADING, CITE_CLOSING = "([{`\"'*", ")]}`\"'*"
 CITE_TRAILING = CITE_CLOSING + ",."
 CITE_PATH_LEADING = CITE_LEADING + "_"
-CITE_SNIPPET_CLOSING = "[" + re.escape(CITE_CLOSING + "_") + "]*"
-CITE_SEPARATOR = ":" + CITE_SNIPPET_CLOSING
-CITE_SNIPPET_SUFFIX = re.compile(r"(?:" + CITE_LINES.pattern + r")?" + CITE_SNIPPET_CLOSING + CITE_SEPARATOR)
-# Closing delimiters before the directory colon are peeled from the path itself.
-CITE_DIR_SEPARATOR = re.compile(CITE_SEPARATOR + r"(?=\s)")
+CITE_START = re.compile(r"(?:^|[\s;])(?=[^\s;])")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -132,8 +128,28 @@ def _cite_unwrap(text):
     return unwrapped, "_" if "_" in text[:len(text) - len(unwrapped)] else ""
 
 
-def _indexed_ref(text, paths, index, *, snippet_only=False, trailing=CITE_TRAILING):
-    """Consume an indexed path or bare path:line alias, optionally requiring a snippet prefix."""
+def _spaced_json_selector(text):
+    """Distinguish a JSON key assignment after ': ' from a quoted JSON value."""
+    parts = text.split(maxsplit=1)
+    if not parts:
+        return None
+    key = parts[0]
+    rest = parts[1] if len(parts) == 2 else ""
+    if "=" not in key and not rest.startswith("="):
+        return None
+    if text.startswith(("{", "[")):
+        try:
+            _, end = json.JSONDecoder().raw_decode(text)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if not text[end:].lstrip().startswith("="):
+                return None  # '=' inside a JSON value, not a selector assignment
+    return key, rest
+
+
+def _indexed_ref(text, paths, index, *, trailing=CITE_TRAILING):
+    """Consume an indexed path or bare path:line alias in a citation list."""
     for path in paths:
         if not text.startswith(path):
             continue
@@ -141,7 +157,7 @@ def _indexed_ref(text, paths, index, *, snippet_only=False, trailing=CITE_TRAILI
         tail = text[len(path):]
         if not tail or tail[0].isspace():
             if exact:
-                return None if snippet_only else (True, tail.lstrip())
+                return True, tail.lstrip()
             continue
         suffix, *rest = tail.split(maxsplit=1)
         remaining = rest[0] if rest else ""
@@ -149,33 +165,19 @@ def _indexed_ref(text, paths, index, *, snippet_only=False, trailing=CITE_TRAILI
         if CITE_LINES.fullmatch(token):
             if not exact and CITE_DIGEST.fullmatch(path + token):
                 continue
-            if snippet_only and not CITE_SNIPPET_SUFFIX.fullmatch(suffix):
-                return None
             return _ref_resolves(path, token, index), "" if separator else remaining
         if not exact:  # suffix aliases need an explicit line or range
             continue
         if token and token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
             continue
-        if snippet_only and (token or not CITE_SNIPPET_SUFFIX.fullmatch(suffix)):
-            return None
         if not token and not separator:  # closing punctuation on a bare path
             return True, remaining
         is_json = path.lower().endswith(".json")
         if not token:  # path: <description> or JSON path: key = value
-            parts = remaining.split(maxsplit=1)
-            key_token = parts[0] if parts else ""
-            after_key = parts[1] if len(parts) == 2 else ""
-            if not is_json or not ("=" in key_token or after_key.startswith("=")):
+            selector = _spaced_json_selector(remaining) if is_json else None
+            if selector is None:
                 return True, ""
-            if remaining.startswith(("{", "[")):
-                try:
-                    _, end = json.JSONDecoder().raw_decode(remaining)
-                except (ValueError, RecursionError):
-                    pass
-                else:
-                    if not remaining[end:].lstrip().startswith("="):
-                        return True, ""  # '=' inside a JSON value, not a selector assignment
-            remaining = after_key
+            key_token, remaining = selector
         else:
             key_token = suffix[1:]
         # Check selector syntax, not the field or value, and keep brackets in indexed keys.
@@ -190,28 +192,55 @@ def _indexed_ref(text, paths, index, *, snippet_only=False, trailing=CITE_TRAILI
     return None
 
 
+def _snippet_ref(text, paths, directories, index, italic):
+    """True/False for an explicit snippet reference; None for ordinary citation text."""
+    closing = CITE_CLOSING + italic
+    for path in paths:
+        if not text.startswith(path):
+            continue
+        tail = text[len(path):]
+        line = CITE_LINES.match(tail)
+        if line and tail[line.end():].lstrip(closing).startswith(":"):
+            lines = line[0]
+            if path in index or not CITE_DIGEST.fullmatch(path + lines):
+                return _ref_resolves(path, lines, index)
+        tail = tail.lstrip(closing)
+        if tail.startswith(":"):
+            after = tail[1:].lstrip(closing)
+            if after[:1].isspace():
+                if path not in directories and path.lower().endswith(".json") and _spaced_json_selector(after.lstrip()):
+                    return None  # still validate selector syntax and any subsequent citations
+                return True
+    return None
+
+
 def _valid_citation(text, index):
-    """Resolve cited references; text after an explicit leading snippet prefix is opaque."""
+    """Resolve references before the first explicit snippet; its quoted text is opaque."""
     if not _text(text):
         return False
-    # A bare path:line can cite any path suffix except one that names a stratum.
+    # Bare aliases may cite any path suffix except one that names a stratum.
     aliases = {path[i + 1:] for path in index for i, char in enumerate(path)
                if char == "/" and not _stratum_path(path[i + 1:])}
-    paths = sorted(set(index) | aliases, key=len, reverse=True)
-    leading = text.lstrip()
-    unwrapped = _cite_unwrap(leading)
-    # Check before splitting: a quoted source line may itself contain semicolons or colons.
-    for start, italic in dict.fromkeys(((leading, ""), unwrapped)):
-        ref = _indexed_ref(start, paths, index, snippet_only=True, trailing=CITE_TRAILING + italic)
+    path_set = set(index) | aliases
+    paths = sorted(path_set, key=len, reverse=True)
+    directories = {directory for path in index for i, char in enumerate(path) if char == "/"
+                   for directory in (path[:i], path[:i + 1]) if _stratum_path(directory)}
+    snippet_paths = sorted(path_set | directories, key=len, reverse=True)
+    evidence = False
+    # Find the snippet before splitting on semicolons; only its prefix is a citation list.
+    for boundary in CITE_START.finditer(text):
+        start = text[boundary.end():]
+        ref = _snippet_ref(start, snippet_paths, directories, index, "")
+        if ref is None:
+            unwrapped, italic = _cite_unwrap(start)
+            if unwrapped != start:
+                ref = _snippet_ref(unwrapped, snippet_paths, directories, index, italic)
         if ref is not None:
-            return ref[0]
-        if _stratum_path(start):
-            sep = CITE_DIR_SEPARATOR.search(start)
-            if sep:
-                path = start[:sep.start()].rstrip(CITE_CLOSING + italic)
-                if path not in index and _ref_resolves(path, "", index):
-                    return True
-    evidence = bool(CITATION.search(text))
+            if not ref:
+                return False
+            text, evidence = text[:boundary.end()], True
+            break
+    evidence = evidence or bool(CITATION.search(text))
     for clause in text.split(";"):
         start = remaining = clause.strip()
         while remaining:
@@ -411,7 +440,7 @@ def _run_commits(pin, git, limit, put):
         got, skipped, entries = _repo_files(pin, limit, commit, base, MAX_REPO_BYTES - used)
         used += sum(len(d) for _, d in got)
         for rel, data in got:
-            put("repo_commits", "%s/%s" % (commit[:12], rel), data, "git:" + commit)
+            put("repo_commits", "%s/%s" % (commit[:12], rel), data, "git:" + commit, repo_relpath=rel)
         out[commit] = {"dir": folder, "files": [rel for rel, _ in got], "excluded": skipped,
                        "not_at_commit": sorted(set(base) - set(entries))}
     return files, excluded, out
@@ -424,25 +453,45 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
     verify = manifest["verify_large_digests"]
     board, files, observed, git = Path(board), [], {}, {}
     contents, copied = {}, {}
-    seen_lower = set()
+    seen_lower, snapshot_dirs = set(), {}
     reserved_runs = {r["run_id"].lower() for r in manifest["receipts"]}
     snap, created = board / "snapshot", [board / "manifest.json", board / "snapshot_manifest.json"]
     if snap.exists():
         raise AuditError("%s already exists" % snap)
 
-    def put(stratum, rel, data, source):
-        rel = "%s/%s" % (stratum, rel) if stratum else rel
+    def reserve(parent, name, original):
+        candidate = parent + name
+        if candidate.casefold() in seen_lower:
+            stem, ext = os.path.splitext(name)
+            suffixed = "%s%s-%s" % (parent, stem, _sha256(os.fsencode(original))[:6])
+            candidate, i = suffixed + ext, 1
+            while candidate.casefold() in seen_lower:
+                candidate = "%s-%d%s" % (suffixed, i, ext)
+                i += 1
+        seen_lower.add(candidate.casefold())
+        return candidate
+
+    def put(stratum, rel, data, source, *, repo_relpath=None):
+        logical = "%s/%s" % (stratum, rel) if stratum else rel
+        *dirs, name = logical.split("/")
+        original, parent = "", ""
+        for part in dirs:
+            original += part + "/"
+            if original not in snapshot_dirs:
+                snapshot_dirs[original] = reserve(parent, part, original) + "/"
+            parent = snapshot_dirs[original]
+        rel = reserve(parent, name, repo_relpath or logical)
         dest = audit._on_disk(snap, rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(str(dest), "xb") as out:
             out.write(data)
         os.chmod(str(dest), 0o444)
-        seen_lower.add(rel.lower())
-        if stratum == "receipts":
-            seen_lower.add(rel.rsplit("/", 1)[0].lower())  # reserve the run folder, not just its file
-        files.append({"path": rel, "stratum": stratum, "source": source, "sha256": _sha256(data),
-                      "bytes": len(data), "lines": len(audit._split_lines(data)),
-                      "binary": b"\0" in data[:audit.BINARY_PROBE]})
+        entry = {"path": rel, "stratum": stratum, "source": source, "sha256": _sha256(data),
+                 "bytes": len(data), "lines": len(audit._split_lines(data)),
+                 "binary": b"\0" in data[:audit.BINARY_PROBE]}
+        if repo_relpath is not None:
+            entry["repo_relpath"] = repo_relpath
+        files.append(entry)
         return rel
 
     def look(path, stratum=None, rel=None, cap=None):
@@ -493,7 +542,7 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
         contents.clear()  # release source buffers before loading repo blobs
         repo_files, excluded, commits = _run_commits(pin, git, limit, put)
         for rel, data in repo_files:
-            put("repo", rel, data, "git:" + pin["commit"])
+            put("repo", rel, data, "git:" + pin["commit"], repo_relpath=rel)
         index = {"schema_version": 1, "max_copy_bytes": limit, "verify_large_digests": verify,
                  "observed": observed, "git": git, "repo_excluded": excluded,
                  "repo_commits": commits}
@@ -601,13 +650,18 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
     for folder, commit, excluded in [("repo", repo_commit, index.get("repo_excluded") or [])] + [
             (v["dir"], c, v["excluded"]) for c, v in sorted(commits.items())]:
         for x in excluded:
-            if x.get("reason") == "too_large":
-                flag("missing", MISSING, "tracked %s at %s is %s bytes, over the copy limit, and "
-                     "is not in the snapshot (narrow --focus if the runs do not use it)"
-                     % (x["path"], commit, x.get("size_bytes")), "%s/%s" % (folder, x["path"]))
-            elif x.get("reason") == "symlink":
-                flag("missing", MISSING, "tracked %s at %s is a symlink; its target contents are "
-                     "not in the snapshot" % (x["path"], commit), "%s/%s" % (folder, x["path"]))
+            reason = x.get("reason")
+            if reason == "outside_focus":
+                continue
+            if reason == "too_large":
+                why = "is %s bytes, over the copy limit, and is not in the snapshot " \
+                      "(narrow --focus if the runs do not use it)" % x.get("size_bytes")
+            elif reason == "symlink":
+                why = "is a symlink; its target contents are not in the snapshot"
+            else:
+                why = "is not in the snapshot (%s)" % reason
+            flag("missing", MISSING, "tracked %s at %s %s" % (x["path"], commit, why),
+                 "%s/%s" % (folder, x["path"]))
     for run_id, path in paths.items():
         rec = receipts.get(run_id)
         out["receipts"].append({"run_id": run_id, "path": path,

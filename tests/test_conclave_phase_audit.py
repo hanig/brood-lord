@@ -39,10 +39,10 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def git(repo, *args):
+def git(repo, *args, data=None):
     return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x.invalid",
                            "-c", "commit.gpgsign=false"] + list(args),
-                          check=True, capture_output=True).stdout
+                          input=data, check=True, capture_output=True).stdout
 
 
 def run(argv):
@@ -154,6 +154,15 @@ class Base(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", message)
         return git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+    def commit_index(self, entries):
+        """Write a commit without checking it out, even if this filesystem can't represent it."""
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(self.root / "alternate-index")}):
+            git(self.repo, "read-tree", self.commit)
+            for mode, oid, path in entries:
+                git(self.repo, "update-index", "--add", "--cacheinfo", "%s,%s,%s" % (mode, oid, path))
+            tree = git(self.repo, "write-tree").decode().strip()
+            return git(self.repo, "commit-tree", tree, "-p", self.commit, "-m", "index fixture").decode().strip()
 
     def prov(self):
         return P.provenance(self.board, self.meta()["audit"])
@@ -288,6 +297,30 @@ class Board(Base):
         verdict = self.verdict()
         self.assertEqual(verdict["status"], "pass")
         self.assertEqual([s["run_id"] for s in verdict["pinned_scripts"]], ["run-a", "RUN-A"])
+
+    def test_case_distinct_git_paths_are_snapshotted_at_pinned_and_run_commits(self):
+        files = {"lib/Model.py": b"def fit_upper(): pass\n",
+                 "lib/model.py": b"def fit_0(rows): return sum(rows)\n",
+                 "Tree/leaf.py": b"leaf = 1\n", "tree": b"tree = 1\n"}
+        entries = [("100644", git(self.repo, "hash-object", "-w", "--stdin", data=data).decode().strip(), rel)
+                   for rel, data in files.items()]
+        base, self.commit = self.commit, self.commit_index(entries)
+        self.scenario()
+        for ref, folder in ((self.commit, "repo"), (base, "repo_commits/" + self.commit[:12])):
+            with self.subTest(stratum=folder):
+                self.board = self.root / ("board-" + ref[:12])
+                code, out = self.new("--ref", ref)
+                self.assertIsNone(code, out)
+                snap, manifest = self.board / "snapshot", audit._index(self.board)
+                for original, path in (("lib/Model.py", "lib/Model.py"),
+                        ("lib/model.py", "lib/model-" + sha(b"lib/model.py")[:6] + ".py"),
+                        ("Tree/leaf.py", "Tree/leaf.py"), ("tree", "tree-" + sha(b"tree")[:6])):
+                    rel = folder + "/" + path
+                    self.assertEqual(manifest[rel]["repo_relpath"], original)
+                    self.assertEqual(manifest[rel]["source"], "git:" + self.commit)
+                    self.assertEqual((snap / rel).read_bytes(), files[original])
+                self.honest()
+                self.assertEqual(self.verdict()["status"], "pass")
 
     def test_observe_returns_unreadable_fact_on_read_error(self):
         for limit, target in ((LARGE, "open"), (LARGE - 1, "hash_large")):
@@ -687,6 +720,33 @@ class Provenance(Base):
                          [{"path": rel, "reason": "symlink", "target": target}])
         self.assertFalse(os.path.lexists(self.board / "snapshot" / "repo" / rel))
 
+    def test_tracked_binary_and_submodule_are_missing_evidence(self):
+        native, submodule = "lib/native.so", "vendor/library"
+        binary_oid = git(self.repo, "hash-object", "-w", "--stdin", data=b"native\0binary").decode().strip()
+        base = self.commit
+        self.commit = self.commit_index([("100644", binary_oid, native), ("160000", base, submodule)])
+        self.scenario()
+        skipped = [{"path": submodule, "reason": "git_submodule"}, {"path": native, "reason": "binary_file"}]
+        for ref, folder in ((self.commit, "repo"), (base, "repo_commits/" + self.commit[:12])):
+            with self.subTest(stratum=folder):
+                self.board = self.root / ("board-" + ref[:12])
+                self.assertIsNone(self.new("--ref", ref)[0])
+                self.honest()
+                verdict = self.verdict()
+                self.assertEqual(verdict["status"], "incomplete")
+                self.assertTrue(verdict["ratification"]["unanimous"])
+                self.assertEqual(verdict["provenance_hard_fails"], [])
+                self.assertEqual({(x["code"], x["path"]) for x in verdict["missing_provenance"]},
+                                 {("MISSING_PROMOTED_PROVENANCE", folder + "/" + p) for p in (native, submodule)})
+                index = self.prov()["index"]
+                excluded = (index["repo_excluded"] if folder == "repo"
+                            else index["repo_commits"][self.commit]["excluded"])
+                self.assertCountEqual(excluded, skipped)
+        self.board = self.root / "focused-board"
+        self.assertIsNone(self.new("--ref", self.commit, "--focus", "lib/model.py")[0])
+        self.honest()
+        self.assertEqual(self.verdict()["status"], "pass")
+
     def test_tracked_file_over_the_copy_limit_is_missing_evidence(self):
         huge = "x = 1\n" * (P.MAX_COPY_BYTES // 6 + 1)
         commit_a = self.commit = self.commit_repo({"lib/huge.py": huge}, "huge")
@@ -926,6 +986,30 @@ class Status(Base):
         self.honest(checklist={i: {"status": "pass", "citations": [citation]} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
+    def test_prose_prefixed_snippet_keeps_semicolons_in_the_cited_source(self):
+        source = "a = 1; b = values[2:6]"
+        self.commit = self.commit_repo({"scripts/train.py": TRAIN.replace("rows = load_rows()", source)},
+                                       "add semicolon to cited driver line")
+        self.build()
+        full_path = "executed_scripts/run-a/driver/train.py"
+        examples = ("see " + full_path + ":13: " + source,
+                    "see `train.py:12-13:` " + source,
+                    "spec/PLAN.md:3; see " + full_path + ":13:" + source,
+                    "see " + full_path + ": " + source,
+                    "see train.py: " + source,
+                    "see `repo/lib/`: " + source)
+        index = audit._index(self.board)
+        for citation in examples:
+            with self.subTest(citation=citation):
+                self.assertTrue(P._valid_citation(citation, index))
+        for prefix in ("see repo/missing.py:1; ", "see " + full_path + ":14: ",
+                       "receipts/run-a/verification.json:-invalid=1; "):
+            with self.subTest(prefix=prefix):
+                self.assertFalse(P._valid_citation(prefix + examples[0], index))
+        self.assertFalse(P._valid_citation("see repo/missing/train.py:13: " + source, index))
+        self.honest(checklist={i: {"status": "pass", "citations": list(examples)} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
     def test_unindexed_extensionless_file_line_is_not_a_count(self):
         self.build()
         index = audit._index(self.board)
@@ -965,7 +1049,7 @@ class Status(Base):
         self.honest(checklist={i: {"status": "pass", "citations": [citations[0]]} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
-    def test_file_level_snippets_consume_their_clause(self):
+    def test_file_level_snippets_consume_the_remaining_text(self):
         self.build()
         index = audit._index(self.board)
         examples = ('artifacts/runs/run-b/01-findings.json: {"auc":1}',
@@ -976,7 +1060,8 @@ class Status(Base):
             for prefix in ("spec/PLAN.md:3; ", "see "):
                 with self.subTest(prefix=prefix, snippet=snippet):
                     self.assertTrue(P._valid_citation(prefix + snippet, index))
-                    self.assertFalse(P._valid_citation(prefix + snippet + "; repo/missing.py:1", index))
+                    self.assertTrue(P._valid_citation(prefix + snippet + "; repo/missing.py:1", index))
+                    self.assertFalse(P._valid_citation("repo/missing.py:1; " + prefix + snippet, index))
         for selector in ("-invalid=1", " -invalid=1"):
             path = "artifacts/runs/run-b/01-findings.json:"
             self.assertFalse(P._valid_citation(path + selector, index))
@@ -1007,7 +1092,7 @@ class Status(Base):
         self.honest(checklist={i: {"status": "pass", "citations": list(citations)} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
-    def test_line_snippet_does_not_parse_references_inside_its_clause(self):
+    def test_line_snippet_does_not_parse_references_in_remaining_text(self):
         self.build()
         index = audit._index(self.board)
         for text in ("executed_scripts/run-a/driver/train.py:13: rows = load_rows()[:5000]",
@@ -1015,7 +1100,8 @@ class Status(Base):
             with self.subTest(text=text):
                 self.assertTrue(P._valid_citation(text, index))
                 self.assertTrue(P._valid_citation(text + "; repo/missing.py:1", index))
-                self.assertFalse(P._valid_citation("spec/PLAN.md:3; " + text + "; repo/missing.py:1", index))
+                self.assertTrue(P._valid_citation("spec/PLAN.md:3; " + text + "; repo/missing.py:1", index))
+                self.assertFalse(P._valid_citation("spec/PLAN.md:99; " + text, index))
         self.assertFalse(P._valid_citation("train.py:13 repo/missing.py:1", index))
         self.assertFalse(P._valid_citation("train.py:14: rows = load_rows()[:5000]", index))
 
@@ -1028,18 +1114,20 @@ class Status(Base):
             with self.subTest(key=key):
                 self.assertTrue(P._valid_citation(path + key, index))
         self.assertFalse(P._valid_citation(path + "`-invalid` = 1", index))
+        self.assertFalse(P._valid_citation(path + "n_rows = 5000; repo/missing.py:1", index))
 
-    def test_stratum_directory_colon_introduces_description_at_clause_start(self):
+    def test_stratum_directory_colon_introduces_opaque_description(self):
         self.build()
         index = audit._index(self.board)
         for text in ("repo/: approved library", "repo/lib/: helper modules", "repo/lib: helper modules",
                      "repo/lib/: source signature repo/missing.py:1", "see repo/lib/: helper modules",
-                     "repo/lib/: helper modules; repo/missing.py:1"):
+                     "spec/PLAN.md:3; repo/lib/: helper modules; repo/missing.py:1",
+                     "see repo/lib/: repo/missing.py:1"):
             with self.subTest(text=text):
                 self.assertTrue(P._valid_citation(text, index))
         for text in ("repo/missing/: helper modules", "repo/lib/:: extra colon",
-                     "spec/PLAN.md:3; repo/lib/: helper modules; repo/missing.py:1",
-                     "see repo/lib/: repo/missing.py:1"):
+                     "repo/missing.py:1; repo/lib/: helper modules",
+                     "see repo/lib/:1: directory cannot cite a line"):
             with self.subTest(text=text):
                 self.assertFalse(P._valid_citation(text, index))
 
