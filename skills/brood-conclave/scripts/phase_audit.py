@@ -45,12 +45,12 @@ CITE_DIGEST = re.compile(r"sha256:[0-9a-f]{8,64}")
 CITATION = re.compile(r"\$\.\w|\bprovenance\.\w+\.\w|\b" + CITE_DIGEST.pattern +
                       r"\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
                       r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
-# Match a whole token, not fragments of filenames such as foo+bar.py. A bare path:line
-# is a file reference whatever its extension; "auc:0.81" is a count, not a line.
-CITE_REF = re.compile(r"(?P<path>.+?)(?P<lines>:\d+(?:-\d+)?)")
-CITE_JSON = re.compile(r"(?P<path>.+?\.json)(?:#|:(?=\$\.|provenance\.))"
-                       r"\$?[\w.\[\]'\"-]+", re.IGNORECASE)
-LETTER = re.compile(r"[A-Za-z]")
+# A bare path:line is a file reference whatever its extension; "auc:0.81" is a count.
+CITE_LINES = re.compile(r":\d+(?:-\d+)?")
+CITE_REF = re.compile(r"(?P<path>.+?)(?P<lines>" + CITE_LINES.pattern + r")")
+CITE_JSON_KEY = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$\[\]-]*")
+CITE_JSON_REF = re.compile(r"\.json[:#]", re.IGNORECASE)
+CITE_LEADING, CITE_TRAILING = "([{`\"'*", ")]}`\"'*,."
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -109,28 +109,68 @@ def _ref_resolves(path, lines, index):
     return any(not audit.location_problem(name + lines, index) for name in names)
 
 
+def _indexed_ref(text, paths, index):
+    """Consume an exact indexed path and its selector; None means no path prefix matched."""
+    for path in paths:
+        if not text.startswith(path):
+            continue
+        tail = text[len(path):]
+        if not tail or tail[0].isspace():
+            return True, tail.lstrip()
+        suffix, *rest = tail.split(maxsplit=1)
+        remaining = rest[0] if rest else ""
+        token = suffix.rstrip(CITE_TRAILING)
+        if not token:  # closing punctuation on a bare path
+            return True, remaining
+        if token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
+            continue
+        if CITE_LINES.fullmatch(token):
+            return not audit.location_problem(path + token, index), remaining
+        # Check selector syntax, not the field or value, and keep brackets in indexed keys.
+        key, sep, value = suffix[1:].partition("=")
+        valid = path.lower().endswith(".json") and CITE_JSON_KEY.fullmatch(
+            key.rstrip(CITE_TRAILING.replace("]", ""))) is not None
+        if valid and (sep or remaining.startswith("=")) and not value:
+            # Skip a separate value token even if it looks like a path (e.g. key = tag:1).
+            parts = (remaining if sep else remaining[1:]).split(maxsplit=1)
+            remaining = parts[1] if len(parts) == 2 else ""
+        return valid, remaining
+    return None
+
+
 def _valid_citation(text, index):
     """Require concrete evidence and resolve every cited file or directory in the snapshot."""
     if not _text(text):
         return False
     evidence = bool(CITATION.search(text))
-    for word in text.split():
-        raw = word.lstrip("([{`\"'*")
-        token = raw.rstrip(")]}`\"'*,.")
-        match = CITE_REF.fullmatch(token)
-        path, lines = (match["path"], match["lines"]) if match else (token, "")
-        if _stratum_path(raw):
-            # Try the literal name first, then allow surrounding prose punctuation and JSON paths.
-            selector = CITE_JSON.fullmatch(token)
-            if not (raw in index or (selector and selector["path"] in index)
-                    or _ref_resolves(path, lines, index)):
+    paths = sorted(index, key=len, reverse=True)
+    for clause in text.split(";"):
+        remaining = clause.strip()
+        while remaining:
+            # Resolve a complete indexed name before splitting on spaces for prose or aliases.
+            unwrapped = remaining.lstrip(CITE_LEADING)
+            exact = _indexed_ref(remaining, paths, index)
+            if exact is None and unwrapped != remaining:
+                exact = _indexed_ref(unwrapped, paths, index)
+            if exact is not None:
+                valid, remaining = exact
+                if not valid:
+                    return False
+                evidence = True
+                continue
+            word, *rest = remaining.split(maxsplit=1)
+            remaining = rest[0] if rest else ""
+            raw = word.lstrip(CITE_LEADING)
+            token = raw.rstrip(CITE_TRAILING)
+            match = CITE_REF.fullmatch(token)
+            path, lines = (match["path"], match["lines"]) if match else (token, "")
+            bare_line = match and not (path.startswith("$.") or CITE_DIGEST.fullmatch(token))
+            if _stratum_path(raw) or bare_line:
+                if not _ref_resolves(path, lines, index):
+                    return False
+                evidence = True
+            elif CITE_JSON_REF.search(token):  # a selector cannot name a missing JSON file
                 return False
-            evidence = True
-        elif match and LETTER.search(path) and not (path.startswith("$.") or
-                                                     CITE_DIGEST.fullmatch(token)):
-            if not _ref_resolves(path, lines, index):
-                return False
-            evidence = True
     return evidence
 
 
@@ -529,10 +569,12 @@ def _entrypoint(run_id, ep, base, facts, flag, out):
             continue
         path = os.path.join(base, ep[pkey]) if _text(ep.get(pkey)) else None
         obs, digest = observed.get(path) or {}, ep.get(skey)
-        if not obs.get("sha256") or (kind == "wrapper" and not _sha(digest)):
-            flag("missing", MISSING, "%s: executed %s is unreadable here, over the copy limit or "
-                 "has no sha256" % (run_id, kind), path)
-        elif _sha(digest) and obs["sha256"] != digest:
+        if not obs.get("snapshot") or not obs.get("sha256"):
+            flag("missing", MISSING, "%s: executed %s is not in the snapshot or has no verified "
+                 "sha256 (unreadable here or over the copy limit)" % (run_id, kind), path)
+        elif kind == "wrapper" and not _sha(digest):
+            flag("missing", MISSING, "%s: executed wrapper has no receipt sha256" % run_id, path)
+        if _sha(digest) and obs.get("sha256") and obs["sha256"] != digest:
             flag("hard", "EXECUTED_SCRIPT_SHA_MISMATCH", "%s: executed %s on disk has sha256 %s, "
                  "receipt says %s" % (run_id, kind, obs["sha256"], digest), path)
         if kind == "driver" and _text(ep.get("realpath")) and obs.get("realpath") not in (
@@ -571,8 +613,13 @@ def _entrypoint(run_id, ep, base, facts, flag, out):
              "(--verify-large-digests)" % (run_id, commit, rel), rel)
     if why:
         flag("hard", "SCRIPT_GIT_BLOB_MISMATCH", "%s: %s %s" % (run_id, rel, why), rel)
-    if mode == "committed" and ep.get("repo_clean_tracked") is False:
-        flag("hard", "DIRTY_REPO_PROVENANCE", "%s: run recorded a dirty tracked tree" % run_id)
+    if mode == "committed":
+        clean = ep.get("repo_clean_tracked")
+        if clean is False:
+            flag("hard", "DIRTY_REPO_PROVENANCE", "%s: run recorded a dirty tracked tree" % run_id)
+        elif clean is not True:
+            flag("missing", MISSING, "%s: committed receipt lacks a boolean repo_clean_tracked "
+                 "attestation" % run_id)
 
 
 def _counts(run_id, prov, flag, path):

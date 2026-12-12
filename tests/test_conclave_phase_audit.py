@@ -407,6 +407,60 @@ class Provenance(Base):
         self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
                          [("MISSING_IO_FILE", str(self.root / "data" / "rows.tsv"))])
 
+    def assert_large_script_is_missing(self, kind):
+        path = self.runs["run-a"] / (kind + ".py")
+        path.write_text("# synthetic script\n" + "# padding\n" * (P.MAX_COPY_BYTES // 10 + 1))
+        digest = sha(path.read_bytes())
+        if kind == "driver":
+            entrypoint = {"ep_mode": "legacy_pinned", "ep_path": str(path),
+                          "ep_realpath": str(path), "ep_script_sha256": digest,
+                          "ep_legacy_pin_reason": "original untracked driver"}
+        else:
+            entrypoint = {"ep_wrapper_path": str(path), "ep_wrapper_sha256": digest}
+        self.build("--verify-large-digests", a=entrypoint)
+        self.assertFalse((self.board / "snapshot/executed_scripts/run-a" / kind / path.name).exists())
+        self.assertEqual(self.prov()["index"]["observed"][str(path)]["sha256"], digest)
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual(verdict["provenance_hard_fails"], [])
+        self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
+                         [("MISSING_PROMOTED_PROVENANCE", str(path))])
+
+    def test_large_legacy_driver_is_missing_even_with_verified_digest(self):
+        self.assert_large_script_is_missing("driver")
+
+    def test_large_wrapper_is_missing_even_with_verified_digest(self):
+        self.assert_large_script_is_missing("wrapper")
+
+    def test_large_wrapper_can_be_both_missing_and_mismatched(self):
+        path = self.runs["run-a"] / "wrapper.py"
+        path.write_bytes(b"#" * (P.MAX_COPY_BYTES + 1))
+        self.build("--verify-large-digests",
+                   a={"ep_wrapper_path": str(path), "ep_wrapper_sha256": "ab" * 32})
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual([x["code"] for x in verdict["missing_provenance"]],
+                         ["MISSING_PROMOTED_PROVENANCE"])
+        self.assertEqual([x["code"] for x in verdict["provenance_hard_fails"]],
+                         ["EXECUTED_SCRIPT_SHA_MISMATCH"])
+
+    def test_committed_run_needs_boolean_clean_tracked_attestation(self):
+        for i, value in enumerate((None, "true", 1, "omitted")):
+            with self.subTest(value=value):
+                self.board = self.root / ("b%d" % i)
+                if value == "omitted":
+                    self.build(edit=lambda a, b: a["entrypoint"].pop("repo_clean_tracked"))
+                else:
+                    self.build(a={"ep_repo_clean_tracked": value})
+                self.honest()
+                verdict = self.verdict()
+                self.assertEqual(verdict["status"], "incomplete")
+                self.assertEqual(verdict["provenance_hard_fails"], [])
+                self.assertEqual([x["code"] for x in verdict["missing_provenance"]],
+                                 ["MISSING_PROMOTED_PROVENANCE"])
+
     def test_large_committed_blob_is_not_loaded_without_verify_large(self):
         big = self.repo / "scripts" / "big.py"
         big.write_text("x = 1\n" * (P.MAX_COPY_BYTES // 6 + 1))
@@ -433,9 +487,10 @@ class Provenance(Base):
         self.assertNotIn("SCRIPT_GIT_BLOB_MISMATCH", self.codes())
         self.board = self.root / "b2"
         self.assertIsNone(self.new("--verify-large-digests")[0])
-        # the driver blob now checks out, but the tracked file is still not in snapshot/repo
+        # The driver blob now checks out, but neither copy is in the snapshot.
         self.assertEqual({(x["code"], x["path"]) for x in self.prov()["hard"] + self.prov()["missing"]},
-                         {("MISSING_PROMOTED_PROVENANCE", "repo/scripts/big.py")})
+                         {("MISSING_PROMOTED_PROVENANCE", "repo/scripts/big.py"),
+                          ("MISSING_PROMOTED_PROVENANCE", str(big))})
 
     def test_evaluate_reads_no_disk(self):
         self.build()
@@ -637,14 +692,59 @@ class Status(Base):
                                for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
 
-    def test_bare_path_line_needs_no_extension_but_must_resolve(self):
-        self.commit = self.commit_repo({"Makefile": "all:\n\tpython3 scripts/train.py\n"}, "make")
+    def test_citation_resolves_spec_filename_containing_spaces(self):
+        spec = self.phase / "phase plan.md"
+        spec.write_text("# approved spec\nphase design\n")
+        self.scenario()
+        code, out = self.new(spec=spec)
+        self.assertIsNone(code, out)
+        index = audit._index(self.board)
+        index["spec/phase"] = {"lines": 1}  # a shorter indexed prefix must not win
+        for text in ("spec/phase plan.md:1", "spec/phase plan.md", "see `spec/phase plan.md:1-2`."):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("spec/phase plan.md:3", "spec/phase plan.md.backup:1"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={i: {"status": "pass", "citations": ["spec/phase plan.md:1"]}
+                               for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_json_selectors_and_semicolon_joined_citations(self):
         self.build()
         index = audit._index(self.board)
-        for text in ("Makefile:1", "Makefile:1-2", "repo/Makefile:2", "auc:0.81", "folds: 16"):
-            self.assertTrue(P._valid_citation(text, index), text)
-        for text in ("x:1", "Makefile:9", "Rakefile:1", "see x:1 and Makefile:1"):
-            self.assertFalse(P._valid_citation(text, index), text)
+        valid = ("artifacts/runs/run-b/01-findings.json:auc = 1",
+                 "receipts/run-a/verification.json:state = SCIENTIFIC_PASS",
+                 "receipts/run-a/verification.json:provenance.observed_counts.n_rows=1200",
+                 "receipts/run-a/verification.json#$.provenance.argv[0]",
+                 "provenance_index.json:binary_artifacts[0].size_bytes = 3145728",
+                 "spec/PLAN.md:3; executed_scripts/run-a/driver/train.py:13")
+        for text in valid:
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("spec/PLAN.md:3; executed_scripts/run-a/driver/train.py:99",
+                     "spec/PLAN.md:3; repo/nonexistent",
+                     "spec/PLAN.md:state = 1",
+                     "receipts/run-a/verification.json:-invalid=1",
+                     "receipts/run-a/nonexistent.json:state = SCIENTIFIC_PASS",
+                     "nonexistent.json:auc = 1"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={item: {"status": "pass", "citations": [citation]}
+                               for item, citation in zip(P.CHECKLIST, valid)})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_bare_path_line_needs_no_extension_but_must_resolve(self):
+        self.commit = self.commit_repo({"Makefile": "all:\n\tpython3 scripts/train.py\n",
+                                        "123": "numeric filename\n"}, "bare filenames")
+        self.build()
+        index = audit._index(self.board)
+        for text in ("Makefile:1", "Makefile:1-2", "repo/Makefile:2", "auc:0.81", "folds: 16", "123:1"):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("x:1", "Makefile:9", "Rakefile:1", "see x:1 and Makefile:1", "123:2", "456:1"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
         self.honest(checklist={i: {"status": "pass", "citations": ["Makefile:1"]} for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
         self.honest(checklist={i: {"status": "pass", "citations": ["x:1"]} for i in P.CHECKLIST})
