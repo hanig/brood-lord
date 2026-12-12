@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Offline phase verdict and waiver gate (stdlib, Python 3.9+).
+
+Mirrors brood-conclave's v1 schema without importing it. A valid pass must
+also be content-fresh: live pins, not current HEAD, decide freshness. An
+owner waiver renders WAIVED, never PASS; large binaries default to size-only.
+"""
+import datetime as _dt
+import hashlib
+import os
+import re
+import stat
+import subprocess
+
+import completion_audit as CA
+
+SCHEMA_VERSION = 1
+WAIVER_SCHEMA_VERSION = 1
+MODE = "phase-audit"
+MIN_SEATS = 4
+SMALL_LIMIT = 2 << 20
+MANIFEST_LIMIT = 16 << 20
+STATUSES = ("incomplete", "hold_rework", "unresolved_dispute", "pass")
+CHECKLIST = ("driver_wiring", "no_hardcoded_outputs", "design_and_counts",
+             "provenance_and_caches", "comparator_and_leakage",
+             "result_reconciliation")
+STANCE_KEYS = ("pass", "fail", "unverifiable", "missing")
+DIGEST_SOURCES = ("reverified", "receipt_attested", "declared_only")
+SCRIPT_MODES = ("committed", "legacy_pinned", "wrapper")
+DECLARED_ONLY = "DECLARED_ONLY_BINARY"
+MISSING_CODES = ("MISSING_PROMOTED_PROVENANCE", DECLARED_ONLY,
+                 "MISSING_IO_FILE")
+HOLD_CODES = ("EXECUTED_SCRIPT_SHA_MISMATCH", "SCRIPT_GIT_BLOB_MISMATCH",
+              "DIRTY_REPO_PROVENANCE", "INVALID_LEGACY_PIN",
+              "UNBACKED_PROMOTED_ARTIFACT", "BROKEN_RUN_LINEAGE",
+              "BINARY_INTEGRITY_MISMATCH", "COUNT_BOUND_VIOLATION",
+              "PHASE_ID_MISMATCH")
+SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
+ROWS = {
+    "pinned_specs": ("role", "path", "sha256"),
+    "pinned_receipts": ("run_id", "path", "sha256"),
+    "pinned_scripts": ("run_id", "mode", "path", "repo_relpath", "git_commit",
+                       "sha256", "digest_source"),
+    "pinned_artifacts": ("role", "path", "sha256", "source_run_id"),
+    "pinned_binary_artifacts": ("role", "path", "size_bytes", "sha256",
+                                "source_run_id", "digest_source"),
+    "provenance_hard_fails": ("code", "detail", "path"),
+    "missing_provenance": ("code", "detail", "path"),
+}
+SMALL_ROWS = ("pinned_specs", "pinned_receipts", "pinned_artifacts",
+              "pinned_scripts")
+SEAT_TYPES = (("read_challenge_passed", bool), ("model", str),
+              ("harness", str), ("inspected_files_count", int),
+              ("invalid_scope_paths", list), ("checklist_complete", bool))
+BUG_LISTS = ("confirmed_bugs", "disputed_bugs", "dismissed_bugs")
+WAIVE_ALL = ("*", "all")
+WAIVER_KEYS = {"schema_version", "phase_id", "approver", "reason", "date",
+               "scoped_artifact_hashes"}
+CHUNK = 1 << 20
+_text, _count = CA._text, CA._count
+
+
+def _sha(value):
+    return isinstance(value, str) and bool(CA.SHA256_HEX.fullmatch(value))
+
+
+def _row_ok(key, row):
+    """Validate a pin or provenance finding from the producer."""
+    if not isinstance(row, dict) or not set(ROWS[key]) <= set(row):
+        return False
+    if key in ("provenance_hard_fails", "missing_provenance"):
+        codes = HOLD_CODES if key == "provenance_hard_fails" else MISSING_CODES
+        return (row["code"] in codes and _text(row["detail"])
+                and (row["path"] is None or _text(row["path"])))
+    for field in ("role", "run_id", "path", "source_run_id", "repo_relpath"):
+        if field not in ROWS[key]:
+            continue
+        nullable = field in ("source_run_id", "repo_relpath") or (
+            field == "path" and row.get("mode") == "wrapper")
+        if not (_text(row[field]) and "\0" not in row[field] or nullable and row[field] is None):
+            return False
+    if key == "pinned_scripts":
+        oid = row["git_commit"]
+        if row["mode"] not in SCRIPT_MODES or not (
+                oid is None or isinstance(oid, str) and CA.OBJECT_ID.fullmatch(oid)):
+            return False
+    if "digest_source" in ROWS[key] and row["digest_source"] not in DIGEST_SOURCES:
+        return False
+    if key == "pinned_binary_artifacts" and not (
+            row["size_bytes"] is None or _count(row["size_bytes"])):
+        return False
+    return _sha(row["sha256"]) or row["sha256"] is None and (
+        key not in ("pinned_specs", "pinned_binary_artifacts")
+        or row.get("digest_source") == "declared_only")
+
+
+def validate_verdict(verdict):
+    """Errors in a phase-audit-verdict.json object (empty list: valid)."""
+    if not isinstance(verdict, dict):
+        return ["verdict is not an object"]
+    v = verdict
+    if type(v.get("schema_version")) is not int or v["schema_version"] != SCHEMA_VERSION:
+        return ["schema_version must be %d, found %r"
+                % (SCHEMA_VERSION, v.get("schema_version"))]
+    ok = {k: isinstance(v.get(k), list) and all(_row_ok(k, r) for r in v[k])
+          for k in ROWS}
+    rows = {k: v[k] if ok[k] else [] for k in ROWS}
+    seats = v.get("seats") if isinstance(v.get("seats"), list) else None
+    good = [r for r in seats or () if isinstance(r, dict) and _text(r.get("seat"))
+            and r.get("status") in CA.SEAT_STATUSES
+            and all(isinstance(r.get(k), t) and not (
+                t is int and isinstance(r.get(k), bool)) for k, t in SEAT_TYPES)
+            and _count(r["inspected_files_count"])
+            and all(_text(p) for p in r["invalid_scope_paths"])]
+    names = [r["seat"] for r in good]
+    bugs = {k: v.get(k) for k in BUG_LISTS}
+    rat = v.get("ratification") if isinstance(v.get("ratification"), dict) else {}
+    votes = rat.get("votes")
+    rat_ok = (isinstance(rat.get("unanimous"), bool) and isinstance(votes, dict)
+              and "pass_number" in rat
+              and (rat["pass_number"] is None or _count(rat["pass_number"]))
+              and all(_text(s) and _text(vote) for s, vote in votes.items()))
+    unanimous = rat_ok and rat["unanimous"]
+    q = v.get("quorum") if isinstance(v.get("quorum"), dict) else {}
+    answered = sum(1 for r in good if r["status"] == "answered")
+    q_ok = (_count(q.get("required_seats")) and _count(q.get("answered_seats"))
+            and q["required_seats"] >= MIN_SEATS
+            and q["answered_seats"] == answered
+            and q.get("met") is (q["answered_seats"] >= q["required_seats"]))
+    stances = v.get("checklist_summary")
+    sum_ok = isinstance(stances, dict) and set(stances) == set(CHECKLIST) and all(
+        isinstance(s, dict) and set(s) == set(STANCE_KEYS) and all(
+            isinstance(x, list) and all(_text(n) for n in x)
+            for x in s.values()) for s in stances.values())
+    status, reasons = v.get("status"), v.get("status_reasons")
+    coverage_ok = sum_ok and all(
+        sorted(n for group in s.values() for n in group) == sorted(names)
+        for s in stances.values())
+    declared = [b["path"] for b in rows["pinned_binary_artifacts"]
+                if b["digest_source"] == "declared_only"]
+    specs = {r["role"]: r["sha256"] for r in rows["pinned_specs"]}
+    gaps = (bool(v.get("missing_provenance")) or bool(declared) or not unanimous
+            or rat.get("pass_number") is None
+            or v.get("snapshot_verified") is not True or not q.get("met")
+            or len(names) < MIN_SEATS or any(
+                r["status"] != "answered" or not r["read_challenge_passed"]
+                or not r["checklist_complete"] or not r["inspected_files_count"]
+                or r["invalid_scope_paths"]
+                for r in good)
+            or (sum_ok and any(s["unverifiable"] or s["missing"]
+                               for s in stances.values())))
+    holds = bool(v.get("provenance_hard_fails")) or bool(bugs["confirmed_bugs"])
+    checks = [(ok[k], "%s rows are malformed" % k) for k in ROWS] + [
+        (v.get("mode") == MODE, "mode must be %s" % MODE),
+        (isinstance(v.get("phase_id"), str) and bool(SLUG.fullmatch(v["phase_id"])),
+         "phase_id is not a slug"),
+        (status in STATUSES, "status must be one of %s" % ", ".join(STATUSES)),
+        (isinstance(reasons, list) and bool(reasons)
+         and all(_text(r) for r in reasons),
+         "status_reasons must be a non-empty list of strings"),
+        (_text(v.get("board_id")), "board_id is missing"),
+        (isinstance(v.get("generated_at"), str)
+         and bool(STAMP.fullmatch(v["generated_at"])),
+         "generated_at must be a UTC timestamp YYYY-MM-DDTHH:MM:SSZ"),
+        (isinstance(v.get("repo_commit"), str)
+         and bool(CA.OBJECT_ID.fullmatch(v["repo_commit"])),
+         "repo_commit must be a full lowercase hex object id"),
+        (_sha(v.get("spec_sha256")) and _sha(v.get("snapshot_manifest_sha256"))
+         and (v.get("plan_sha256") is None or _sha(v["plan_sha256"])),
+         "spec, plan or snapshot manifest sha256 is invalid"),
+        ("plan_sha256" in v and specs.get("spec") == v.get("spec_sha256")
+         and specs.get("plan") == v.get("plan_sha256")
+         and len(specs) == len(rows["pinned_specs"]),
+         "spec_sha256 and plan_sha256 must equal their pinned_specs rows"),
+        (isinstance(v.get("snapshot_verified"), bool),
+         "snapshot_verified must be a boolean"),
+        (bool(rows["pinned_specs"]) and bool(rows["pinned_receipts"]),
+         "pinned specs and receipts are empty"),
+        (status == "incomplete" or all(r["mode"] != "committed" or (
+            isinstance(r["git_commit"], str)
+            and CA.OBJECT_ID.fullmatch(r["git_commit"])
+            and _text(r["repo_relpath"])) for r in rows["pinned_scripts"]),
+         "a committed script needs a full hex git_commit and repo_relpath"),
+        (isinstance(v.get("legacy_pinned_runs"), list)
+         and all(isinstance(x, str) for x in v["legacy_pinned_runs"])
+         and sorted(v["legacy_pinned_runs"]) == sorted(
+             s["run_id"] for s in rows["pinned_scripts"]
+             if s["mode"] == "legacy_pinned"),
+         "legacy_pinned_runs must list exactly the legacy_pinned scripts"),
+        (all(any(m["code"] == DECLARED_ONLY and m["path"] == p
+                 for m in rows["missing_provenance"]) for p in declared),
+         "every declared_only binary needs a %s entry" % DECLARED_ONLY),
+        (isinstance(v.get("advisory_notes"), list)
+         and all(_text(n) for n in v["advisory_notes"]),
+         "advisory_notes must be strings"),
+        (sum_ok, "checklist_summary needs each of the 6 items with "
+                 "pass/fail/unverifiable/missing lists"),
+        (seats is not None and len(names) == len(seats) == len(set(names)),
+         "seat rows are malformed or repeat a seat"),
+        (all(isinstance(x, list) for x in bugs.values()),
+         "bug lists must be lists"),
+        (rat_ok, "ratification needs pass_number, unanimous and votes"),
+        (not unanimous or set(votes) == set(names) and all(
+            x in CA.GOOD_VOTES for x in votes.values()),
+         "unanimous needs an approving vote from every seat"),
+        (q_ok, "quorum needs required_seats >= %d, answered_seats equal to "
+               "the answered seats and a consistent met" % MIN_SEATS),
+        (status == "incomplete" or not gaps,
+         "missing evidence, seats, read challenge, checklist, snapshot or "
+         "ratification forces incomplete"),
+        (status not in ("unresolved_dispute", "pass") or not holds,
+         "%s cannot carry a hard fail or confirmed bug" % status),
+        (status != "hold_rework" or holds,
+         "hold_rework needs a hard fail or confirmed bug"),
+        (status != "unresolved_dispute" or bool(bugs["disputed_bugs"]),
+         "unresolved_dispute needs a disputed bug"),
+        (status != "pass" or not bugs["disputed_bugs"],
+         "pass cannot carry a disputed bug"),
+        (status != "pass" or coverage_ok and not any(
+            s["fail"] or s["unverifiable"] or s["missing"]
+            for s in stances.values()),
+         "pass needs every checklist item free of fail, unverifiable and "
+         "missing"),
+    ]
+    errors = [message for passed, message in checks if not passed]
+    for key in BUG_LISTS:
+        items = bugs[key] if isinstance(bugs[key], list) else []
+        for i, bug in enumerate(items):
+            errors += CA._bug_errors("%s[%d]" % (key, i), bug)
+    return errors
+
+
+def validate_waiver(obj):
+    """Errors in an owner phase-audit waiver object (empty list: valid)."""
+    if not isinstance(obj, dict):
+        return ["waiver is not a JSON object"]
+    errors = []
+    if type(obj.get("schema_version")) is not int \
+            or obj["schema_version"] != WAIVER_SCHEMA_VERSION:
+        errors.append("waiver schema_version must be %d" % WAIVER_SCHEMA_VERSION)
+    extra = sorted(set(obj) - WAIVER_KEYS)
+    if extra:
+        errors.append("waiver has unknown keys: %s" % ", ".join(extra))
+    phase = obj.get("phase_id")
+    if not (phase in WAIVE_ALL or isinstance(phase, str) and SLUG.fullmatch(phase)):
+        errors.append('waiver phase_id must be a phase slug, "*" or "all"')
+    for key in ("approver", "reason"):
+        if not _text(obj.get(key)):
+            errors.append("waiver %s is missing or empty" % key)
+    day = obj.get("date")
+    valid_day = isinstance(day, str) and bool(DAY.fullmatch(day))
+    if valid_day:
+        try:
+            _dt.date(int(day[:4]), int(day[5:7]), int(day[8:]))
+        except ValueError:
+            valid_day = False
+    if not valid_day:
+        errors.append("waiver date must be YYYY-MM-DD")
+    if "scoped_artifact_hashes" in obj:
+        scoped = obj["scoped_artifact_hashes"]
+        if not (isinstance(scoped, dict) and scoped and all(
+                _text(p) and "\0" not in p and _sha(h) for p, h in scoped.items())):
+            errors.append("waiver scoped_artifact_hashes must map file paths "
+                          "to 64-hex sha256 values")
+    return errors
+
+
+def load_waiver(path):
+    obj, error = CA._read_json(path)
+    if error:
+        return None, [error]
+    errors = validate_waiver(obj)
+    return (None if errors else obj), errors
+
+
+def _waiver_covers(waiver, phase_id, legacy=False):
+    scope = waiver["phase_id"]
+    return not legacy if scope in WAIVE_ALL else scope == phase_id
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(CHUNK)
+            if not block:
+                return digest.hexdigest()
+            digest.update(block)
+
+
+def _resolve(path, base):
+    path = os.path.expanduser(str(path))
+    return path if os.path.isabs(path) else os.path.join(base, path)
+
+
+def _issue(code, path, detail):
+    return {"code": code, "path": path, "detail": detail}
+
+
+def _check_pin(path, pinned, *, limit=None, size=None, rehash=True):
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return _issue("MISSING", path, "pinned file is missing")
+    if not stat.S_ISREG(st.st_mode):
+        return _issue("NOT_REGULAR", path, "pinned path is not a regular file")
+    if limit is not None and st.st_size > limit:
+        return _issue("OVERSIZE", path, "%d bytes exceeds the %d-byte pin limit"
+                      % (st.st_size, limit))
+    if size is not None and st.st_size != size:
+        return _issue("SIZE_MISMATCH", path, "live size %d != pinned %d bytes"
+                      % (st.st_size, size))
+    if not rehash:
+        return None
+    if pinned is None:
+        return _issue("UNPINNED", path, "no sha256 was pinned for this file")
+    try:
+        live = sha256_file(path)
+    except OSError as exc:
+        return _issue("UNREADABLE", path, str(exc))
+    if live != pinned:
+        return _issue("SHA_MISMATCH", path, "live sha256 %s != pinned %s"
+                      % (live[:12], pinned[:12]))
+    return None
+
+
+def _has_commit(repo, oid):
+    # Do not allow cat-file to fetch a missing promisor object.
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-c", "protocol.allow=never", "-C", repo,
+             "cat-file", "-e", oid + "^{commit}"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CA.GIT_TIMEOUT,
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1")).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_freshness(verdict, project_dir, verify_large=False):
+    """Check a validated verdict; `gaps` are provenance, not freshness."""
+    issues, gaps, notes = [], [], []
+    # PR A also emits a pinned_artifacts row for a promoted binary. Skip its
+    # small-file check only if the same path and digest are already covered.
+    binaries = {(_resolve(r["path"], project_dir), r["sha256"])
+                for r in verdict["pinned_binary_artifacts"]}
+    for key in SMALL_ROWS:
+        for row in verdict[key]:
+            if row["path"] is None:
+                continue  # an absent wrapper path in an incomplete producer verdict
+            path = _resolve(row["path"], project_dir)
+            if key == "pinned_artifacts" and (path, row["sha256"]) in binaries:
+                continue
+            limit = (MANIFEST_LIMIT if row.get("role") == "phase_manifest"
+                     else SMALL_LIMIT)
+            problem = _check_pin(path, row["sha256"], limit=limit)
+            if problem:
+                issues.append(problem)
+    for row in verdict["pinned_scripts"]:
+        if row["mode"] != "committed" or row["git_commit"] is None:
+            continue
+        path = _resolve(row["path"], project_dir)
+        repo = CA.git_toplevel(os.path.dirname(path))
+        if repo is None:
+            notes.append("%s: no local repository, so commit %s was not "
+                         "checked" % (path, row["git_commit"][:12]))
+            continue
+        if not _has_commit(repo, row["git_commit"]):
+            issues.append(_issue("COMMIT_MISSING", path, "commit %s does not "
+                                 "exist in %s" % (row["git_commit"], repo)))
+    for row in verdict["pinned_binary_artifacts"]:
+        path = _resolve(row["path"], project_dir)
+        if row["digest_source"] == "declared_only":
+            gaps.append("%s: digest_source declared_only" % path)
+        problem = _check_pin(path, row["sha256"], size=row["size_bytes"],
+                             rehash=verify_large and row["sha256"] is not None)
+        if problem:
+            issues.append(problem)
+        elif row["size_bytes"] is None:
+            issues.append(_issue("UNPINNED", path, "no size was pinned"))
+    return {"freshness": "STALE" if issues else "FRESH", "issues": issues,
+            "gaps": gaps, "notes": notes}
+
+
+def plan_phases(plan):
+    """Return (declared ids, applicable, plan error, phase errors)."""
+    if not isinstance(plan, dict):
+        return [], False, "plan.json is missing or not a JSON object", []
+    units = plan.get("units")
+    if not isinstance(units, list) or any(not isinstance(u, dict) for u in units):
+        return [], False, ("plan.json has no units list of objects (it is "
+                           "missing, unreadable or malformed)"), []
+    found, bad = [], []
+    raw = plan.get("phases", [])
+    if not isinstance(raw, list):
+        bad.append("plan.json phases is not a list")
+        raw = []
+    for entry in raw:
+        pid = entry
+        if isinstance(entry, dict):
+            pid = entry.get("id", entry.get("phase_id"))
+        if isinstance(pid, str) and SLUG.fullmatch(pid):
+            found.append(pid)
+        else:
+            bad.append("plan.json phases entry %r is not a phase slug" % (entry,))
+    for unit in units:
+        for key in ("phase", "phase_id"):
+            if key not in unit:
+                continue
+            pid = unit[key]
+            if isinstance(pid, str) and SLUG.fullmatch(pid):
+                found.append(pid)
+            else:
+                bad.append("unit %s %s %r is not a phase slug"
+                           % (unit.get("id", "?"), key, pid))
+    ordered = list(dict.fromkeys(found))
+    return ordered, bool(units) or bool(ordered), None, bad
+
+
+def _facts(v):
+    keys = ("status_reasons", "board_id", "generated_at", "repo_commit",
+            "snapshot_verified", "legacy_pinned_runs", "missing_provenance",
+            "advisory_notes")
+    return dict(((k, v[k]) for k in keys), verdict_status=v["status"],
+                hard_fails=v["provenance_hard_fails"])
+
+
+def _waiver_row(path, waiver, project_dir, verify_large):
+    row = dict(waiver, file=path, stale=[])
+    for raw, pinned in sorted(waiver.get("scoped_artifact_hashes", {}).items()):
+        problem = _check_pin(_resolve(raw, project_dir), pinned,
+                             limit=None if verify_large else SMALL_LIMIT)
+        if problem:
+            detail = problem["detail"]
+            if problem["code"] == "OVERSIZE":
+                detail += "; use --verify-large-digests to verify this waiver pin"
+            row["stale"].append("%s: %s" % (raw, detail))
+    return row
+
+
+def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
+                          verify_large=False):
+    """Judge phase-audit eligibility from files and offline git."""
+    project_dir = os.path.abspath(str(project_dir))
+    declared, applicable, plan_error, errors = plan_phases(plan)
+    if plan_error:
+        errors = [plan_error]
+
+    waivers = []
+    for path in waiver_paths:
+        waiver, problems = load_waiver(path)
+        if problems:
+            errors += ["waiver %s: %s" % (path, p) for p in problems]
+        else:
+            waivers.append(_waiver_row(str(path), waiver, project_dir, verify_large))
+
+    verdicts, order, dupes = {}, [], {}
+    for path in audit_paths:
+        obj, error = CA._read_json(path)
+        problems = [error] if error else validate_verdict(obj)
+        pid = obj.get("phase_id") if isinstance(obj, dict) else None
+        if not (isinstance(pid, str) and SLUG.fullmatch(pid)):
+            errors += ["phase audit %s: %s" % (path, p)
+                       for p in problems or ["phase_id is not a slug"]]
+            continue
+        if pid in verdicts:
+            dupes.setdefault(pid, [verdicts[pid][0]]).append(str(path))
+            continue
+        verdicts[pid] = (str(path), None if problems else obj, problems)
+        order.append(pid)
+
+    phases = []
+    ids = list(dict.fromkeys(declared + order + [w["phase_id"] for w in waivers
+                                                if w["phase_id"] not in WAIVE_ALL]))
+    if applicable and not ids:
+        ids = ["*" if any(w["phase_id"] in WAIVE_ALL for w in waivers) else "(any)"]
+    for pid in ids:
+        row = {"phase_id": pid, "required": pid in declared or not declared,
+               "eligible": False, "audit_file": None, "waiver": None,
+               "verdict_status": None, "freshness": None, "errors": [],
+               "freshness_issues": [], "provenance_gaps": [], "notes": []}
+        verdict = None
+        if pid in verdicts:
+            path, verdict, problems = verdicts[pid]
+            row["audit_file"] = path
+            row["errors"] = ["%s: %s" % (path, p) for p in problems]
+        if pid in dupes:
+            row["errors"].append("phase %s has %d verdict files (%s); supply "
+                                 "exactly one" % (pid, len(dupes[pid]),
+                                                  ", ".join(dupes[pid])))
+        if verdict is not None:
+            row.update(_facts(verdict))
+            fresh = check_freshness(verdict, project_dir, verify_large)
+            row.update(freshness=fresh["freshness"],
+                       freshness_issues=fresh["issues"],
+                       provenance_gaps=fresh["gaps"], notes=fresh["notes"])
+        legacy = bool(row.get("legacy_pinned_runs"))
+        covering = [w for w in waivers if _waiver_covers(w, pid, legacy)]
+        if covering:
+            row["waiver"] = covering[0]
+            row["waivers"] = covering
+        if row["errors"]:
+            row["display_status"] = "INVALID"
+        elif covering:
+            stale = [s for w in covering for s in w["stale"]]
+            row["display_status"] = "WAIVER_STALE" if stale else "WAIVED"
+            row["eligible"] = not stale
+        elif verdict is None:
+            row["display_status"] = "NOT RUN"
+        elif row["verdict_status"] != "pass":
+            row["display_status"] = row["verdict_status"].upper()
+        elif row["freshness"] != "FRESH":
+            row["display_status"] = "STALE"
+        elif row["provenance_gaps"]:
+            row["display_status"] = "INCOMPLETE"
+        elif legacy:
+            row["display_status"] = "LEGACY_PINNED"
+        else:
+            row["display_status"] = "PASS"
+            row["eligible"] = True
+        phases.append(row)
+
+    eligible = not errors and all(r["eligible"] for r in phases)
+    blocking = []
+    for r in phases:
+        if not r["eligible"] and r["display_status"] not in blocking:
+            blocking.append(r["display_status"])
+    if errors and "INVALID" not in blocking:
+        blocking.append("INVALID")
+    if plan_error:
+        summary = "INVALID PLAN"
+    elif not applicable and not phases:
+        summary = "NOT APPLICABLE" if eligible else "BLOCKED (INVALID)"
+    elif eligible:
+        summary = " + ".join(sorted({r["display_status"] for r in phases}))
+    elif blocking == ["NOT RUN"]:
+        summary = "NOT RUN"
+    else:
+        summary = "BLOCKED (%s)" % ", ".join(blocking)
+    return {"applicable": applicable, "eligible": eligible,
+            "summary_status": summary, "declared_phases": declared,
+            "phases": phases, "errors": errors, "plan_error": plan_error,
+            "verify_large_digests": bool(verify_large),
+            "audit_files": [str(p) for p in audit_paths],
+            "waiver_files": [str(p) for p in waiver_paths]}
+
+
+def pinned_paths(result, project_dir):
+    """The supplied evidence files and their pinned live paths."""
+    yield from result["audit_files"] + result["waiver_files"]
+    for path in result["audit_files"]:
+        obj, error = CA._read_json(path)
+        if not error and not validate_verdict(obj):
+            for key in SMALL_ROWS + ("pinned_binary_artifacts",):
+                yield from (_resolve(r["path"], project_dir) for r in obj[key] if r["path"])
+    for path in result["waiver_files"]:
+        waiver, errors = load_waiver(path)
+        if not errors:
+            yield from (_resolve(p, project_dir)
+                        for p in waiver.get("scoped_artifact_hashes", {}))
+
+
+def pinned_output_error(result, project_dir, out_path):
+    target = os.path.realpath(str(out_path))
+    for path in pinned_paths(result, os.path.abspath(str(project_dir))):
+        same = os.path.realpath(path) == target
+        if not same:
+            try:
+                same = os.path.samefile(path, target)
+            except OSError:
+                same = False
+        if same:
+            return ("--out %s would overwrite %s, which phase-audit evidence "
+                    "pins" % (out_path, path))
+    return None
+
+
+def refusal_reason(result):
+    for r in result["phases"]:
+        if r["eligible"]:
+            continue
+        status = r["display_status"]
+        if status == "INVALID":
+            why = "; ".join(r["errors"][:1])
+        elif status == "STALE":
+            first = r["freshness_issues"][0]
+            why = "%s %s: %s" % (first["code"], first["path"], first["detail"])
+        elif status == "WAIVER_STALE":
+            why = "; ".join(s for w in r.get("waivers") or [] for s in w["stale"])
+        elif status == "NOT RUN":
+            why = "no phase-audit verdict or owner waiver supplied"
+        elif status == "LEGACY_PINNED":
+            why = ("legacy-pinned runs %s need an owner waiver naming this "
+                   "phase" % ", ".join(r["legacy_pinned_runs"]))
+        elif status == "INCOMPLETE" and r["provenance_gaps"]:
+            why = r["provenance_gaps"][0]
+        else:
+            why = "; ".join((r.get("status_reasons") or [])[:1]) or status
+        return "phase %s: %s (%s)" % (r["phase_id"], status, why)
+    if result["errors"]:
+        return result["errors"][0]
+    return result["summary_status"]

@@ -21,6 +21,11 @@ For both optional updates, use `swarm.py continue PLAN --state-dir DIR --unit OL
 
 A continuation names its recovery ref and completed evidence, while a retry receives a fresh attempt and repeats the unit. <!-- declaration: delegation.continuation, retry.boundary -->
 
+## Phase-audit evidence in delegated prompts
+
+Promoted phase-run prompts name the committed driver and `contract.py init --promoted --phase-id PHASE`. <!-- declaration: phase.spec-audit -->
+Prompts that use earlier phase results cite a passing verdict or owner waiver before dispatch. <!-- declaration: phase.spec-audit -->
+
 ## Detector ledger
 
 Keep a private `detector-ledger.jsonl` beside the plan, one record per consequential finding, with lineage, attempt, round, detector, evidence, outcome and disposition. Detector is one of probe, property, review-r1, review-r2, review-r3, merge-verifier, ci or real-run. This observational ledger grants no authority. <!-- declaration: evidence.detector-ledger -->

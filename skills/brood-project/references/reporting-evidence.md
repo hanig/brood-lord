@@ -57,3 +57,20 @@ An owner waiver is a JSON file passed as `--completion-audit-waived FILE`; `scop
 ```
 
 Without `--require-audit` the section is informational and `report.py` keeps exit 0, so draft reports read as before. A `clean` verdict bounds what a four-seat panel found; it is not proof of no bugs. <!-- declaration: completion.codebase-audit -->
+
+## Phase spec-vs-results audits
+
+Promote `findings.json` or a final phase report only on exit 0 from `report.py --require-phase-audit`, supplying each verdict with `--phase-audit FILE`. <!-- declaration: phase.spec-audit -->
+Required phases are the ordered union of `phases` and unit `phase`/`phase_id`. Without phase metadata, evaluate every supplied verdict; a plan with units needs evidence. <!-- declaration: phase.spec-audit -->
+A `pass` needs unchanged small pins and existing executed commits in any resolved local repo, not an unchanged HEAD. <!-- declaration: phase.spec-audit -->
+Binary pins default to size and digest-source checks; `--verify-large-digests` rehashes. `declared_only` blocks. <!-- declaration: phase.spec-audit -->
+Show status and freshness separately. Missing or changed pins are `STALE`; duplicate verdicts are invalid. <!-- declaration: phase.spec-audit -->
+An owner waiver (`--phase-audit-waived FILE`) renders `WAIVED` with its approver, reason and date. A wildcard (`*` or `all`) cannot waive a legacy-pinned phase. A changed scoped pin is `WAIVER_STALE`; large scoped pins require `--verify-large-digests`. <!-- declaration: phase.spec-audit -->
+
+```json
+{"schema_version": 1, "phase_id": "phase-2", "approver": "Owner Name",
+ "reason": "why the phase audit is waived", "date": "2026-12-12",
+ "scoped_artifact_hashes": {"/abs/path/findings.json": "<64-hex sha256>"}}
+```
+
+Without `--require-phase-audit` the section is informational. The gate refuses an `--out` that would overwrite evidence. A `pass` bounds what the panel found; it does not prove the results right. <!-- declaration: phase.spec-audit -->

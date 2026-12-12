@@ -1,0 +1,465 @@
+"""Offline verdict and report gates through guarded_main and the real CLI."""
+import ast
+import contextlib
+import functools
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scheduler_fixture import isolated_module_state_home as setUpModule  # noqa: E402
+from scheduler_fixture import cleanup_module_path as tearDownModule  # noqa: E402
+from watchdog_guard import guarded_main  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills" / "brood-project" / "scripts"
+CA_FIXTURES = ROOT / "tests" / "fixtures" / "completion_audit"
+REGISTRY = ROOT / "skills" / "brood-swarm" / "scripts" / "declaration_registry.py"
+sys.path.insert(0, str(SCRIPTS))
+import phase_audit_check as PA  # noqa: E402
+import report as R  # noqa: E402
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+       "-c", "commit.gpgsign=false"]
+BIG = 3 << 20
+
+
+def git(repo, *args):
+    return subprocess.run(GIT + ["-C", str(repo)] + list(args), check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True).stdout.strip()
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def bug(crux="c1"):
+    return {"crux_id": crux, "location": "scripts/train.py:3",
+            "mechanism": "test split leaks into train",
+            "result_impact": "inflates the headline metric",
+            "disposition_reason": "three seats agree",
+            "origin_finding_ids": ["s1-f1"],
+            "votes": {"agree": ["s1", "s2"], "disagree": ["s3"],
+                      "uncertain": []}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.project = self.tmp / "project"
+        self.project.mkdir()
+        self.external = self.tmp / "external"
+        self.repo = self.tmp / "code"
+        (self.repo / "scripts").mkdir(parents=True)
+        self.script = self.repo / "scripts" / "train.py"
+        self.script.write_text("print('train')\n")
+        subprocess.run(GIT + ["init", "-q", str(self.repo)], check=True)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        self.commit = git(self.repo, "rev-parse", "HEAD")
+        self.spec = self.project / "PLAN.md"
+        self.spec.write_text("# Phase 1\nTrain and evaluate.\n")
+        self.manifest = self.project / "manifest.json"
+        self.manifest.write_text('{"schema_version": 1}\n')
+        run = self.project / "runs" / "run-a"
+        run.mkdir(parents=True)
+        self.receipt = run / "verification.json"
+        self.receipt.write_text('{"status": "SCIENTIFIC_PASS"}\n')
+        self.metrics = run / "metrics.tsv"
+        self.metrics.write_text("arm\tauc\nbase\t0.7\n")
+        self.findings = self.project / "findings.json"
+        self.findings.write_text('{"findings": []}\n')
+        self.binary = run / "model.ckpt"
+        with open(self.binary, "wb") as fh:
+            fh.truncate(BIG)
+        self.plan([{"id": "u1", "kind": "slurm", "phase": "phase-1"}])
+
+    def plan(self, units, **extra):
+        (self.project / "plan.json").write_text(json.dumps(
+            dict({"project": "p", "units": units}, **extra)))
+
+    def verdict(self, status="pass", phase="phase-1"):
+        seats = ["s1", "s2", "s3", "s4"]
+        v = {
+            "schema_version": 1, "mode": "phase-audit", "phase_id": phase,
+            "status": "pass",
+            "status_reasons": ["4 seats ratified; no hard fail"],
+            "board_id": "0123456789ab",
+            "generated_at": "2026-12-01T12:00:00Z",
+            "repo_commit": self.commit, "spec_sha256": sha(self.spec),
+            "plan_sha256": None,
+            "snapshot_manifest_sha256": "c" * 64, "snapshot_verified": True,
+            "pinned_specs": [
+                {"role": "spec", "path": str(self.spec), "sha256": sha(self.spec)},
+                {"role": "phase_manifest", "path": str(self.manifest),
+                 "sha256": sha(self.manifest)}],
+            "pinned_scripts": [{
+                "run_id": "run-a", "mode": "committed",
+                "path": str(self.script), "repo_relpath": "scripts/train.py",
+                "git_commit": self.commit, "sha256": sha(self.script),
+                "digest_source": "reverified"}],
+            "pinned_receipts": [{"run_id": "run-a", "path": str(self.receipt),
+                                 "sha256": sha(self.receipt)}],
+            "pinned_artifacts": [
+                {"role": "metrics", "path": str(self.metrics),
+                 "sha256": sha(self.metrics), "source_run_id": "run-a"},
+                {"role": "findings", "path": str(self.findings),
+                 "sha256": sha(self.findings), "source_run_id": "run-a"}],
+            "pinned_binary_artifacts": [{
+                "role": "checkpoint", "path": str(self.binary),
+                "size_bytes": BIG, "sha256": "b" * 64,
+                "source_run_id": "run-a", "digest_source": "receipt_attested"}],
+            "legacy_pinned_runs": [], "provenance_hard_fails": [],
+            "missing_provenance": [], "advisory_notes": [],
+            "checklist_summary": {item: {"pass": list(seats), "fail": [],
+                                         "unverifiable": [], "missing": []}
+                                  for item in PA.CHECKLIST},
+            "seats": [{"seat": s, "model": "m-" + s, "harness": "lor",
+                       "status": "answered", "read_challenge_passed": True,
+                       "inspected_files_count": 9, "invalid_scope_paths": [],
+                       "checklist_complete": True} for s in seats],
+            "confirmed_bugs": [], "disputed_bugs": [], "dismissed_bugs": [],
+            "ratification": {"pass_number": 1, "unanimous": True,
+                             "votes": {s: "approve" for s in seats}},
+            "quorum": {"required_seats": 4, "answered_seats": 4, "met": True},
+        }
+        if status == "hold_rework":
+            v.update(status=status, status_reasons=["confirmed bug c1"],
+                     confirmed_bugs=[bug()])
+        elif status == "unresolved_dispute":
+            v.update(status=status, status_reasons=["disputed bug c1"],
+                     disputed_bugs=[bug()])
+        elif status == "incomplete":
+            v.update(status=status, status_reasons=["missing provenance"],
+                     missing_provenance=[{
+                         "code": "MISSING_PROMOTED_PROVENANCE",
+                         "detail": "run-a has no provenance block",
+                         "path": str(self.receipt)}])
+        return v
+
+    def write(self, name, obj):
+        path = self.tmp / name
+        path.write_text(obj if isinstance(obj, str) else json.dumps(obj))
+        return str(path)
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        argv = [str(self.project), "--state-dir", str(self.external / "state"),
+                "--root", str(self.external / "runs")] + [str(a) for a in args]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = guarded_main(functools.partial(R.main, argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def gate(self, *args):
+        code, out, err = self.main("--json", "--require-phase-audit", *args)
+        return code, json.loads(out)["phase_audit"], err
+
+    def phase_row(self, result, phase="phase-1"):
+        return next(r for r in result["phases"] if r["phase_id"] == phase)
+
+
+class TestPhaseAudit(Base):
+    def audit(self, verdict=None, name="v.json"):
+        return self.write(name, self.verdict() if verdict is None else verdict)
+
+    def waive(self, **changes):
+        return self.write("waiver.json", dict({"schema_version": 1, "phase_id": "phase-1",
+            "approver": "Owner <exact>", "reason": "Review archive lost & unrecoverable",
+            "date": "2026-12-11"}, **changes))
+
+    def assert_status(self, flags, expected, exit_code, **fields):
+        code, result, err = self.gate(*flags)
+        self.assertEqual(code, exit_code, err)
+        row = self.phase_row(result)
+        self.assertEqual(row["display_status"], expected, row)
+        for k, v in fields.items():
+            self.assertEqual(row[k], v)
+        return row
+
+    def test_all_four_statuses_and_precedence(self):
+        for status in PA.STATUSES:
+            with self.subTest(status=status):
+                v = self.verdict(status)
+                if status != "pass":
+                    v["disputed_bugs"] = [bug("dispute")]
+                if status == "incomplete":
+                    v["confirmed_bugs"] = [bug("confirmed")]
+                self.assertEqual(PA.validate_verdict(v), [])
+                self.assert_status(("--phase-audit", self.audit(v)), status.upper(),
+                                   int(status != "pass"), verdict_status=status,
+                                   freshness="FRESH")
+
+    def test_missing_fields_and_inconsistent_pass_are_rejected(self):
+        v = self.verdict()
+        for k in v:
+            with self.subTest(missing=k):
+                self.assertTrue(PA.validate_verdict({a: b for a, b in v.items() if a != k}))
+        for fields in ({"schema_version": 1.0}, {"schema_version": True},
+                       {"phase_id": "a\n"}, {"generated_at": "yesterday"},
+                       {"snapshot_verified": False}, {"confirmed_bugs": [bug()]},
+                       {"disputed_bugs": [bug()]}, {"repo_commit": "123"},
+                       {"provenance_hard_fails": [{"code": "BROKEN_RUN_LINEAGE",
+                                                  "detail": "x", "path": None}]}):
+            with self.subTest(fields=fields):
+                self.assertTrue(PA.validate_verdict(dict(v, **fields)))
+        for key, changes in (("quorum", {"answered_seats": 3}),
+                             ("ratification", {"unanimous": False}),
+                             ("ratification", {"pass_number": None}),
+                             ("ratification", {"votes": {}})):
+            with self.subTest(key=key, changes=changes):
+                self.assertTrue(PA.validate_verdict(dict(v, **{key: dict(v[key], **changes)})))
+        for key in ("read_challenge_passed", "checklist_complete"):
+            v = self.verdict()
+            v["seats"][0][key] = False
+            self.assertTrue(PA.validate_verdict(v), key)
+        for stance in ("fail", "unverifiable", "missing", None):
+            v = self.verdict()
+            item = v["checklist_summary"]["driver_wiring"]
+            seat = item["pass"].pop()
+            if stance:
+                item[stance].append(seat)
+            self.assert_status(("--phase-audit", self.audit(v)), "INVALID", 1)
+        v = self.verdict()
+        v["pinned_scripts"][0].update(mode="legacy_pinned", run_id=[])
+        self.assert_status(("--phase-audit", self.audit(v)), "INVALID", 1)
+        v = self.verdict()
+        v["pinned_receipts"][0]["sha256"] += "\n"
+        self.assertTrue(PA.validate_verdict(v))
+
+    def test_declared_only_is_incomplete(self):
+        v = self.verdict("incomplete")
+        v["pinned_binary_artifacts"][0].update(digest_source="declared_only", sha256=None)
+        v["missing_provenance"].append({"code": "DECLARED_ONLY_BINARY", "detail": "no digest",
+                                        "path": str(self.binary)})
+        self.assertEqual(PA.validate_verdict(v), [])
+        self.assertTrue(PA.validate_verdict(dict(v, status="pass", missing_provenance=[])))
+        row = self.assert_status(("--phase-audit", self.audit(v)), "INCOMPLETE", 1)
+        self.assertTrue(row["provenance_gaps"])
+
+    def test_non_applicable_and_informational(self):
+        code, out, err = self.main("--json", "--phase-audit", self.audit(self.verdict("hold_rework")))
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["phase_audit"]["eligible"])
+        self.plan([])
+        code, result, err = self.gate()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result["summary_status"], "NOT APPLICABLE")
+
+    def test_fresh_after_head_moves_and_commit_must_exist(self):
+        v = self.verdict()
+        (self.repo / "README.md").write_text("later work\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "later")
+        self.assert_status(("--phase-audit", self.audit(v)), "PASS", 0)
+        v["pinned_scripts"][0]["git_commit"] = "0" * 40
+        row = self.assert_status(("--phase-audit", self.audit(v)), "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "COMMIT_MISSING")
+
+    def test_all_small_pins_detect_live_edits(self):
+        for name in ("findings", "receipt", "script", "spec", "metrics", "manifest"):
+            with self.subTest(file=name):
+                path = self.audit()
+                target = getattr(self, name)
+                original = target.read_bytes()
+                target.write_bytes(original + b"edited\n")
+                try:
+                    row = self.assert_status(("--phase-audit", path), "STALE", 1,
+                                             verdict_status="pass", freshness="STALE")
+                finally:
+                    target.write_bytes(original)
+                issue = row["freshness_issues"][0]
+                self.assertEqual((issue["code"], issue["path"]), ("SHA_MISMATCH", str(target)))
+
+    def test_missing_and_non_regular_pins(self):
+        path = self.audit()
+        self.receipt.unlink()
+        row = self.assert_status(("--phase-audit", path), "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "MISSING")
+        self.receipt.mkdir()
+        row = self.assert_status(("--phase-audit", path), "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "NOT_REGULAR")
+
+    def test_small_pins_remain_bounded_even_with_opt_in(self):
+        path = self.audit()
+        with mock.patch.object(PA, "SMALL_LIMIT", 8), mock.patch.object(
+                PA, "sha256_file", wraps=PA.sha256_file) as hashed:
+            row = self.assert_status(("--phase-audit", path, "--verify-large-digests"), "STALE", 1)
+        self.assertIn("OVERSIZE", {x["code"] for x in row["freshness_issues"]})
+        self.assertNotIn(str(self.findings), [c.args[0] for c in hashed.call_args_list])
+
+    def test_binary_default_size_only_then_explicit_digest(self):
+        v = self.verdict()
+        binary = v["pinned_binary_artifacts"][0]
+        binary["sha256"] = sha(self.binary)
+        # The producer mirrors promoted binaries in both lists.
+        v["pinned_artifacts"].append({k: binary[k] for k in ("role", "path", "sha256",
+                                                           "source_run_id")})
+        path = self.audit(v)
+        large = ("--phase-audit", path, "--verify-large-digests")
+        self.assert_status(large, "PASS", 0)
+        with self.binary.open("r+b") as f:
+            f.write(b"changed")
+        with mock.patch.object(PA, "sha256_file", wraps=PA.sha256_file) as hashed:
+            self.assert_status(("--phase-audit", path), "PASS", 0)
+            self.assertNotIn(str(self.binary), [c.args[0] for c in hashed.call_args_list])
+            row = self.assert_status(large, "STALE", 1)
+            self.assertIn(str(self.binary), [c.args[0] for c in hashed.call_args_list])
+            self.assertEqual(row["freshness_issues"][0]["code"], "SHA_MISMATCH")
+        with self.binary.open("ab") as f:
+            f.write(b"x")
+        row = self.assert_status(("--phase-audit", path), "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "SIZE_MISMATCH")
+        self.binary.unlink()
+        row = self.assert_status(("--phase-audit", path), "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "MISSING")
+
+    def test_required_coverage_in_plan_order_and_duplicate_refusal(self):
+        self.plan([{"id": "u", "kind": "slurm", "phase": "phase-1", "phase_id": "phase-2"}],
+                  phases=["phase-0", {"id": "phase-1"}])
+        path = self.audit()
+        code, result, _ = self.gate("--phase-audit", path)
+        self.assertEqual(code, 1)
+        self.assertEqual([(r["phase_id"], r["display_status"]) for r in result["phases"]],
+                         [("phase-0", "NOT RUN"), ("phase-1", "PASS"), ("phase-2", "NOT RUN")])
+        for v in (self.verdict(), self.verdict("hold_rework")):
+            self.assert_status(("--phase-audit", path, "--phase-audit", self.audit(v, "v2.json")),
+                               "INVALID", 1)
+
+    def test_no_phase_metadata_requires_evidence_and_evaluates_supplied_phases(self):
+        self.plan([{"id": "u", "kind": "slurm"}])
+        self.assertEqual(self.gate()[0], 1)
+        path = self.audit()
+        self.assert_status(("--phase-audit", path), "PASS", 0)
+        other = self.audit(self.verdict("hold_rework", "beta"), "other.json")
+        self.assertEqual(self.gate("--phase-audit", path, "--phase-audit", other)[0], 1)
+        self.assertEqual(self.gate("--phase-audit-waived", self.waive(phase_id="*"))[0], 0)
+
+    def test_waiver_covers_failing_verdict_and_html_preserves_its_text(self):
+        flags = ("--phase-audit-waived", self.waive())
+        self.assert_status(flags, "WAIVED", 0)
+        self.assert_status(flags + ("--phase-audit", self.audit(self.verdict("hold_rework"))),
+                           "WAIVED", 0, verdict_status="hold_rework")
+        out = self.tmp / "report.html"
+        code, _, err = self.main("--require-phase-audit", "--out", out, *flags)
+        self.assertEqual(code, 0, err)
+        section = out.read_text().split("Phase Spec-vs-Results Audits", 1)[1].split("</section>")[0]
+        for text in (">WAIVED<", "Owner &lt;exact&gt;", "Review archive lost &amp; unrecoverable",
+                     "2026-12-11"):
+            self.assertIn(text, section)
+        self.assertNotIn(">PASS<", section)
+
+    def test_malformed_invalidates_and_changed_scope_is_stale(self):
+        audit_flags = ("--phase-audit", self.audit())
+        for changes in ({"approver": ""}, {"reason": None}, {"phase_id": "../a"},
+                        {"date": "2026-02-30"}, {"schema_version": 1.0},
+                        {"scoped_artifact_hashes": {str(self.findings): "bad"}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.gate(*audit_flags, "--phase-audit-waived", self.waive(**changes))[0], 1)
+        flags = ("--phase-audit-waived", self.waive(scoped_artifact_hashes={
+            str(self.findings): sha(self.findings), "runs/run-a/metrics.tsv": sha(self.metrics)}))
+        self.assert_status(flags, "WAIVED", 0)
+        self.metrics.write_text("changed")
+        self.assert_status(flags, "WAIVER_STALE", 1)
+
+    def test_large_waiver_pin_requires_explicit_rehash(self):
+        flags = ("--phase-audit-waived", self.waive(scoped_artifact_hashes={
+            str(self.binary): sha(self.binary)}))
+        with mock.patch.object(PA, "sha256_file", wraps=PA.sha256_file) as hashed:
+            self.assert_status(flags, "WAIVER_STALE", 1)
+            hashed.assert_not_called()
+        self.assert_status(flags + ("--verify-large-digests",), "WAIVED", 0)
+
+    def test_legacy_needs_a_named_waiver(self):
+        v = self.verdict()
+        v["pinned_scripts"][0]["mode"] = "legacy_pinned"
+        v["legacy_pinned_runs"] = ["run-a"]
+        flags = ("--phase-audit", self.audit(v))
+        self.assert_status(flags, "LEGACY_PINNED", 1)
+        self.assert_status(flags + ("--phase-audit-waived", self.waive(phase_id="all")),
+                           "LEGACY_PINNED", 1)
+        self.assert_status(flags + ("--phase-audit-waived", self.waive()), "WAIVED", 0)
+        self.assertFalse(PA._waiver_covers({"phase_id": "all"}, "all", legacy=True))
+
+    def test_gate_composition(self):
+        self.plan([{"id": "u", "kind": "code", "repo": str(self.repo), "phase": "phase-1"}])
+        v = json.loads((CA_FIXTURES / "clean.json").read_text())
+        v.update(repo=str(self.repo), commit=self.commit, tree_sha=git(self.repo, "rev-parse", "HEAD^{tree}"))
+        completion = ("--require-audit", "--completion-audit", self.write("completion.json", v))
+        phase = ("--require-phase-audit", "--phase-audit", self.audit())
+        out = self.tmp / "report.html"
+        code, _, err = self.main(*completion, *phase, "--out", out)
+        self.assertEqual(code, 0, err)
+        for title in ("Completion Codebase Audit", "Results Check", "Phase Spec-vs-Results Audits"):
+            self.assertIn(title, out.read_text())
+        self.findings.write_text("edited")
+        for flags, refused, not_refused in ((completion + phase, "phase audit", "completion audit"),
+                (phase[1:] + ("--require-audit",), "completion audit", "phase audit"),
+                (phase[1:] + ("--require-results-check",), "results check", "phase audit")):
+            code, _, err = self.main("--json", *flags)
+            self.assertEqual(code, 1, err)
+            self.assertIn(refused + " refused", err)
+            self.assertNotIn(not_refused + " refused", err)
+
+    def test_out_cannot_clobber_audit_or_waiver_evidence(self):
+        audit = self.audit()
+        waiver = self.waive(scoped_artifact_hashes={str(self.spec): sha(self.spec)})
+        for target in (self.findings, self.spec, Path(audit), Path(waiver)):
+            with self.subTest(target=target):
+                before = target.read_bytes()
+                code, _, err = self.main("--require-phase-audit", "--phase-audit", audit,
+                                         "--phase-audit-waived", waiver, "--out", target)
+                self.assertEqual(code, 2, err)
+                self.assertIn("would overwrite", err)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_cli_exit_end_to_end(self):
+        proc = subprocess.run([sys.executable, str(SCRIPTS / "report.py"), str(self.project),
+            "--state-dir", str(self.external / "state"), "--root", str(self.external / "runs"),
+            "--json", "--require-phase-audit", "--phase-audit", self.audit(self.verdict("hold_rework"))],
+            cwd=self.tmp, env=dict(os.environ, XDG_STATE_HOME=str(self.tmp), HOME=str(self.tmp)),
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["phase_audit"]["summary_status"], "BLOCKED (HOLD_REWORK)")
+
+
+class TestIndependenceAndDeclarations(unittest.TestCase):
+    def test_checker_imports_only_stdlib_and_its_own_skill(self):
+        tree = ast.parse((SCRIPTS / "phase_audit_check.py").read_text())
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.add(node.module)
+            elif isinstance(node, ast.Call):
+                self.assertNotIn(getattr(node.func, "id", getattr(node.func, "attr", "")),
+                                 ("__import__", "import_module", "spec_from_file_location"))
+        self.assertEqual(names, {"datetime", "hashlib", "os", "re", "stat", "subprocess", "completion_audit"})
+
+    def test_declarations_registered_and_references_check(self):
+        for skill in ("brood-orchestrate", "brood-project"):
+            directory = ROOT / "skills" / skill
+            registry = json.loads((directory / "declarations.json").read_text())
+            text = next(d["normative_text"] for d in registry["declarations"]
+                        if d["id"] == "phase.spec-audit")
+            for phrase in ("--mode phase-audit", "--require-phase-audit", "--promoted --phase-id",
+                           "completion.codebase-audit"):
+                self.assertIn(phrase, text)
+            for action in ("check-body", "check-references"):
+                proc = subprocess.run([sys.executable, str(REGISTRY), "--skill-dir", str(directory),
+                                       action], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    guarded_main(unittest.main)

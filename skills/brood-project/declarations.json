@@ -76,7 +76,8 @@
     "findings.contract",
     "findings.bound",
     "adoption.remaining-work",
-    "completion.codebase-audit"
+    "completion.codebase-audit",
+    "phase.spec-audit"
   ],
   "retired_declarations": [],
   "replacement_declarations": [],
@@ -523,6 +524,13 @@
     {
       "id": "completion.codebase-audit",
       "normative_text": "Before declaring a repository-bearing project complete, run `brood-conclave --mode code-audit` against the exact clean final `HEAD` of every contributing repository in `plan.json` (using a brief grounded in receipts and promoted `findings.json`) and pass each `audit-verdict.json` to `report.py --completion-audit FILE --require-audit`; completion passes only when every repository has a full, ratified `clean` verdict matching exact clean `HEAD` or an explicit owner-authored waiver JSON passed via `--completion-audit-waived FILE` (agents never self-waive), or when `plan.json` mechanically has no code units (`not_applicable`; code units with missing or non-git repos block completion).",
+      "references": [
+        "references/reporting-evidence.md"
+      ]
+    },
+    {
+      "id": "phase.spec-audit",
+      "normative_text": "At phase completion run `brood-conclave --mode phase-audit` against `PLAN.md`/`plan.json`, committed executed drivers, promoted run receipts and results. Before promoting `findings.json` or the final phase report, require `report.py --phase-audit FILE --require-phase-audit`: every required phase needs a content-fresh pass or an owner-authored `--phase-audit-waived FILE` (shown as `WAIVED`, never `PASS`). Dispatch of dependent next-phase units and use of external writing, figure or manuscript skills have the same boundary by orchestrator protocol. Never run promoted experiments from untracked scratch scripts: lock drivers with `contract.py init --promoted --phase-id`, or use `legacy_pinned` with an owner waiver naming the phase. Phase audits verify execution lineage and spec conformance; `completion.codebase-audit` runs once on the final tracked codebase without repeating them.",
       "references": [
         "references/reporting-evidence.md"
       ]
