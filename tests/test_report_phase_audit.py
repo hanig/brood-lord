@@ -98,12 +98,13 @@ class Base(unittest.TestCase):
         ep = {k: driver[k] for k in ("mode", "path", "repo_relpath", "git_commit")}
         ep.update(script_sha256=driver["sha256"])
         ep.update(entrypoint)
+        path = Path(pin["path"])
         provenance = {
             "provenance_schema_version": 1, "result_tier": "promoted",
             "phase_id": v["phase_id"], "entrypoint": ep,
-            "outputs": [{"sha256": r["sha256"]} for key in PA.RESULT_ROWS for r in v[key]],
+            "outputs": [{"path": os.path.relpath(self.project / r["path"], path.parent),
+                         "sha256": r["sha256"]} for key in PA.RESULT_ROWS for r in v[key]],
         }
-        path = Path(pin["path"])
         path.write_text(json.dumps({"state": "SCIENTIFIC_PASS", "provenance": provenance}))
         pin["sha256"] = sha(path)
 
@@ -590,6 +591,13 @@ class TestPhaseAudit(Base):
             "driver": dict(prov, entrypoint=other_script),
             "small result": dict(prov, outputs=[findings, binary]),
             "binary result": dict(prov, outputs=[project_output, findings]),
+            "unattested output path": dict(prov, outputs=[{"sha256": project_output["sha256"]},
+                                                          findings, binary]),
+            "separate path and digest": dict(prov, outputs=[
+                dict(project_output, sha256="0" * 64), dict(project_output, path="elsewhere.tsv"),
+                findings, binary]),
+            "unrepresentable output path": dict(prov, outputs=[
+                dict(project_output, path="\ud800/metrics.tsv"), findings, binary]),
             "malformed outputs": dict(prov, outputs=[{"sha256": []}]),
             "absent provenance": None,
         }
@@ -603,6 +611,40 @@ class TestPhaseAudit(Base):
                 issue, = row["freshness_issues"]
                 self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
                 self.assertEqual(issue["path"], str(self.receipt))
+
+    def test_receipt_binds_result_path_and_digest(self):
+        self.metrics = self.project / "results" / "a.tsv"
+        self.metrics.parent.mkdir()
+        self.metrics.write_text("arm\tauc\nbase\t0.7\n")
+        v = self.verdict()
+        self.assert_verdict(v, "PASS", 0)
+        for key, source, copy in (
+            ("pinned_artifacts", self.metrics, self.metrics.with_name("b.tsv")),
+            ("pinned_binary_artifacts", self.binary, self.binary.with_name("copy.ckpt")),
+        ):
+            with self.subTest(key=key):
+                copy.write_bytes(source.read_bytes())
+                pin = v[key][0]
+                pin["path"] = str(copy.relative_to(self.project))
+                try:
+                    row = self.assert_verdict(v, "STALE", 1)
+                    issue, = row["freshness_issues"]
+                    self.assertEqual(issue["code"], "RECEIPT_LINEAGE_MISMATCH")
+                    self.assertIn(pin["path"], issue["detail"])
+                finally:
+                    pin["path"] = str(source)
+
+        # A receipt may name the promoted destination itself as an output.
+        v["pinned_artifacts"][0]["path"] = str(self.metrics.with_name("b.tsv"))
+        self.pin_receipt(v)
+        self.assert_verdict(v, "PASS", 0)
+
+    def test_receipt_output_path_resolves_ancestor_aliases(self):
+        v = self.verdict()
+        (self.project / "linked-run").symlink_to(self.metrics.parent, target_is_directory=True)
+        v["pinned_artifacts"][0]["path"] = "linked-run/metrics.tsv"
+        v["pinned_binary_artifacts"][0]["path"] = "linked-run/model.ckpt"
+        self.assert_verdict(v, "PASS", 0)
 
     def test_receipt_binds_driver_identity_not_only_its_digest(self):
         v = self.verdict()
@@ -751,12 +793,27 @@ class TestPhaseAudit(Base):
 
     def test_no_phase_metadata_requires_evidence_and_evaluates_supplied_phases(self):
         self.plan([{"id": "u", "kind": "slurm"}])
-        self.assertEqual(self.gate()[0], 1)
+        for flags in ((), ("--phase-audit-waived", self.waive(phase_id="*"))):
+            code, result, err = self.gate(*flags)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(result["summary_status"], "NOT RUN")
         path = self.audit()
         self.assert_status(("--phase-audit", path), "PASS", 0)
         other = self.audit(self.verdict("hold_rework", "beta"), "other.json")
         self.assertEqual(self.gate("--phase-audit", path, "--phase-audit", other)[0], 1)
-        self.assertEqual(self.gate("--phase-audit-waived", self.waive(phase_id="*"))[0], 0)
+
+    def test_metadata_free_plan_cannot_waive_omitted_legacy_verdict_with_wildcard(self):
+        self.plan([{"id": "u", "kind": "slurm"}])
+        self.audit(self.legacy_verdict())  # The report is not given this verdict.
+        for wildcard in ("*", "all"):
+            with self.subTest(wildcard=wildcard):
+                code, result, err = self.gate("--phase-audit-waived", self.waive(phase_id=wildcard))
+                self.assertEqual(code, 1, err)
+                self.assertFalse(result["eligible"])
+                row, = result["phases"]
+                self.assertEqual(row["display_status"], "NOT RUN")
+                self.assertIsNone(row["waiver"])
+        self.assert_status(("--phase-audit-waived", self.waive()), "WAIVED", 0)
 
     def test_waiver_scope_keeps_literal_all_and_preserves_an_independent_pass(self):
         self.plan([{"id": "u", "kind": "slurm"}])
@@ -873,6 +930,31 @@ class TestPhaseAudit(Base):
         code, _, err = self.main("--phase", "typo")
         self.assertEqual(code, 2)
         self.assertIn("unknown", err)
+
+    def test_phase_selection_does_not_hide_invalid_verdict_files(self):
+        self.plan([], phases=["phase-1", "phase-2"])
+        first = self.audit()
+        second = self.verdict("hold_rework", "phase-2")
+        held = self.audit(second, "p2.json")
+        corrupt = self.audit(dict(second, schema_version=0), "p2-corrupt.json")
+        duplicate = self.audit(second, "p2-duplicate.json")
+        flags = ("--phase", "phase-1", "--phase-audit", first)
+        self.assert_status(flags + ("--phase-audit", held), "PASS", 0)
+        for other, expected in (
+            ((corrupt,), ("p2-corrupt.json", "schema_version")),
+            ((held, duplicate), ("phase phase-2 has 2 verdict files", "p2-duplicate.json")),
+            ((held, corrupt), ("phase phase-2 has 2 verdict files", "p2-corrupt.json", "schema_version")),
+        ):
+            with self.subTest(files=other):
+                more = tuple(arg for path in other for arg in ("--phase-audit", path))
+                code, result, err = self.gate(*flags, *more)
+                self.assertEqual(code, 1, err)
+                self.assertFalse(result["eligible"])
+                self.assertEqual(result["summary_status"], "BLOCKED (INVALID)")
+                self.assertEqual([r["phase_id"] for r in result["phases"]], ["phase-1"])
+                self.assertEqual(self.phase_row(result)["display_status"], "PASS")
+                for text in expected:
+                    self.assertIn(text, "\n".join(result["errors"]))
 
     def test_two_phases_share_driver_at_distinct_commits(self):
         self.plan([], phases=["phase-1", "phase-2"])

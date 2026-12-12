@@ -323,6 +323,10 @@ def _real_parent_path(path):
     return os.path.join(os.path.realpath(parent), name)
 
 
+def _norm_path(path, base):
+    return _real_parent_path(_resolve(path, base))
+
+
 def _issue(code, path, detail):
     return {"code": code, "path": path, "detail": detail}
 
@@ -396,13 +400,14 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
             or prov["provenance_schema_version"] != 1 or prov.get("result_tier") != "promoted"
             or prov.get("phase_id") != phase_id):
         return mismatch("expected schema-v1 promoted provenance for phase %s" % phase_id)
+    # Receipt paths are relative to the receipt; verdict paths to the project.
+    receipt_dir = os.path.dirname(path)
     if drivers:
         entry = prov.get("entrypoint")
         ep_path = entry.get("path") if isinstance(entry, dict) else None
         if not _text(ep_path) or "\0" in ep_path:
             return mismatch("entrypoint has no valid path")
-        # Receipt paths are relative to the receipt; verdict paths to the project.
-        ep_path = _real_parent_path(_resolve(ep_path, os.path.dirname(path)))
+        ep_path = _norm_path(ep_path, receipt_dir)
         # A receipt attests one entrypoint. Other script pins still have their
         # own freshness checks, but need not be the receipt's entrypoint.
         if not any(_driver_matches(entry, ep_path, d, project_dir) for d in drivers):
@@ -410,11 +415,15 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     outputs = prov.get("outputs", [])
     if not isinstance(outputs, list):
         return mismatch("provenance outputs are not a list")
-    digests = {o.get("sha256") for o in outputs if isinstance(o, dict)
-               and (o.get("sha256") is None or _sha(o["sha256"]))}
+    try:
+        out_pairs = {(_norm_path(o["path"], receipt_dir), o["sha256"]) for o in outputs
+                     if isinstance(o, dict) and _text(o.get("path")) and "\0" not in o["path"]
+                     and _sha(o.get("sha256"))}
+    except UnicodeError:
+        return mismatch("an output path cannot be represented on this host")
     for result in results:
-        if result["sha256"] not in digests:
-            return mismatch("outputs do not attest the pinned digest for %s" % result["path"])
+        if (_norm_path(result["path"], project_dir), result["sha256"]) not in out_pairs:
+            return mismatch("outputs do not attest the pinned path and digest for %s" % result["path"])
     return None
 
 
@@ -481,7 +490,8 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=()):
             drivers.setdefault(row["run_id"], []).append(row)
     for key in RESULT_ROWS:
         for row in verdict[key]:
-            results.setdefault(row["source_run_id"], []).append(row)
+            if row["path"] is not None:
+                results.setdefault(row["source_run_id"], []).append(row)
     # The producer mirrors promoted binaries in pinned_artifacts. Only large
     # mirrors bypass the small-file check; the binary pin checks their size.
     large_binaries = {(_resolve(r["path"], project_dir), r["sha256"])
@@ -647,7 +657,7 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
         else:
             waivers.append(_waiver_row(str(path), waiver, project_dir, verify_large))
 
-    verdicts, order, dupes = {}, [], {}
+    verdicts, order, dupes, verdict_errors = {}, [], {}, {}
     for path in audit_paths:
         obj, error = CA._read_json(path)
         problems = [error] if error else validate_verdict(obj)
@@ -656,11 +666,17 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
             errors += ["phase audit %s: %s" % (path, p)
                        for p in problems or ["phase_id is not a slug"]]
             continue
+        if problems:
+            verdict_errors.setdefault(pid, []).extend("%s: %s" % (path, p) for p in problems)
         if pid in verdicts:
             dupes.setdefault(pid, [verdicts[pid][0]]).append(str(path))
             continue
-        verdicts[pid] = (str(path), None if problems else obj, problems)
+        verdicts[pid] = (str(path), None if problems else obj)
         order.append(pid)
+    for pid, paths in dupes.items():
+        verdict_errors.setdefault(pid, []).append(
+            "phase %s has %d verdict files (%s); supply exactly one"
+            % (pid, len(paths), ", ".join(paths)))
 
     phases = []
     repos = CA.discover_plan_repos(plan, project_dir) if verdicts else {"repos": []}
@@ -672,21 +688,17 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
     ids = list(dict.fromkeys(selected or declared + order + [w["phase_id"] for w in waivers
                                                             if w["phase_id"] not in wildcards]))
     if applicable and not ids:
-        ids = ["*" if any(w["phase_id"] in wildcards for w in waivers) else "(any)"]
+        ids = ["(any)"]
+    # Phase selection scopes eligibility checks, not validation of supplied files.
+    id_set = set(ids)
+    errors.extend(p for pid, problems in verdict_errors.items() if pid not in id_set
+                  for p in problems)
     for pid in ids:
+        path, verdict = verdicts.get(pid, (None, None))
         row = {"phase_id": pid, "required": pid in declared or not declared,
-               "eligible": False, "audit_file": None, "waiver": None,
-               "verdict_status": None, "freshness": None, "errors": [],
+               "eligible": False, "audit_file": path, "waiver": None,
+               "verdict_status": None, "freshness": None, "errors": verdict_errors.get(pid, []),
                "freshness_issues": [], "provenance_gaps": [], "notes": []}
-        verdict = None
-        if pid in verdicts:
-            path, verdict, problems = verdicts[pid]
-            row["audit_file"] = path
-            row["errors"] = ["%s: %s" % (path, p) for p in problems]
-        if pid in dupes:
-            row["errors"].append("phase %s has %d verdict files (%s); supply "
-                                 "exactly one" % (pid, len(dupes[pid]),
-                                                  ", ".join(dupes[pid])))
         if verdict is not None:
             row.update(_facts(verdict))
             mismatch = _project_mismatch(verdict, project_dir, repos, runs_root=runs_root)
@@ -698,7 +710,7 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
                        provenance_gaps=fresh["gaps"])
         project_mismatch = any(p["code"] == "PROJECT_MISMATCH" for p in row["freshness_issues"])
         legacy = bool(row.get("legacy_pinned_runs"))
-        named_only = legacy or project_mismatch or (verdict is None and pid != "*")
+        named_only = legacy or project_mismatch or verdict is None
         covering = [w for w in waivers if _waiver_covers(w, pid, wildcards, named_only)]
         if row["errors"]:
             row["display_status"] = "INVALID"
