@@ -801,7 +801,7 @@ class Status(Base):
             with self.subTest(text=text):
                 self.assertTrue(P._valid_citation(text, index))
         for text in ("spec/PLAN.md:4: out of range", "spec/PLAN.md:3-2: reversed range",
-                     "spec/PLAN.md:3: compare spec/nonexistent", "spec/missing.md: approved plan",
+                     "spec/PLAN.md:3: training details; spec/nonexistent", "spec/missing.md: approved plan",
                      "receipts/run-a/verification.json: -invalid=1",
                      "receipts/missing.json: provenance.observed_counts.n_rows = 5000"):
             with self.subTest(text=text):
@@ -809,6 +809,53 @@ class Status(Base):
         self.honest(checklist={item: {"status": "pass", "citations": [citation]}
                                for item, citation in zip(P.CHECKLIST, valid)})
         self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_compact_named_counts_do_not_win_over_indexed_filenames(self):
+        self.commit = self.commit_repo({"Makefile": "all:\n\tpython3 scripts/train.py\n"}, "add Makefile")
+        self.build()
+        index = audit._index(self.board)
+        for text in ("n_folds:5", "folds:16", "auc:0.81", "cv-folds:16", "Makefile:2"):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("x:1", "Makefile:9", "Makefile:0.81", "run/n_folds:5", "missing.py:1"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={i: {"status": "pass", "citations": ["n_folds:5"]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_line_snippet_does_not_parse_references_inside_its_clause(self):
+        self.build()
+        index = audit._index(self.board)
+        for text in ("executed_scripts/run-a/driver/train.py:13: rows = load_rows()[:5000]",
+                     'artifacts/runs/run-b/01-findings.json:1: {"auc":1}'):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+                self.assertTrue(P._valid_citation(text + "; spec/PLAN.md:3", index))
+                self.assertFalse(P._valid_citation(text + "; repo/missing.py:1", index))
+        self.assertFalse(P._valid_citation("train.py:13 repo/missing.py:1", index))
+        self.assertFalse(P._valid_citation("train.py:14: rows = load_rows()[:5000]", index))
+
+    def test_spaced_json_citations_accept_wrapped_keys(self):
+        self.build()
+        index = audit._index(self.board)
+        path = "receipts/run-a/verification.json: "
+        for key in ("`provenance.observed_counts.n_rows` = 5000", "(n_rows = 5000)",
+                    '"n_rows" = 5000', "`provenance.argv[0]` = tag:1"):
+            with self.subTest(key=key):
+                self.assertTrue(P._valid_citation(path + key, index))
+        self.assertFalse(P._valid_citation(path + "`-invalid` = 1", index))
+
+    def test_stratum_directory_colon_introduces_description_at_clause_start(self):
+        self.build()
+        index = audit._index(self.board)
+        for text in ("repo/: approved library", "repo/lib/: helper modules", "repo/lib: helper modules",
+                     "repo/lib/: source signature repo/missing.py:1", "see repo/lib/: helper modules"):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("repo/missing/: helper modules", "repo/lib/:: extra colon",
+                     "repo/lib/: helper modules; repo/missing.py:1", "see repo/lib/: repo/missing.py:1"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
 
     def test_unhashable_finding_checklist_item_does_not_support_fail(self):
         self.build()
@@ -854,7 +901,7 @@ class Status(Base):
         for text in ("Makefile:1", "Makefile:1-2", "repo/Makefile:2", "auc:0.81", "folds: 16", "123:1"):
             with self.subTest(text=text):
                 self.assertTrue(P._valid_citation(text, index))
-        for text in ("x:1", "Makefile:9", "Rakefile:1", "see x:1 and Makefile:1", "123:2", "456:1"):
+        for text in ("x:1", "Makefile:9", "Rakefile:1-2", "see x:1 and Makefile:1", "123:2", "456:1"):
             with self.subTest(text=text):
                 self.assertFalse(P._valid_citation(text, index))
         self.honest(checklist={i: {"status": "pass", "citations": ["Makefile:1"]} for i in P.CHECKLIST})

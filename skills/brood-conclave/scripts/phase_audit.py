@@ -45,7 +45,8 @@ CITE_DIGEST = re.compile(r"sha256:[0-9a-f]{8,64}")
 CITATION = re.compile(r"\$\.\w|\bprovenance\.\w+\.\w|\b" + CITE_DIGEST.pattern +
                       r"\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
                       r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
-# A bare path:line is a file reference whatever its extension; "auc:0.81" is a count.
+# A compact count has a multi-character name without dots (which suggest a filename).
+CITE_NAMED_COUNT = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_-]{1,}):[0-9]+(?:\.[0-9]+)?")
 CITE_LINES = re.compile(r":\d+(?:-\d+)?")
 CITE_REF = re.compile(r"(?P<path>.+?)(?P<lines>" + CITE_LINES.pattern + r")")
 CITE_JSON_KEY = re.compile(r"[A-Za-z_$][A-Za-z0-9_.$\[\]-]*")
@@ -128,7 +129,8 @@ def _indexed_ref(text, paths, index):
         if CITE_LINES.fullmatch(lines):
             if not exact and CITE_DIGEST.fullmatch(path + lines):
                 continue
-            return _ref_resolves(path, lines, index), remaining
+            # A separator colon introduces a snippet that consumes the rest of the clause.
+            return _ref_resolves(path, lines, index), "" if token.endswith(":") else remaining
         if not exact:  # suffix aliases need an explicit line or range
             continue
         if not token:  # closing punctuation on a bare path
@@ -148,7 +150,7 @@ def _indexed_ref(text, paths, index):
         # Check selector syntax, not the field or value, and keep brackets in indexed keys.
         key, sep, value = key_token.partition("=")
         valid = is_json and CITE_JSON_KEY.fullmatch(
-            key.rstrip(CITE_TRAILING.replace("]", ""))) is not None
+            key.lstrip(CITE_LEADING).rstrip(CITE_TRAILING.replace("]", ""))) is not None
         if valid and (sep or remaining.startswith("=")) and not value:
             # Skip a separate value token even if it looks like a path (e.g. key = tag:1).
             parts = (remaining if sep else remaining[1:]).split(maxsplit=1)
@@ -167,7 +169,7 @@ def _valid_citation(text, index):
                if char == "/" and not _stratum_path(path[i + 1:])}
     paths = sorted(set(index) | aliases, key=len, reverse=True)
     for clause in text.split(";"):
-        remaining = clause.strip()
+        start = remaining = clause.strip()
         while remaining:
             # Match full paths and aliases before splitting on whitespace in prose.
             unwrapped = remaining.lstrip(CITE_LEADING)
@@ -180,17 +182,27 @@ def _valid_citation(text, index):
                     return False
                 evidence = True
                 continue
+            at_start = remaining == start
             word, *rest = remaining.split(maxsplit=1)
             remaining = rest[0] if rest else ""
             raw = word.lstrip(CITE_LEADING)
             token = raw.rstrip(CITE_TRAILING)
+            count = CITE_NAMED_COUNT.fullmatch(token)
+            if count and not CITE_DIGEST.fullmatch(token):
+                if count["name"] in paths:  # never reinterpret a real filename as a count
+                    return False
+                evidence = True
+                continue
             match = CITE_REF.fullmatch(token)
             path, lines = (match["path"], match["lines"]) if match else (token, "")
             bare_line = match and not (path.startswith("$.") or CITE_DIGEST.fullmatch(token))
             if _stratum_path(raw) or bare_line:
-                if not _ref_resolves(path, lines, index):
+                separator = not lines and path.endswith(":")
+                if not _ref_resolves(path[:-1] if separator else path, lines, index):
                     return False
                 evidence = True
+                if separator and at_start:
+                    break  # directory: <description>
             elif CITE_JSON_REF.search(token):  # a selector cannot name a missing JSON file
                 return False
     return evidence
