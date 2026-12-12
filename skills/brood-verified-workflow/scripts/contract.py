@@ -2092,11 +2092,11 @@ def cmd_check(args):
     # a scheduler FAILED, mirroring input drift above.
     provenance_block = None
     if contract.get("promoted") is True:
-        terminal = state not in ("RUNNING", "PREEMPTED", "FAILED")
+        pending = state in ("RUNNING", "PREEMPTED")
         provenance_block, breaches = _provenance().check(
-            contract, base_dir, cpath, terminal,
+            contract, base_dir, cpath, not pending and state != "FAILED",
             bool(getattr(args, "hash_large", False)))
-        if not terminal and state != "FAILED":
+        if pending:
             reasons.append("provenance: outputs and observed counts are "
                            "verified once the job is terminal")
         if breaches:
@@ -2347,8 +2347,11 @@ def cmd_digest(args):
     if contract.get("promoted") is not True or not isinstance(
             contract.get("provenance_contract"), dict):
         sys.exit(f"error: {run_dir / CONTRACT} is not a promoted contract")
-    path, payload = _provenance().write_digests(
-        contract, contract.get("cwd") or str(run_dir))
+    P = _provenance()
+    try:
+        path, payload = P.write_digests(contract)
+    except P.ProvenanceError as e:
+        sys.exit(f"error: {e}")
     if not isinstance(path, str) or not path:
         sys.exit(f"error: {run_dir / CONTRACT} declares no output digests "
                  f"file; re-declare it with `init --promoted --force`")

@@ -192,15 +192,21 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   `VAR=val` and known launchers (`python*`, `bash`/`sh`/`zsh`, `srun`,
   `torchrun`, `accelerate launch`, `mpirun`) with their options, the first
   program operand must resolve to `--script` (or `--wrapper` when given).
-  Assignments go only before the first command or after `env` options.
+  Assignments go only before the first command or after `env` options. For a
+  shell-prefix assignment, write `NAME=` literally; the value can be quoted.
   Launchers must be bare names on a trusted `PATH` or explicit paths in a
   trusted system or active environment prefix, not in the repo or `/tmp`.
+  Invoke the locked script by path (e.g. `python3 scripts/train.py` or
+  `torchrun --nproc_per_node 2 scripts/train.py`). `python -m` and launcher
+  module modes are refused: resolving a module can run package initialization,
+  so a static path check cannot establish which file will execute.
   Use one simple command. Inline code, stdin, cwd changes, scheduler hooks,
   multi-program `:` separators, unrecognized launcher options, login or
   interactive/custom shell startup, and explicit startup or import environment
-  overrides (e.g. `PATH`, `BASH_ENV`, `PYTHONPATH`) are refused.
-  Use a script path instead of `python -m` with `-I`, `-P`, or `-s`, or when
-  a same-named namespace directory and module file make the declaration ambiguous.
+  overrides (e.g. `PATH`, `BASH_ENV`, `PYTHONPATH`) are refused. Shell `-o`/`+o`
+  accept only `errexit`, `nounset`, `pipefail`, `xtrace`, and `noclobber`.
+  Promoted commands cannot pass MPI MCA overrides or explicitly assign or export
+  variables beginning with `SLURM_`, `OMPI_MCA_`, `PRTE_MCA_`, or `PMIX_MCA_`.
   `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped; other
   shell operators/expansions are refused. `--argv-json` must equal the parsed
   `--command`, including any empty arguments. Use a locked wrapper for
@@ -219,7 +225,8 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   `source_run_id`, `mtime_ns`, `ino` and `dev`). Capture stat identity with the
   digest rather than letting `init` record it later. For larger outputs run
   `python3 "$C" digest <run-dir>` on the compute node at the end of the job;
-  it records the digest and stat identity together.
+  it records the digest and stat identity together, and exits nonzero without
+  writing a partial digest file if any declared output is unreadable.
 
   Default login-node checks carry compute-node-attested digests into the receipt
   and compare size and recorded `mtime_ns`/`ino`, not bytes. For an input absent

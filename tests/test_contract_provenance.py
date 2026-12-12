@@ -697,7 +697,6 @@ class TestRound2Entrypoint(Base):
         P = C._provenance()
         cwd = str(self.repo)
         train = str(self.train)
-        (self.train.parent / "__init__.py").touch()
         for cmd in (
                 "python3 scripts/train.py",
                 "/usr/bin/python3.11 -u -B -W ignore scripts/train.py --x 1",
@@ -710,17 +709,14 @@ class TestRound2Entrypoint(Base):
                 "torchrun --nproc_per_node 4 --standalone scripts/train.py",
                 "torchrun --nproc-per-node=4 scripts/train.py --lr 1",
                 "srun torchrun --nnodes 2 scripts/train.py",
-                "python3 -m torch.distributed.run --nproc_per_node 2 "
-                "scripts/train.py",
                 "accelerate launch --num_processes 2 --multi_gpu "
                 "--mixed_precision=bf16 scripts/train.py",
-                "mpirun -np 4 --mca btl self python3 scripts/train.py",
-                "python3 -m scripts.train", "bash -ex scripts/train.py",
-                "sh scripts/train.py"):
+                "mpirun -np 4 python3 scripts/train.py",
+                "bash -ex scripts/train.py", "sh scripts/train.py"):
             with self.subTest(command=cmd):
-                self.assertEqual(
-                    P.executed_entrypoint(P.resolve_argv(cmd, None, cwd), cwd),
-                    train)
+                argv, assignments = P.resolve_argv(cmd, None, cwd)
+                self.assertEqual(P.executed_entrypoint(
+                    argv, cwd, shell_assignments=assignments), train)
 
     def test_bypass_and_unclassifiable_forms_are_refused(self):
         P = C._provenance()
@@ -750,9 +746,10 @@ class TestRound2Entrypoint(Base):
                 "train.py", "python3", "env X=1"):
             cmd = cmd.format(g=ghost)
             with self.subTest(command=cmd):
+                argv, assignments = P.resolve_argv(cmd, None, cwd)
                 try:
                     ran = P.executed_entrypoint(
-                        P.resolve_argv(cmd, None, cwd), cwd)
+                        argv, cwd, shell_assignments=assignments)
                 except P._Refuse:
                     continue
                 self.assertNotEqual(ran, str(self.train), cmd)
@@ -784,7 +781,7 @@ class TestRound3Entrypoint(Base):
                 with self.subTest(option=option):
                     self.assertEqual(P.executed_entrypoint([
                         "srun", option, "python3", "-B", "scripts/train.py"
-                    ], self.repo), str(self.train))
+                    ], self.repo, shell_assignments=()), str(self.train))
 
     def test_required_srun_options_still_consume_a_separate_argument(self):
         self.assert_init_ok(command=(
@@ -812,6 +809,8 @@ class TestRound3Entrypoint(Base):
         for options, name in (
                 ("srun --export=ALL,PYTHONPATH=", "PYTHONPATH"),
                 ("srun --export ALL,PATH", "PATH"),
+                ("srun --export=SLURM_CONTAINER=bundle", "SLURM_CONTAINER"),
+                ("mpirun -x OMPI_MCA_mca_base_env_list", "OMPI_MCA_mca_base_env_list"),
                 ("mpirun -x LD_PRELOAD=", "LD_PRELOAD"),
                 ("mpirun -x=DYLD_INSERT_LIBRARIES=", "DYLD_INSERT_LIBRARIES"),
                 ("mpirun -genv PYTHONHOME value", "PYTHONHOME"),
@@ -834,16 +833,42 @@ class TestRound3Entrypoint(Base):
                 # A bare word in program position is a program, not a
                 # shell assignment or an excuse to continue the walk.
                 with self.assertRaisesRegex(P._Refuse, "looked up on PATH"):
-                    P.executed_entrypoint([*prefix, "FOO=1"], self.repo)
+                    P.executed_entrypoint([*prefix, "FOO=1"], self.repo,
+                                          shell_assignments=())
         self.assert_init_ok(command=(
             "FOO=1 srun env -- BAR=2 python3 scripts/train.py"))
+
+    def test_quoted_assignment_prefix_is_a_program_word(self):
+        word = "A=/fixture/driver.sh"
+        argv_json = json.dumps([word, "python3", "scripts/train.py"])
+        for prefix in ("'" + word + "'", '"' + word + '"',
+                       word.replace("=", r"\="), word.replace("=", '""=')):
+            with self.subTest(prefix=prefix):
+                command = prefix + " python3 scripts/train.py"
+                self.assert_refused(self.promoted_init(
+                    "--argv-json", argv_json, command=command),
+                    "it executes {}".format(self.repo / word))
+
+    def test_quoted_assignment_value_and_quoted_env_operand_are_allowed(self):
+        self.assert_init_ok(command=(
+            'A="${PWD}/space here" env \'B=other value\' python3 scripts/train.py'))
+        self.assertEqual(self.contract()["provenance_contract"]["argv"],
+                         ["A={}/space here".format(self.repo), "env",
+                          "B=other value", "python3", "scripts/train.py"])
 
     def test_shell_shopt_name_is_not_a_script_operand(self):
         for option in ("-O", "+O"):
             with self.subTest(option=option):
                 self.assert_init_ok("--force", command=(
                     "bash {} nullglob scripts/train.py".format(option)))
-        self.assert_init_ok("--force", command="zsh -o nullglob scripts/train.py")
+
+    def test_shell_accepts_only_fixed_named_options(self):
+        self.assert_command_refused(
+            "zsh -o nullglob scripts/train.py", "shell option")
+        for option in ("errexit", "nounset", "pipefail", "xtrace", "noclobber"):
+            with self.subTest(option=option):
+                self.assert_init_ok("--force", command=(
+                    "zsh -o {} +o {} scripts/train.py".format(option, option)))
 
     def assert_command_refused(self, command, reason, **kwargs):
         contract = self.run_dir / "contract.json"
@@ -884,7 +909,7 @@ class TestRound3Entrypoint(Base):
                 with self.subTest(shell=shell, flags=flags):
                     self.assert_command_refused(
                         "{} {} scripts/train.py".format(shell, flags),
-                        "startup files")
+                        "shell option")
 
     def test_added_startup_environment_names_are_refused(self):
         for name in ("PATH", "PYTHONHOME", "PYTHONUSERBASE", "LD_LIBRARY_PATH",
@@ -914,14 +939,23 @@ class TestRound3Entrypoint(Base):
                         "{}{}= python3 scripts/train.py".format(prefix, name),
                         name)
 
-    def test_python_module_requires_default_path_semantics(self):
-        for flags in ("-I", "-P", "-s", "-uI", "-Pm"):
+    def test_python_module_flags_are_refused_but_script_operands_still_work(self):
+        for flags in ("-m scripts.train", "-mscripts.train", "-I -m scripts.train",
+                      "-P -m scripts.train", "-s -m scripts.train",
+                      "-uI -m scripts.train", "-Pm scripts.train",
+                      "-m torch.distributed.run --nproc_per_node 2 scripts/train.py"):
             with self.subTest(flags=flags):
-                module_flag = "" if flags == "-Pm" else " -m"
                 self.assert_command_refused(
-                    "python3 {}{} scripts.train".format(flags, module_flag),
-                    "module search path")
-        self.assert_init_ok(command="python3 -I scripts/train.py")
+                    "python3 " + flags, "must invoke the locked script path")
+        self.assert_init_ok(command="python3 -I scripts/train.py -m value")
+
+    def test_launchers_refuse_module_mode(self):
+        for launcher in ("torchrun", "accelerate launch"):
+            for flag in ("-m", "--module"):
+                with self.subTest(launcher=launcher, flag=flag):
+                    self.assert_command_refused(
+                        "{} {} scripts.train".format(launcher, flag),
+                        "must invoke the locked script path")
 
     def test_explicit_interpreters_require_a_trusted_path(self):
         for program in ("./python3", str(self.scratch / "python3"),
@@ -960,6 +994,10 @@ class TestRound3Entrypoint(Base):
                 ("SLURM_EPILOG_FLAGS=1", "srun "),
                 ("SLURM_TASK_PROLOG=hook.sh", "srun "),
                 ("SLURM_TASK_EPILOG=hook.sh", "srun "),
+                ("SLURM_CONTAINER=bundle", "srun "),
+                ("OMPI_MCA_mca_base_env_list=OMP_NUM_THREADS=2", "mpirun "),
+                ("PRTE_MCA_example=1", "mpirun "),
+                ("PMIX_MCA_example=1", "mpiexec "),
                 ("LD_AUDIT=/tmp/audit.so", ""),
                 ("PYTHONINSPECT=1", "")):
             for prefix in ("", "env -- "):
@@ -968,26 +1006,26 @@ class TestRound3Entrypoint(Base):
                         prefix + assignment + " " + launcher +
                         "python3 scripts/train.py", assignment.split("=", 1)[0])
 
-    def test_zsh_refuses_long_options_for_stdin_or_startup(self):
+    def test_shell_refuses_named_options_for_stdin_or_startup(self):
         (self.repo / "scripts" / "train.sh").write_text("#!/bin/sh\n:\n")
         self.commit("inert shell driver")
-        for flags in ("-o shinstdin", "+o noshinstdin", "+o nointeractive",
-                      "+o nologin", "-o rcs", "+o NO_GLOBAL_RCS"):
-            with self.subTest(flags=flags):
-                self.assert_command_refused(
-                    "zsh {} scripts/train.sh".format(flags), "shell option",
-                    script="scripts/train.sh")
+        for prefix in ("zsh -o stdin", "zsh +o nostdin", "sh -o stdin",
+                       "zsh -o shinstdin", "zsh +o noshinstdin",
+                       "zsh +o nointeractive", "zsh +o nologin", "zsh -o rcs",
+                       "zsh +o NO_GLOBAL_RCS"):
+            with self.subTest(prefix=prefix):
+                self.assert_command_refused(prefix + " scripts/train.sh",
+                                            "shell option", script="scripts/train.sh")
 
-    def test_mpirun_refuses_mca_environment_and_launch_overrides(self):
+    def test_mpirun_refuses_all_mca_overrides(self):
         for flag in ("--mca", "-mca", "--gmca", "-gmca"):
-            for key, value in (("mca_base_env_list", "PATH=/tmp/alt"),
-                               ("plm_rsh_agent", "launcher"),
-                               ("orte_launch_agent", "launcher"),
-                               ("example_env_override", "X=1")):
+            for key in ("mca_base_env_list", "plm_rsh_agent", "orte_launch_agent",
+                        "mca_param_files", "mca_base_override_param_file",
+                        "mca_base_component_path", "btl"):
                 with self.subTest(flag=flag, key=key):
                     self.assert_command_refused(
-                        "mpirun {} {} {} python3 scripts/train.py".format(
-                            flag, key, value), "MCA parameter {!r}".format(key))
+                        "mpirun {} {} placeholder python3 scripts/train.py".format(
+                            flag, key), "promoted commands cannot pass mpirun MCA overrides")
 
     def test_srun_refuses_container_override(self):
         for sep in (" ", "="):
@@ -998,73 +1036,30 @@ class TestRound3Entrypoint(Base):
 
 
 class TestCycle2Init(Base):
-    def test_regular_package_wins_over_same_named_module(self):
-        (self.repo / "task.py").write_text("# module\n")
+    def test_regular_package_cannot_be_selected_by_module_name(self):
         pkg = self.repo / "task"
         pkg.mkdir()
-        (pkg / "__init__.py").touch()
-        (pkg / "__main__.py").write_text("# package entrypoint\n")
-        self.commit("module and package")
-        self.assert_refused(self.promoted_init(
-            script="task.py", command="python3 -m task"), "it executes")
-        self.assert_init_ok(script="task/__main__.py", command="python3 -m task")
-
-    def test_package_without_main_is_not_resolved_to_same_named_module(self):
-        (self.repo / "task.py").write_text("# module\n")
-        pkg = self.repo / "task"
-        pkg.mkdir()
-        for regular in (False, True):
-            if regular:
-                (pkg / "__init__.py").touch()
-            self.commit("module and directory without a package entrypoint")
-            with self.subTest(regular=regular):
+        (pkg / "__init__.py").write_text("# inert initializer\n")
+        (pkg / "__main__.py").write_text("# inert entrypoint\n")
+        (pkg / "train.py").write_text("# inert module\n")
+        self.commit("regular package with a module and an entrypoint")
+        for module, script in (("task", "task/__main__.py"),
+                               ("task.train", "task/train.py")):
+            with self.subTest(module=module):
                 self.assert_refused(self.promoted_init(
-                    script="task.py", command="python3 -m task"),
-                    "package __main__.py")
+                    script=script, command="python3 -m " + module),
+                    "must invoke the locked script path")
+        self.assert_init_ok(script="task/train.py",
+                            command="python3 task/train.py")
 
-    def test_namespace_package_and_same_named_module_are_ambiguous(self):
-        (self.repo / "task.py").write_text("# module\n")
-        pkg = self.repo / "task"
+    def test_namespace_entrypoint_cannot_be_selected_by_module_name(self):
+        pkg = self.repo / "unittest"
         pkg.mkdir()
-        (pkg / "__main__.py").write_text("# namespace entrypoint\n")
-        self.commit("module and namespace directory")
-        for script in ("task.py", "task/__main__.py"):
-            with self.subTest(script=script):
-                self.assert_refused(self.promoted_init(
-                    script=script, command="python3 -m task"),
-                    "namespace directory")
-
-    def test_dotted_module_refuses_namespace_parent_with_stdlib_name(self):
-        pkg = self.repo / "json"
-        pkg.mkdir()
-        (pkg / "tool.py").write_text("# inert local module\n")
-        self.commit("local json namespace fixture")
+        (pkg / "__main__.py").write_text("# inert namespace entrypoint\n")
+        self.commit("local namespace entrypoint")
         self.assert_refused(self.promoted_init(
-            script="json/tool.py", command="python3 -m json.tool"),
-            "package json requires __init__.py")
-
-    def test_dotted_module_refuses_namespace_parent_with_untracked_sibling(self):
-        (self.repo / "scripts.py").write_text("# inert untracked sibling\n")
-        self.assert_refused(self.promoted_init(command="python3 -m scripts.train"),
-                            "package scripts has a sibling .py module")
-
-    def test_dotted_module_checks_every_ancestor(self):
-        subpkg = self.train.parent / "nested"
-        subpkg.mkdir()
-        (subpkg / "train.py").write_text("# inert nested driver\n")
-        (self.train.parent / "__init__.py").touch()
-        self.commit("outer regular package and nested driver")
-        args = dict(script="scripts/nested/train.py",
-                    command="python3 -m scripts.nested.train")
-        self.assert_refused(self.promoted_init(**args),
-                            "package scripts.nested requires __init__.py")
-        (subpkg / "__init__.py").touch()
-        self.commit("inner regular package")
-        (self.train.parent / "nested.py").touch()
-        self.assert_refused(self.promoted_init(**args),
-                            "package scripts.nested has a sibling .py module")
-        (self.train.parent / "nested.py").unlink()
-        self.assert_init_ok(**args)
+            script="unittest/__main__.py", command="python3 -m unittest"),
+            "must invoke the locked script path")
 
     def test_relative_bounds_file_is_resolved_against_declared_cwd(self):
         (self.repo / "bounds.json").write_text(json.dumps(BOUNDS))
@@ -1201,6 +1196,16 @@ class TestRound2StaleDigest(Base):
         code, _, err = self.cli("digest", str(self.run_dir))
         self.assertEqual(code, 0, err)
         return json.loads((self.run_dir / "output_digests.json").read_text())
+
+    def test_digest_fails_without_writing_partial_output_digests(self):
+        missing = self.out.with_name("missing.ckpt")
+        self.assert_init_ok("--output", str(missing))
+        self.out.write_bytes(b"available output")
+        code, stdout, stderr = self.cli("digest", str(self.run_dir))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(stdout, "")
+        self.assertIn("cannot digest output {}".format(missing), stderr)
+        self.assertFalse((self.run_dir / "output_digests.json").exists())
 
     def test_digest_records_stat_identity_but_receipt_schema_is_frozen(self):
         doc = self.digested_big_output()

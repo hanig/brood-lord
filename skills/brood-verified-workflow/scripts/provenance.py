@@ -307,17 +307,18 @@ _ENV_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 _STARTUP_ENV = {"PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
                 "PYTHONSTARTUP", "PYTHONSAFEPATH", "PYTHONHOME", "PYTHONUSERBASE",
                 "PYTHONINSPECT", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
-                "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "SLURM_WORKING_DIR",
-                "SLURM_EXPORT_ENV", "SLURM_TASK_PROLOG", "SLURM_TASK_EPILOG"}
-_STARTUP_ENV_PREFIXES = ("SLURM_PROLOG", "SLURM_EPILOG")
+                "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"}
+_STARTUP_ENV_PREFIXES = ("SLURM_", "OMPI_MCA_", "PRTE_MCA_", "PMIX_MCA_")
 _PWD = re.compile(r"\$(?:\{PWD\}|PWD(?![A-Za-z0-9_]))")
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?\Z")
 _SHELLS = ("bash", "sh", "zsh")
 _LAUNCHERS = ("env", "srun", "mpirun", "mpiexec", "torchrun", "accelerate")
 _SYSTEM_PREFIXES = ("/usr", "/bin", "/opt", "/Library")
 
-# Python's own options (getopt-like clusters). -c is inline code, -m a module.
-# -i is intentionally not allowed: it can run stdin after the script.
+# Python's own options (getopt-like clusters). -i is intentionally not
+# allowed: it can run stdin after the script.
+_MODULE_REFUSAL = ("promoted runs must invoke the locked script path directly, "
+                   "e.g. 'python3 scripts/train.py', not '-m' or '--module'")
 _PY_NOARG = set("bBdEhIOPqsSuvVx")
 _PY_ARG = set("WX")
 _PY_LONG_ARG = {"--check-hash-based-pycs"}
@@ -326,6 +327,7 @@ _SH_LONG_NOARG = {"--noprofile", "--norc", "--posix",
                   "--restricted", "--verbose", "--noediting", "--debugger",
                   "--no-rcs", "--no-globalrcs"}
 _SH_STARTUP = {"--login", "--interactive", "--rcfile", "--init-file"}
+_SH_NAMED_OPTIONS = {"errexit", "nounset", "pipefail", "xtrace", "noclobber"}
 
 # srun: getopt_long. Short options with a required argument; optional-argument
 # letters (I, K, k) only ever take an attached value. -D/--chdir is refused.
@@ -393,55 +395,13 @@ _MPI_NOARG = {"allow-run-as-root", "oversubscribe", "v", "verbose", "q",
 _MPI_ARG = {"np": 1, "n": 1, "c": 1, "H": 1, "host": 1, "hosts": 1,
             "hostfile": 1, "machinefile": 1, "f": 1, "x": 1, "N": 1,
             "npernode": 1, "ppn": 1, "map-by": 1, "bind-to": 1,
-            "rank-by": 1, "mca": 2, "gmca": 2, "genv": 2, "env": 2,
+            "rank-by": 1, "genv": 2, "env": 2,
             "output-filename": 1, "launcher": 1, "bootstrap": 1}
-_TORCH_LAUNCH_MODULES = ("torch.distributed.run", "torch.distributed.launch")
 
 
 def expand_pwd(token, cwd):
     """`$PWD` / `${PWD}` as the shell expands them in the contract's cwd."""
     return _PWD.sub(lambda _m: str(cwd), token) if "$" in token else token
-
-
-def _module_file(module, cwd):
-    """The file `python -m MODULE` runs from cwd (sys.path[0] is cwd)."""
-    if not re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z",
-                    module):
-        raise _Refuse("python -m {!r} is not a module name".format(module))
-    parts = module.split(".")
-    base = str(cwd)
-    for i, part in enumerate(parts[:-1], 1):
-        base = os.path.join(base, part)
-        # A namespace ancestor can lose to a module or regular package on
-        # Python's path. Refuse ambiguous ancestors without importing them.
-        package = ".".join(parts[:i])
-        if os.path.isfile(base + ".py"):
-            raise _Refuse("python -m {}: package {} has a sibling .py module; "
-                          "invoke the locked script by path"
-                          .format(module, package))
-        if not os.path.isfile(os.path.join(base, "__init__.py")):
-            raise _Refuse("python -m {}: package {} requires __init__.py; "
-                          "invoke the locked script by path"
-                          .format(module, package))
-    base = os.path.join(base, parts[-1])
-    module_file = base + ".py"
-    if os.path.isdir(base):
-        main = os.path.join(base, "__main__.py")
-        if not os.path.isfile(main):
-            raise _Refuse("python -m {} has no package __main__.py; invoke "
-                          "the locked script by path".format(module))
-        # Regular packages precede modules. A namespace directory does not;
-        # refuse that collision rather than attributing the wrong driver.
-        if not os.path.isfile(os.path.join(base, "__init__.py")) \
-                and os.path.isfile(module_file):
-            raise _Refuse("python -m {} names both a namespace directory and "
-                          "a module file; invoke the locked script by path"
-                          .format(module))
-        return main
-    if os.path.isfile(module_file):
-        return module_file
-    raise _Refuse("python -m {} does not resolve to a file under {}; invoke "
-                  "the locked script by path".format(module, cwd))
 
 
 def _argparse_option(tok, bools, args):
@@ -461,8 +421,12 @@ def _guard_startup_env(name):
                       "locked wrapper for explicit setup".format(name))
 
 
-def _skip_assignments(argv, i, *, env=False):
+def _skip_assignments(argv, i, *, env=False, shell_assignments=()):
     while i < len(argv):
+        # `env` receives decoded argv; the shell instead recognizes assignment
+        # words before quote removal and expansion.
+        if not env and i not in shell_assignments:
+            break
         assignment = _ENV_ASSIGN.match(argv[i])
         if assignment is None:
             if env and "=" in argv[i]:
@@ -496,8 +460,7 @@ def _skip_env(argv, i):
 
 
 def _python(argv, i):
-    """Return the operand kind, operand and next position after `python`."""
-    altered_module_path = set()
+    """Return the index of Python's explicit script operand."""
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
@@ -521,31 +484,22 @@ def _python(argv, i):
                 raise _Refuse("python -c runs inline code, not the locked "
                               "script")
             if ch == "m":
-                if altered_module_path:
-                    raise _Refuse("python {} changes the module search path; "
-                                  "invoke the locked script by path".format(
-                                      " ".join("-" + c for c in
-                                               sorted(altered_module_path))))
-                module = tok[j + 1:] or (argv[i + 1] if i + 1 < len(argv)
-                                         else "")
-                rest = i + (1 if tok[j + 1:] else 2)
-                return ("module", module, rest)
+                # Resolving a module can execute package initializers. No
+                # filesystem lookup can prove which code Python will run.
+                raise _Refuse(_MODULE_REFUSAL)
             if ch in _PY_ARG:
                 i += 0 if tok[j + 1:] else 1
                 break
             if ch not in _PY_NOARG:
                 raise _Refuse("unknown python option -{} in {!r}".format(
                     ch, tok))
-            # -I/-P can remove cwd; -s can remove user-site packages.
-            if ch in "IPs":
-                altered_module_path.add(ch)
             j += 1
         i += 1
     if i >= len(argv):
         raise _Refuse("python reads its program from stdin here")
     if argv[i] == "-":
         raise _Refuse("python - reads its program from stdin")
-    return ("path", argv[i], i + 1)
+    return i
 
 
 def _shell(argv, i, shell):
@@ -576,17 +530,11 @@ def _shell(argv, i, shell):
                 or any(ch in arg_flags for ch in letters[:-1])):
             raise _Refuse("cannot classify shell option {!r}".format(tok))
         # Bash's -O/+O take a shopt name; zsh uses -o/+o, not -O/+O.
-        if letters[-1] == "o" and i + 1 < len(argv):
-            option = argv[i + 1].lower().replace("_", "")
-            blocked = {"interactive", "login"}
-            if shell == "zsh":
-                # `+o no<option>` can enable the option again.
-                if option.startswith("no"):
-                    option = option[2:]
-                blocked.update(("shinstdin", "rcs", "globalrcs"))
-            if option in blocked:
-                raise _Refuse("shell option {!r} changes stdin or startup files"
-                              .format(tok + " " + argv[i + 1]))
+        if letters[-1] == "o":
+            option = argv[i + 1] if i + 1 < len(argv) else ""
+            if option not in _SH_NAMED_OPTIONS:
+                raise _Refuse("shell option {!r} is not allowed in a promoted "
+                              "command".format((tok + " " + option).rstrip()))
         i += 2 if letters[-1] in arg_flags else 1
     if i >= len(argv):
         raise _Refuse("the shell reads its program from stdin here")
@@ -643,8 +591,8 @@ def _srun(argv, i):
 
 
 def _argparse_launcher(argv, i, bools, args):
-    """(index of the script operand, module?, no_python?)."""
-    module = no_python = False
+    """(index of the script operand, no_python?)."""
+    no_python = False
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
@@ -653,10 +601,11 @@ def _argparse_launcher(argv, i, bools, args):
         if not tok.startswith("-") or tok == "-":
             break
         name, n = _argparse_option(tok, bools, args)
-        module = module or name in ("m", "module")
+        if name in ("m", "module"):
+            raise _Refuse(_MODULE_REFUSAL)
         no_python = no_python or name == "no_python"
         i += 1 + n
-    return i, module, no_python
+    return i, no_python
 
 
 def _mpirun(argv, i):
@@ -670,6 +619,8 @@ def _mpirun(argv, i):
         if name in ("wdir", "wd", "cwd", "chdir"):
             raise _Refuse("mpirun -{} moves the working directory away from "
                           "the contract's cwd".format(name))
+        if name in ("mca", "gmca"):
+            raise _Refuse("promoted commands cannot pass mpirun MCA overrides")
         if name in _MPI_NOARG and not eq:
             i += 1
         elif name in _MPI_ARG and (not eq or _MPI_ARG[name] == 1):
@@ -680,12 +631,6 @@ def _mpirun(argv, i):
                 if not eq:
                     value = argv[i + 1]
                 _guard_startup_env(value.partition("=")[0].strip())
-            elif name in ("mca", "gmca"):
-                key = argv[i + 1]
-                if (key.endswith("_agent") or
-                        any(p in key for p in ("env", "launch_agent", "rsh_agent"))):
-                    raise _Refuse("mpirun MCA parameter {!r} changes the launch "
-                                  "agent or environment".format(key))
             i += 1 if eq else 1 + arity
         else:
             raise _Refuse("cannot classify mpirun option {!r}".format(tok))
@@ -715,14 +660,15 @@ def _trusted_program_path(tok, cwd, repo_roots):
                for p in (spelling, target))
 
 
-def executed_entrypoint(argv, cwd, repo_roots=()):
+def executed_entrypoint(argv, cwd, repo_roots=(), *, shell_assignments):
     """The absolute path of the program `argv` executes, or raise _Refuse.
 
     `argv` is already $PWD-expanded. Launchers chain (`srun torchrun ...`,
     `env X=1 python3 ...`); interpreters end the walk at their first operand.
-    Only the shell command prefix or `env` can consume assignments.
+    Only the shell command prefix (using lexical assignment positions) or
+    `env` (using decoded argv) can consume assignments.
     """
-    i = _skip_assignments(argv, 0)
+    i = _skip_assignments(argv, 0, shell_assignments=shell_assignments)
     while True:
         if i >= len(argv):
             raise _Refuse("no program to execute")
@@ -737,16 +683,8 @@ def executed_entrypoint(argv, cwd, repo_roots=()):
         if base == "env":
             i = _skip_assignments(argv, _skip_env(argv, i + 1), env=True)
         elif _PYTHON.match(base):
-            kind, operand, rest = _python(argv, i + 1)
-            if kind == "path":
-                return os.path.realpath(_abs(operand, cwd))
-            if operand in _TORCH_LAUNCH_MODULES:
-                i, module, no_python = _argparse_launcher(
-                    argv, rest, _TORCHRUN_BOOL, _TORCHRUN_ARG)
-                if module or not no_python:
-                    return _final(argv, i, cwd, module)
-                continue
-            return os.path.realpath(_module_file(operand, cwd))
+            i = _python(argv, i + 1)
+            return os.path.realpath(_abs(argv[i], cwd))
         elif base in _SHELLS:
             i = _shell(argv, i + 1, base)
             return os.path.realpath(_abs(argv[i], cwd))
@@ -757,17 +695,17 @@ def executed_entrypoint(argv, cwd, repo_roots=()):
             parser = _srun if base == "srun" else _mpirun
             i = parser(argv, i + 1)
         elif base == "torchrun":
-            i, module, no_python = _argparse_launcher(
+            i, no_python = _argparse_launcher(
                 argv, i + 1, _TORCHRUN_BOOL, _TORCHRUN_ARG)
-            if module or not no_python:
-                return _final(argv, i, cwd, module)
+            if not no_python:
+                return _launcher_script(argv, i, cwd)
         elif base == "accelerate":
             if i + 1 >= len(argv) or argv[i + 1] != "launch":
                 raise _Refuse("only `accelerate launch` runs a script")
-            i, module, no_python = _argparse_launcher(
+            i, no_python = _argparse_launcher(
                 argv, i + 2, _ACCEL_BOOL, _ACCEL_ARG)
-            if module or not no_python:
-                return _final(argv, i, cwd, module)
+            if not no_python:
+                return _launcher_script(argv, i, cwd)
         else:
             if "/" not in tok:
                 # Executed directly, a bare name is searched on PATH, not in
@@ -778,21 +716,21 @@ def executed_entrypoint(argv, cwd, repo_roots=()):
             return os.path.realpath(_abs(tok, cwd))
 
 
-def _final(argv, i, cwd, module):
+def _launcher_script(argv, i, cwd):
     if i >= len(argv):
         raise _Refuse("the launcher names no script")
-    if module:
-        return os.path.realpath(_module_file(argv[i], cwd))
     return os.path.realpath(_abs(argv[i], cwd))
 
 
 def _split_command(command, cwd):
-    """Parse one simple shell command without executing any expansions.
+    """Return decoded argv and the positions of lexical assignment words.
 
     Only PWD expansion is determined by the contract. Single quotes and
     escaping protect literals; other shell syntax is not a static argv.
     """
     argv, word = [], []
+    shell_assignments = set()
+    bare_prefix = True
     quote = None
     i = 0
     while i < len(command):
@@ -810,6 +748,7 @@ def _split_command(command, cwd):
             if quote is None or following in '\\"$`\n':
                 i += 1
                 if following != "\n":
+                    bare_prefix = False
                     word.append(following)
             else:
                 word.append(ch)
@@ -817,8 +756,10 @@ def _split_command(command, cwd):
             quote = None
         elif quote is None and ch in "'\"":
             quote = ch
+            bare_prefix = False
             word.append("")  # preserve an explicitly empty argument
         elif ch == "$":
+            bare_prefix = False
             pwd = _PWD.match(command, i - 1)
             if not pwd:
                 raise ProvenanceError("--command supports only $PWD and "
@@ -836,18 +777,25 @@ def _split_command(command, cwd):
             if word:
                 argv.append("".join(word))
                 word = []
+                bare_prefix = True
         else:
+            if ch == "=" and bare_prefix:
+                # Shell assignment requires a literal identifier and '='.
+                # Quoting/escaping/expanding the value is still allowed.
+                if _ENV_ASSIGN.fullmatch("".join(word) + ch):
+                    shell_assignments.add(len(argv))
+                bare_prefix = False
             word.append(ch)
     if quote is not None:
         raise ProvenanceError("--command has an unterminated quote")
     if word:
         argv.append("".join(word))
-    return argv
+    return argv, shell_assignments
 
 
 def resolve_argv(command, argv_json, cwd):
-    """The $PWD-expanded argv; --argv-json, when given, must equal --command."""
-    argv = _split_command(command, cwd)
+    """Parse --command; --argv-json must match and cannot supply shell syntax."""
+    argv, shell_assignments = _split_command(command, cwd)
     if argv_json is not None:
         try:
             declared = json.loads(argv_json)
@@ -866,7 +814,7 @@ def resolve_argv(command, argv_json, cwd):
     if not argv or not argv[0]:
         raise ProvenanceError("argv must be a non-empty list of strings with "
                               "a non-empty first element")
-    return argv
+    return argv, shell_assignments
 
 
 # --- declarations -----------------------------------------------------------
@@ -1029,14 +977,15 @@ def build(args, cwd, run_dir):
                                        hash_large)
                    if args.wrapper else None)
 
-    argv = resolve_argv(args.command, args.argv_json, cwd)
+    argv, shell_assignments = resolve_argv(args.command, args.argv_json, cwd)
     # The executed entrypoint is the wrapper when one is declared (it then
     # runs the script), otherwise the script itself.
     target, what = ((wrapper["realpath"], "--wrapper") if wrapper
                     else (script["realpath"], "--script"))
     try:
         roots = [ident["repo_root"] for ident in (script, wrapper) if ident]
-        ran = executed_entrypoint(argv, cwd, roots)
+        ran = executed_entrypoint(argv, cwd, roots,
+                                  shell_assignments=shell_assignments)
     except _Refuse as e:
         raise ProvenanceError(
             "argv {} does not invoke the declared {}: {}; the code that runs "
@@ -1441,19 +1390,22 @@ def check(contract, cwd, contract_path, terminal, hash_large):
     return block, breaches
 
 
-def write_digests(contract, cwd):
-    """Hash every declared output; meant to run on the compute node."""
+def write_digests(contract):
+    """Hash every declared output or refuse the entire digest payload."""
     pc = contract.get("provenance_contract") or {}
     items = []
     for out in pc.get("outputs") or []:
+        path = out.get("path") if isinstance(out, dict) else None
+        if not isinstance(path, str) or not path:
+            raise ProvenanceError("declared output is missing a valid path")
         st = []
         try:
-            sha, size = sha256_file(out["path"], st)
-        except (OSError, KeyError, TypeError):
-            continue
+            sha, size = sha256_file(path, st)
+        except OSError as e:
+            raise ProvenanceError("cannot digest output {}: {}".format(path, e))
         # Default check compares pre-read stat identity; same-stat rewrites
         # can only be detected by hashing again.
-        items.append({"role": out.get("role"), "path": out["path"],
+        items.append({"role": out.get("role"), "path": path,
                       "size_bytes": size, "sha256": sha,
                       **_stat_identity(st[0])})
     return pc.get("output_digests_file"), {"outputs": items}
