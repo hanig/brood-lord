@@ -103,32 +103,51 @@ def _ref_resolves(path, lines, index):
     if _stratum_path(path):
         names = [path] if path in index else []
         if not names and not lines:  # a stratum directory
-            return any(p.startswith(path + "/") for p in index)
+            clean = path.rstrip("/")
+            return any(p.startswith(clean + "/") for p in index)
     else:
         names = [path] if path in index else [p for p in sorted(index) if p.endswith("/" + path)]
     return any(not audit.location_problem(name + lines, index) for name in names)
 
 
 def _indexed_ref(text, paths, index):
-    """Consume an exact indexed path and its selector; None means no path prefix matched."""
+    """Consume an indexed path or bare path:line alias; None means no reference matched."""
     for path in paths:
         if not text.startswith(path):
             continue
+        exact = path in index
         tail = text[len(path):]
         if not tail or tail[0].isspace():
-            return True, tail.lstrip()
+            if exact:
+                return True, tail.lstrip()
+            continue
         suffix, *rest = tail.split(maxsplit=1)
         remaining = rest[0] if rest else ""
         token = suffix.rstrip(CITE_TRAILING)
+        lines = token[:-1] if token.endswith(":") else token  # path:line: <snippet>
+        if CITE_LINES.fullmatch(lines):
+            if not exact and CITE_DIGEST.fullmatch(path + lines):
+                continue
+            return _ref_resolves(path, lines, index), remaining
+        if not exact:  # suffix aliases need an explicit line or range
+            continue
         if not token:  # closing punctuation on a bare path
             return True, remaining
         if token[0] not in ":#":  # repo/foo is not a reference in repo/foo+bar.py
             continue
-        if CITE_LINES.fullmatch(token):
-            return not audit.location_problem(path + token, index), remaining
+        is_json = path.lower().endswith(".json")
+        if token == ":":  # path: <description> or JSON path: key = value
+            parts = remaining.split(maxsplit=1)
+            key_token = parts[0] if parts else ""
+            after_key = parts[1] if len(parts) == 2 else ""
+            if not is_json or not ("=" in key_token or after_key.startswith("=")):
+                return True, remaining
+            remaining = after_key
+        else:
+            key_token = suffix[1:]
         # Check selector syntax, not the field or value, and keep brackets in indexed keys.
-        key, sep, value = suffix[1:].partition("=")
-        valid = path.lower().endswith(".json") and CITE_JSON_KEY.fullmatch(
+        key, sep, value = key_token.partition("=")
+        valid = is_json and CITE_JSON_KEY.fullmatch(
             key.rstrip(CITE_TRAILING.replace("]", ""))) is not None
         if valid and (sep or remaining.startswith("=")) and not value:
             # Skip a separate value token even if it looks like a path (e.g. key = tag:1).
@@ -143,11 +162,14 @@ def _valid_citation(text, index):
     if not _text(text):
         return False
     evidence = bool(CITATION.search(text))
-    paths = sorted(index, key=len, reverse=True)
+    # A bare path:line can cite any path suffix except one that names a stratum.
+    aliases = {path[i + 1:] for path in index for i, char in enumerate(path)
+               if char == "/" and not _stratum_path(path[i + 1:])}
+    paths = sorted(set(index) | aliases, key=len, reverse=True)
     for clause in text.split(";"):
         remaining = clause.strip()
         while remaining:
-            # Resolve a complete indexed name before splitting on spaces for prose or aliases.
+            # Match full paths and aliases before splitting on whitespace in prose.
             unwrapped = remaining.lstrip(CITE_LEADING)
             exact = _indexed_ref(remaining, paths, index)
             if exact is None and unwrapped != remaining:
@@ -269,10 +291,10 @@ def _git_blob(repo, commit, rel, limit=MAX_COPY_BYTES, verify_large=False):
 
 
 def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
-    """([(rel, bytes)] of clean text blobs in focus, exclusions, {rel: oid} of the tree) for
-    the pinned tree, or another commit's tree; with base ({rel: oid}) only the entries whose
-    blob differs from base. A too_large exclusion records its size."""
-    keep, excluded, out, oids = [], [], [], {}
+    """Return text blobs in focus, exclusions, and {rel: (mode, oid)} for the tree in focus.
+    With base, only include blobs and exclusions for paths whose mode or OID differs.
+    A too_large exclusion records its size."""
+    keep, excluded, out, entries = [], [], [], {}
     raw = audit._git(pin["repo"], "ls-tree", "-r", "-z", "-l", "--full-tree",
                      tree or pin["tree_sha"], data=b"")
     for record in filter(None, raw.split(b"\0")):
@@ -284,8 +306,8 @@ def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
             raise AuditError("unsafe tracked path %r" % rel)
         if pin["focus"] and not any(rel == f or rel.startswith(f + "/") for f in pin["focus"]):
             continue
-        oids[rel] = oid
-        if base is not None and base.get(rel) == oid:
+        entries[rel] = mode, oid
+        if base is not None and base.get(rel) == entries[rel]:
             continue
         why = "git_submodule" if mode == "160000" else "symlink" if mode == "120000" else \
             "unsupported" if kind != "blob" else "too_large" if int(size) > limit else ""
@@ -298,7 +320,7 @@ def _repo_files(pin, limit, tree=None, base=None, budget=MAX_REPO_BYTES):
     for (rel, _, _), data in zip(keep, audit._blobs(pin["repo"], [k[1] for k in keep])):
         binary = b"\0" in data[:audit.BINARY_PROBE]
         (excluded.append({"path": rel, "reason": "binary_file"}) if binary else out.append((rel, data)))
-    return out, excluded, oids
+    return out, excluded, entries
 
 
 def _has_commit(repo, commit):
@@ -311,8 +333,8 @@ def _has_commit(repo, commit):
 
 def _run_commits(pin, git, limit, put):
     """Snapshot, under repo_commits/<commit[:12]>/, the tracked text files of every receipt's
-    executed commit (present in this clone, other than the pinned one) whose blob differs from
-    repo/; return {commit: {dir, files, excluded, not_at_commit}} for provenance_index.json."""
+    executed commit (present in this clone, other than the pinned one) whose mode or OID differs
+    from repo/; return {commit: {dir, files, excluded, not_at_commit}} for provenance_index.json."""
     files, excluded, base = _repo_files(pin, limit)
     used, out = sum(len(d) for _, d in files), {}
     commits = sorted({k.partition(":")[0] for k in git} - {pin["commit"]})
@@ -320,12 +342,12 @@ def _run_commits(pin, git, limit, put):
         folder = "repo_commits/" + commit[:12]
         if any(v["dir"] == folder for v in out.values()):
             raise AuditError("two run commits share the prefix %s" % commit[:12])
-        got, skipped, oids = _repo_files(pin, limit, commit, base, MAX_REPO_BYTES - used)
+        got, skipped, entries = _repo_files(pin, limit, commit, base, MAX_REPO_BYTES - used)
         used += sum(len(d) for _, d in got)
         for rel, data in got:
             put("repo_commits", "%s/%s" % (commit[:12], rel), data, "git:" + commit)
         out[commit] = {"dir": folder, "files": [rel for rel, _ in got], "excluded": skipped,
-                       "not_at_commit": sorted(set(base) - set(oids))}
+                       "not_at_commit": sorted(set(base) - set(entries))}
     return files, excluded, out
 
 
@@ -537,15 +559,22 @@ def evaluate(manifest, receipts, index, phase_id, repo_commit):
     for run_id, prov in promoted.items():
         for entry in prov["inputs"] if isinstance(prov.get("inputs"), list) else []:
             src = entry.get("source_run_id") if isinstance(entry, dict) else None
-            shas = [o["sha256"] for o in outputs.get(src, [])]
-            if src is None or not _sha(entry.get("sha256")):
+            if src is None:
+                continue
+            if not isinstance(src, str):
+                flag("missing", MISSING, "%s input %s has a non-string source_run_id"
+                     % (run_id, entry.get("role")), paths[run_id])
+                continue
+            if not _sha(entry.get("sha256")):
                 continue
             if src not in paths:
                 flag("missing", MISSING, "%s input %s cites unlisted run %r"
                      % (run_id, entry.get("role"), src), paths[run_id])
-            elif src in promoted and all(map(_sha, shas)) and entry["sha256"] not in shas:
-                flag("hard", "BROKEN_RUN_LINEAGE", "%s input %s sha256 %s matches no output of %s"
-                     % (run_id, entry.get("role"), entry["sha256"], src), paths[run_id])
+            elif src in promoted:
+                shas = [o["sha256"] for o in outputs[src]]
+                if all(map(_sha, shas)) and entry["sha256"] not in shas:
+                    flag("hard", "BROKEN_RUN_LINEAGE", "%s input %s sha256 %s matches no output of %s"
+                         % (run_id, entry.get("role"), entry["sha256"], src), paths[run_id])
     for art in manifest.get("promoted_artifacts") or []:
         _artifact(art, paths, promoted, outputs, observed, limit, flag, out)
     return out
@@ -724,7 +753,11 @@ def checklist_problems(checklist, findings, index):
     board's snapshot manifest ({path: entry}) that every cited path must exist in."""
     stances, errors = {}, []
     checklist = checklist if isinstance(checklist, dict) else {}
-    named = {f.get("checklist_item") for f in findings if isinstance(f, dict)}
+    named = set()
+    for finding in findings:
+        item = finding.get("checklist_item") if isinstance(finding, dict) else None
+        if isinstance(item, str):
+            named.add(item)
     for item in CHECKLIST:
         entry = checklist.get(item) if isinstance(checklist.get(item), dict) else {}
         status, cites = entry.get("status"), entry.get("citations")

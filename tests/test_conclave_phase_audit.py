@@ -407,6 +407,18 @@ class Provenance(Base):
         self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
                          [("MISSING_IO_FILE", str(self.root / "data" / "rows.tsv"))])
 
+    def test_nonstring_input_source_run_id_is_missing_provenance(self):
+        for i, value in enumerate((["run-a"], {"run": "run-a"}, 1)):
+            with self.subTest(value=value):
+                self.board = self.root / ("b%d" % i)
+                self.build(edit=lambda a, b: b["inputs"][0].update(source_run_id=value))
+                self.honest()
+                verdict = self.verdict()
+                self.assertEqual(verdict["status"], "incomplete")
+                self.assertEqual(verdict["provenance_hard_fails"], [])
+                self.assertEqual([x["code"] for x in verdict["missing_provenance"]], [P.MISSING])
+                self.assertIn("source_run_id", verdict["missing_provenance"][0]["detail"])
+
     def assert_large_script_is_missing(self, kind):
         path = self.runs["run-a"] / (kind + ".py")
         path.write_text("# synthetic script\n" + "# padding\n" * (P.MAX_COPY_BYTES // 10 + 1))
@@ -529,6 +541,40 @@ class Provenance(Base):
         self.assertEqual(self.codes(), set())
         self.assertNotIn("1200", (self.board / "snapshot" / "repo" / "lib" / "model.py").read_text())
         self.assertFalse((self.board / "snapshot" / "repo_commits").exists())
+
+    def test_run_commit_symlink_and_regular_file_can_have_the_same_blob(self):
+        rel = "lib/model.py"
+        path = self.repo / rel
+        (path.parent / "pass").write_text("def fit_0(rows):\n    return sum(rows)\n")
+        path.unlink()
+        path.symlink_to("pass")  # relative target within the temporary repo
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "symlink to model")
+        linked = self.commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        path.unlink()
+        regular = self.commit_repo({rel: "pass"}, "regular no-op model")
+        link_entry = git(self.repo, "ls-tree", linked, "--", rel).split()
+        file_entry = git(self.repo, "ls-tree", regular, "--", rel).split()
+        self.assertEqual((link_entry[0], file_entry[0]), (b"120000", b"100644"))
+        self.assertEqual(link_entry[2], file_entry[2])
+
+        self.build()
+        snap, folder = self.board / "snapshot", "repo_commits/" + linked[:12]
+        self.assertEqual((snap / "repo" / rel).read_bytes(), b"pass")
+        self.assertEqual(self.prov()["index"]["repo_commits"][linked], {
+            "dir": folder, "files": [], "excluded": [{"path": rel, "reason": "symlink"}],
+            "not_at_commit": []})
+        self.assertFalse(os.path.lexists(snap / folder / rel))
+
+        # The inverse mode change must copy the run's regular file, not inherit the exclusion.
+        self.board, self.commit = self.root / "b2", regular
+        self.build("--ref", linked)
+        snap, folder = self.board / "snapshot", "repo_commits/" + regular[:12]
+        index = self.prov()["index"]
+        self.assertEqual(index["repo_excluded"], [{"path": rel, "reason": "symlink"}])
+        self.assertEqual(index["repo_commits"][regular], {
+            "dir": folder, "files": [rel], "excluded": [], "not_at_commit": []})
+        self.assertEqual((snap / folder / rel).read_bytes(), b"pass")
 
     def test_phase_whose_runs_span_two_commits_can_pass(self):
         commit_a, v1 = self.commit, (self.repo / "lib" / "model.py").read_text()
@@ -660,7 +706,7 @@ class Status(Base):
 
     def test_citations_must_name_evidence(self):
         index = {p: {"lines": 20} for p in ("executed_scripts/run-a/train.py", "receipts/run-a.json",
-                                            "repo/src/file.py")}
+                                            "repo/src/file.py", "repo/sha256")}
         for text in ("executed_scripts/run-a/train.py:12", "receipts/run-a.json#provenance.observed_counts.n_rows",
                      "receipts/run-a.json:provenance.observed_counts.n_rows = 1200",
                      "sha256:ed183d67", "sha256:12345678", "n_rows=5000", "file.py:10-20",
@@ -709,6 +755,72 @@ class Status(Base):
         self.honest(checklist={i: {"status": "pass", "citations": ["spec/phase plan.md:1"]}
                                for i in P.CHECKLIST})
         self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_bare_line_citation_resolves_filename_containing_spaces(self):
+        spec = self.phase / "phase plan.md"
+        spec.write_text("# approved spec\nphase design\n")
+        self.scenario()
+        code, out = self.new(spec=spec)
+        self.assertIsNone(code, out)
+        index = audit._index(self.board)
+        index["repo/phase"] = {"lines": 1}  # a shorter bare prefix must not win
+        index["repo/notes/phase plan.md"] = {"lines": 1}
+        valid = ("phase plan.md:1", "see `phase plan.md:1-2`.", "notes/phase plan.md:1")
+        for text in valid:
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("phase plan.md:3", "phase plan.md.backup:1", "phase missing.md:1",
+                     "notes/phase plan.md:2", "phase plan.md"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={i: {"status": "pass", "citations": [valid[0]]} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_trailing_slash_stratum_citations_resolve(self):
+        self.build()
+        index = audit._index(self.board)
+        valid = ("repo/", "repo/lib/", "executed_scripts/run-a/driver/train.py:1 imports lib.model from repo/")
+        for text in valid:
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("repo/missing/", "repo/lib/model.py/", "repo/lib/:1", "repo/lib/; receipts/missing/"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={i: {"status": "pass", "citations": list(valid)} for i in P.CHECKLIST})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_colon_delimited_citation_snippets_and_json_selectors_resolve(self):
+        self.build()
+        index = audit._index(self.board)
+        valid = ("spec/PLAN.md:3: Train model_a on 5000 rows.",
+                 "executed_scripts/run-a/driver/train.py:13: rows = load_rows()",
+                 "receipts/run-a/verification.json: provenance.observed_counts.n_rows = 5000",
+                 "spec/PLAN.md:2-3: training details", "spec/PLAN.md: approved training plan",
+                 "receipts/run-a/verification.json: Reported training provenance.")
+        for text in valid + ("receipts/run-a/verification.json: provenance.argv[0] = tag:1",):
+            with self.subTest(text=text):
+                self.assertTrue(P._valid_citation(text, index))
+        for text in ("spec/PLAN.md:4: out of range", "spec/PLAN.md:3-2: reversed range",
+                     "spec/PLAN.md:3: compare spec/nonexistent", "spec/missing.md: approved plan",
+                     "receipts/run-a/verification.json: -invalid=1",
+                     "receipts/missing.json: provenance.observed_counts.n_rows = 5000"):
+            with self.subTest(text=text):
+                self.assertFalse(P._valid_citation(text, index))
+        self.honest(checklist={item: {"status": "pass", "citations": [citation]}
+                               for item, citation in zip(P.CHECKLIST, valid)})
+        self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_unhashable_finding_checklist_item_does_not_support_fail(self):
+        self.build()
+        checklist = dict(self.answer()["checklist"],
+                         design_and_counts={"status": "fail", "citations": ["n_rows=1200"]})
+        for item in (["design_and_counts"], {"item": "design_and_counts"}):
+            with self.subTest(item=item):
+                self.honest(checklist=checklist, findings=[finding(item)])
+                row = P.round0_report(self.board, self.meta())[0]
+                self.assertFalse(row["checklist_complete"])
+                self.assertEqual(row["checklist"]["design_and_counts"], "missing")
+                self.assertEqual(self.verdict()["status"], "incomplete")
 
     def test_json_selectors_and_semicolon_joined_citations(self):
         self.build()
