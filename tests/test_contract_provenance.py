@@ -697,6 +697,7 @@ class TestRound2Entrypoint(Base):
         P = C._provenance()
         cwd = str(self.repo)
         train = str(self.train)
+        (self.train.parent / "__init__.py").touch()
         for cmd in (
                 "python3 scripts/train.py",
                 "/usr/bin/python3.11 -u -B -W ignore scripts/train.py --x 1",
@@ -844,10 +845,11 @@ class TestRound3Entrypoint(Base):
                     "bash {} nullglob scripts/train.py".format(option)))
         self.assert_init_ok("--force", command="zsh -o nullglob scripts/train.py")
 
-    def assert_command_refused(self, command, reason):
+    def assert_command_refused(self, command, reason, **kwargs):
         contract = self.run_dir / "contract.json"
         try:
-            self.assert_refused(self.promoted_init(command=command), reason)
+            self.assert_refused(self.promoted_init(command=command, **kwargs),
+                                reason)
         finally:
             if contract.exists():
                 contract.unlink()
@@ -942,6 +944,58 @@ class TestRound3Entrypoint(Base):
             self.assert_command_refused(
                 program + " scripts/train.py", "does not invoke")
 
+    def test_python_interactive_option_is_refused(self):
+        for flag in ("-i", "-Bi"):
+            with self.subTest(flag=flag):
+                self.assert_command_refused(
+                    "python3 {} scripts/train.py".format(flag), "option -i")
+
+    def test_srun_slurm_and_interpreter_startup_assignments_are_refused(self):
+        for assignment, launcher in (
+                ("SLURM_WORKING_DIR=/tmp/alt", "srun "),
+                ("SLURM_EXPORT_ENV=ALL,PATH=/tmp/alt", "srun "),
+                ("SLURM_PROLOG=hook.sh", "srun "),
+                ("SLURM_PROLOG_FLAGS=1", "srun "),
+                ("SLURM_EPILOG=hook.sh", "srun "),
+                ("SLURM_EPILOG_FLAGS=1", "srun "),
+                ("SLURM_TASK_PROLOG=hook.sh", "srun "),
+                ("SLURM_TASK_EPILOG=hook.sh", "srun "),
+                ("LD_AUDIT=/tmp/audit.so", ""),
+                ("PYTHONINSPECT=1", "")):
+            for prefix in ("", "env -- "):
+                with self.subTest(assignment=assignment, prefix=prefix):
+                    self.assert_command_refused(
+                        prefix + assignment + " " + launcher +
+                        "python3 scripts/train.py", assignment.split("=", 1)[0])
+
+    def test_zsh_refuses_long_options_for_stdin_or_startup(self):
+        (self.repo / "scripts" / "train.sh").write_text("#!/bin/sh\n:\n")
+        self.commit("inert shell driver")
+        for flags in ("-o shinstdin", "+o noshinstdin", "+o nointeractive",
+                      "+o nologin", "-o rcs", "+o NO_GLOBAL_RCS"):
+            with self.subTest(flags=flags):
+                self.assert_command_refused(
+                    "zsh {} scripts/train.sh".format(flags), "shell option",
+                    script="scripts/train.sh")
+
+    def test_mpirun_refuses_mca_environment_and_launch_overrides(self):
+        for flag in ("--mca", "-mca", "--gmca", "-gmca"):
+            for key, value in (("mca_base_env_list", "PATH=/tmp/alt"),
+                               ("plm_rsh_agent", "launcher"),
+                               ("orte_launch_agent", "launcher"),
+                               ("example_env_override", "X=1")):
+                with self.subTest(flag=flag, key=key):
+                    self.assert_command_refused(
+                        "mpirun {} {} {} python3 scripts/train.py".format(
+                            flag, key, value), "MCA parameter {!r}".format(key))
+
+    def test_srun_refuses_container_override(self):
+        for sep in (" ", "="):
+            with self.subTest(sep=sep):
+                self.assert_command_refused(
+                    "srun --container{}bundle python3 scripts/train.py".format(
+                        sep), "--container changes the execution environment")
+
 
 class TestCycle2Init(Base):
     def test_regular_package_wins_over_same_named_module(self):
@@ -979,6 +1033,38 @@ class TestCycle2Init(Base):
                 self.assert_refused(self.promoted_init(
                     script=script, command="python3 -m task"),
                     "namespace directory")
+
+    def test_dotted_module_refuses_namespace_parent_with_stdlib_name(self):
+        pkg = self.repo / "json"
+        pkg.mkdir()
+        (pkg / "tool.py").write_text("# inert local module\n")
+        self.commit("local json namespace fixture")
+        self.assert_refused(self.promoted_init(
+            script="json/tool.py", command="python3 -m json.tool"),
+            "package json requires __init__.py")
+
+    def test_dotted_module_refuses_namespace_parent_with_untracked_sibling(self):
+        (self.repo / "scripts.py").write_text("# inert untracked sibling\n")
+        self.assert_refused(self.promoted_init(command="python3 -m scripts.train"),
+                            "package scripts has a sibling .py module")
+
+    def test_dotted_module_checks_every_ancestor(self):
+        subpkg = self.train.parent / "nested"
+        subpkg.mkdir()
+        (subpkg / "train.py").write_text("# inert nested driver\n")
+        (self.train.parent / "__init__.py").touch()
+        self.commit("outer regular package and nested driver")
+        args = dict(script="scripts/nested/train.py",
+                    command="python3 -m scripts.nested.train")
+        self.assert_refused(self.promoted_init(**args),
+                            "package scripts.nested requires __init__.py")
+        (subpkg / "__init__.py").touch()
+        self.commit("inner regular package")
+        (self.train.parent / "nested.py").touch()
+        self.assert_refused(self.promoted_init(**args),
+                            "package scripts.nested has a sibling .py module")
+        (self.train.parent / "nested.py").unlink()
+        self.assert_init_ok(**args)
 
     def test_relative_bounds_file_is_resolved_against_declared_cwd(self):
         (self.repo / "bounds.json").write_text(json.dumps(BOUNDS))
@@ -1289,6 +1375,20 @@ class TestCycle2StatIdentity(Base):
             code, _, err = self.cli("submit", str(self.run_dir))
         self.assertEqual(code, PASS, err)
         run.assert_called_once()
+
+    def test_hash_large_requires_unstaged_off_node_input(self):
+        self.data.unlink()
+        self.assert_init_ok(*self.input_args(), inputs=False)
+        locked = self.contract()["provenance_contract"]["inputs"][0]
+        self.assertIs(locked["locally_verified"], False)
+        self.finish()
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assert_violated("input {} unreadable".format(self.data),
+                             "--hash-large")
+        self.data.write_bytes(self.PAYLOAD)
+        code, receipt = self.check("--hash-large")
+        self.assertEqual(code, PASS, receipt["reasons"])
 
     def test_compute_node_identity_is_locked_and_compared_when_staged(self):
         self.data.write_bytes(self.PAYLOAD)

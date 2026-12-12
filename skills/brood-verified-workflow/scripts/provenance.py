@@ -306,8 +306,10 @@ class _Refuse(Exception):
 _ENV_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 _STARTUP_ENV = {"PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
                 "PYTHONSTARTUP", "PYTHONSAFEPATH", "PYTHONHOME", "PYTHONUSERBASE",
-                "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
-                "DYLD_LIBRARY_PATH"}
+                "PYTHONINSPECT", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+                "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "SLURM_WORKING_DIR",
+                "SLURM_EXPORT_ENV", "SLURM_TASK_PROLOG", "SLURM_TASK_EPILOG"}
+_STARTUP_ENV_PREFIXES = ("SLURM_PROLOG", "SLURM_EPILOG")
 _PWD = re.compile(r"\$(?:\{PWD\}|PWD(?![A-Za-z0-9_]))")
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?\Z")
 _SHELLS = ("bash", "sh", "zsh")
@@ -315,7 +317,8 @@ _LAUNCHERS = ("env", "srun", "mpirun", "mpiexec", "torchrun", "accelerate")
 _SYSTEM_PREFIXES = ("/usr", "/bin", "/opt", "/Library")
 
 # Python's own options (getopt-like clusters). -c is inline code, -m a module.
-_PY_NOARG = set("bBdEhiIOPqsSuvVx")
+# -i is intentionally not allowed: it can run stdin after the script.
+_PY_NOARG = set("bBdEhIOPqsSuvVx")
 _PY_ARG = set("WX")
 _PY_LONG_ARG = {"--check-hash-based-pycs"}
 
@@ -346,7 +349,7 @@ _SRUN_LONG_ARG = {"account", "begin", "constraint", "cpus-per-task",
                   "signal", "het-group", "priority", "sockets-per-node",
                   "cores-per-socket", "threads-per-core", "hint", "network",
                   "time-min", "tmp", "wckey", "open-mode", "mail-type",
-                  "mail-user", "container", "uid", "gid", "cpu-freq",
+                  "mail-user", "uid", "gid", "cpu-freq",
                   "deadline", "delay-boot", "gpu-freq", "switches",
                   "thread-spec", "acctg-freq"}
 # Slurm's slurm_opt.c marks these optional_argument; a value must be attached
@@ -405,7 +408,22 @@ def _module_file(module, cwd):
     if not re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z",
                     module):
         raise _Refuse("python -m {!r} is not a module name".format(module))
-    base = os.path.join(str(cwd), *module.split("."))
+    parts = module.split(".")
+    base = str(cwd)
+    for i, part in enumerate(parts[:-1], 1):
+        base = os.path.join(base, part)
+        # A namespace ancestor can lose to a module or regular package on
+        # Python's path. Refuse ambiguous ancestors without importing them.
+        package = ".".join(parts[:i])
+        if os.path.isfile(base + ".py"):
+            raise _Refuse("python -m {}: package {} has a sibling .py module; "
+                          "invoke the locked script by path"
+                          .format(module, package))
+        if not os.path.isfile(os.path.join(base, "__init__.py")):
+            raise _Refuse("python -m {}: package {} requires __init__.py; "
+                          "invoke the locked script by path"
+                          .format(module, package))
+    base = os.path.join(base, parts[-1])
     module_file = base + ".py"
     if os.path.isdir(base):
         main = os.path.join(base, "__main__.py")
@@ -438,7 +456,7 @@ def _argparse_option(tok, bools, args):
 
 
 def _guard_startup_env(name):
-    if name in _STARTUP_ENV:
+    if name in _STARTUP_ENV or name.startswith(_STARTUP_ENV_PREFIXES):
         raise _Refuse("{} changes startup or import behavior; use a "
                       "locked wrapper for explicit setup".format(name))
 
@@ -560,9 +578,15 @@ def _shell(argv, i, shell):
         # Bash's -O/+O take a shopt name; zsh uses -o/+o, not -O/+O.
         if letters[-1] == "o" and i + 1 < len(argv):
             option = argv[i + 1].lower().replace("_", "")
-            if option in ("interactive", "login"):
-                raise _Refuse("shell option {!r} permits startup files".format(
-                    tok + " " + argv[i + 1]))
+            blocked = {"interactive", "login"}
+            if shell == "zsh":
+                # `+o no<option>` can enable the option again.
+                if option.startswith("no"):
+                    option = option[2:]
+                blocked.update(("shinstdin", "rcs", "globalrcs"))
+            if option in blocked:
+                raise _Refuse("shell option {!r} changes stdin or startup files"
+                              .format(tok + " " + argv[i + 1]))
         i += 2 if letters[-1] in arg_flags else 1
     if i >= len(argv):
         raise _Refuse("the shell reads its program from stdin here")
@@ -581,6 +605,8 @@ def _srun(argv, i):
                               "from the contract's cwd")
             if name in ("prolog", "epilog", "task-prolog", "task-epilog"):
                 raise _Refuse("srun --{} runs an additional executable".format(name))
+            if name == "container":
+                raise _Refuse("srun --container changes the execution environment")
             if name == "export":
                 if not eq:
                     if i + 1 >= len(argv):
@@ -647,13 +673,20 @@ def _mpirun(argv, i):
         if name in _MPI_NOARG and not eq:
             i += 1
         elif name in _MPI_ARG and (not eq or _MPI_ARG[name] == 1):
+            arity = _MPI_ARG[name]
+            if not eq and i + arity >= len(argv):
+                raise _Refuse("mpirun -{} needs {} argument(s)".format(name, arity))
             if name in ("x", "genv", "env"):
                 if not eq:
-                    if i + _MPI_ARG[name] >= len(argv):
-                        raise _Refuse("mpirun -{} needs an argument".format(name))
                     value = argv[i + 1]
                 _guard_startup_env(value.partition("=")[0].strip())
-            i += 1 if eq else 1 + _MPI_ARG[name]
+            elif name in ("mca", "gmca"):
+                key = argv[i + 1]
+                if (key.endswith("_agent") or
+                        any(p in key for p in ("env", "launch_agent", "rsh_agent"))):
+                    raise _Refuse("mpirun MCA parameter {!r} changes the launch "
+                                  "agent or environment".format(key))
+            i += 1 if eq else 1 + arity
         else:
             raise _Refuse("cannot classify mpirun option {!r}".format(tok))
     return i
@@ -1187,8 +1220,11 @@ def verify_inputs(pc, hash_large):
         path = rec["path"]
         try:
             st = os.stat(path)
-        except OSError:
-            if rec.get("locally_verified"):
+        except OSError as e:
+            if hash_large:
+                breaches.append("input {} unreadable with --hash-large: {}"
+                                .format(path, e))
+            elif rec.get("locally_verified"):
                 breaches.append("input {} disappeared since init".format(path))
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_size != rec["size_bytes"]:
