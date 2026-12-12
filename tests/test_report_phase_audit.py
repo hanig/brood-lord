@@ -213,6 +213,86 @@ class TestPhaseAudit(Base):
             row = self.assert_status(("--phase-audit", self.audit(v)), "STALE", 1)
             self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
 
+    def pin_plan(self, v):
+        plan = self.project / "plan.json"
+        v["plan_sha256"] = sha(plan)
+        v["pinned_specs"].append(dict(role="plan", path=str(plan), sha256=v["plan_sha256"]))
+        return plan
+
+    def test_named_waiver_authorizes_live_plan_mismatch(self):
+        v = self.verdict()
+        plan = self.pin_plan(v)
+        waiver = ("--phase", "phase-1", "--phase-audit", self.audit(v), "--phase-audit-waived")
+        plan.write_bytes(plan.read_bytes() + b"\n")
+        row = self.assert_status(waiver + (self.waive(),), "WAIVED", 0, freshness="STALE")
+        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+        self.assert_status(waiver + (self.waive(phase_id="all"),), "STALE", 1)
+        self.assert_status(waiver + (self.waive(scoped_artifact_hashes={
+            str(plan): v["plan_sha256"]}),), "WAIVER_STALE", 1)
+        self.audit(dict(v, status="bogus"))
+        self.assert_status(waiver + (self.waive(),), "INVALID", 1)
+
+    def assert_verdict(self, v, status, code, *flags):
+        return self.assert_status(("--phase-audit", self.audit(v), *flags), status, code)
+
+    def test_external_identical_spec_needs_live_plan_pin(self):
+        v = self.verdict()
+        self.project = self.tmp / "other"
+        self.project.mkdir()
+        (self.project / "PLAN.md").write_bytes(self.spec.read_bytes())
+        self.plan([{"id": "different", "kind": "slurm", "phase": "phase-1"}])
+        row = self.assert_verdict(v, "STALE", 1)
+        self.assertEqual(row["freshness_issues"][0]["code"], "PROJECT_MISMATCH")
+        link = self.project / "linked-spec.md"
+        link.symlink_to(self.spec)
+        v["pinned_specs"][0]["path"] = str(link)
+        self.assert_verdict(v, "STALE", 1)
+        self.pin_plan(v)
+        self.assert_verdict(v, "PASS", 0)
+
+    def test_pass_requires_joined_run_ids(self):
+        for key, field, run in (
+            ("pinned_scripts", "run_id", "run-b"),
+            ("pinned_receipts", "run_id", "run-b"),
+            *((key, "source_run_id", run) for key in ("pinned_artifacts", "pinned_binary_artifacts")
+              for run in (None, "run-b")),
+        ):
+            with self.subTest(key=key, run=run):
+                v = self.verdict()
+                v[key].append(dict(v[key][0], **{field: run}))
+                self.assert_verdict(v, "INVALID", 1)
+
+    def test_pass_needs_a_driver_besides_a_wrapper(self):
+        v = self.verdict()
+        driver, = v["pinned_scripts"]
+        scratch = self.repo / "scratch.sh"
+        scratch.write_text("#!/bin/sh\n")
+        wrapper = dict(driver, mode="wrapper", path=str(scratch),
+                       sha256=sha(scratch), repo_relpath=None, git_commit=None)
+        v["pinned_scripts"] = [driver, wrapper]
+        self.assert_verdict(v, "PASS", 0)
+        v["pinned_scripts"] = [wrapper]
+        self.assert_verdict(v, "INVALID", 1)
+
+    def test_only_script_wrappers_may_omit_path(self):
+        for key in ("pinned_specs", "pinned_receipts", "pinned_artifacts", "pinned_binary_artifacts"):
+            with self.subTest(key=key):
+                v = self.verdict()
+                v[key][0].update(mode="wrapper", path=None)
+                self.assert_verdict(v, "INVALID", 1)
+        v = self.verdict()
+        v["pinned_artifacts"][0]["path"] = None
+        self.assertEqual(PA.check_freshness(v, str(self.project))["issues"][0]["code"], "UNPINNED")
+
+    def test_pass_requires_all_pin_digests_and_binary_sizes(self):
+        waiver = ("--phase-audit-waived", self.waive(phase_id="all"))
+        pins = [(key, "sha256") for key in PA.SMALL_ROWS + ("pinned_binary_artifacts",)]
+        for key, field in pins + [("pinned_binary_artifacts", "size_bytes")]:
+            with self.subTest(key=key, field=field):
+                v = self.verdict()
+                v[key][-1][field] = None
+                self.assert_verdict(v, "INVALID", 1, *waiver)
+
     def test_pass_needs_executed_driver_receipt_and_result(self):
         for keys in (("pinned_scripts", "pinned_artifacts", "pinned_binary_artifacts"),
                      ("pinned_scripts",), ("pinned_receipts",),

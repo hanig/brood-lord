@@ -50,6 +50,8 @@ ROWS = {
 }
 SMALL_ROWS = ("pinned_specs", "pinned_receipts", "pinned_artifacts",
               "pinned_scripts")
+RESULT_ROWS = ("pinned_artifacts", "pinned_binary_artifacts")
+PIN_ROWS = SMALL_ROWS + ("pinned_binary_artifacts",)
 SEAT_TYPES = (("read_challenge_passed", bool), ("model", str),
               ("harness", str), ("inspected_files_count", int),
               ("invalid_scope_paths", list), ("checklist_complete", bool))
@@ -77,7 +79,7 @@ def _row_ok(key, row):
         if field not in ROWS[key]:
             continue
         nullable = field in ("source_run_id", "repo_relpath") or (
-            field == "path" and row.get("mode") == "wrapper")
+            field == "path" and key == "pinned_scripts" and row["mode"] == "wrapper")
         if not (_text(row[field]) and "\0" not in row[field] or nullable and row[field] is None):
             return False
     if key == "pinned_scripts":
@@ -151,6 +153,10 @@ def validate_verdict(verdict):
             or (sum_ok and any(s["unverifiable"] or s["missing"]
                                for s in stances.values())))
     holds = bool(v.get("provenance_hard_fails")) or bool(bugs["confirmed_bugs"])
+    receipt_runs = {r["run_id"] for r in rows["pinned_receipts"]}
+    script_runs = {r["run_id"] for r in rows["pinned_scripts"]}
+    driver_runs = {r["run_id"] for r in rows["pinned_scripts"]
+                   if r["mode"] in ("committed", "legacy_pinned")}
     checks = [(ok[k], "%s rows are malformed" % k) for k in ROWS] + [
         (v.get("mode") == MODE, "mode must be %s" % MODE),
         (isinstance(v.get("phase_id"), str) and bool(SLUG.fullmatch(v["phase_id"])),
@@ -180,7 +186,16 @@ def validate_verdict(verdict):
         (status != "pass" or rows["pinned_scripts"] and (
             rows["pinned_artifacts"] or rows["pinned_binary_artifacts"]),
          "pass needs pinned scripts and result artifacts"),
-        (status != "pass" or all(r["path"] is not None and _sha(r["sha256"])
+        (status != "pass" or script_runs <= receipt_runs <= driver_runs,
+         "pass needs receipts and executed drivers for every run"),
+        (status != "pass" or all(r["source_run_id"] in receipt_runs
+             for key in RESULT_ROWS for r in rows[key]),
+         "pass results need receipted source_run_id pins"),
+        (status != "pass" or all(_sha(r["sha256"]) for key in PIN_ROWS for r in rows[key]),
+         "pass needs a sha256 for every pin"),
+        (status != "pass" or all(_count(r["size_bytes"]) for r in rows["pinned_binary_artifacts"]),
+         "pass needs a size_bytes for every binary pin"),
+        (status != "pass" or all(r["path"] is not None
              and r["digest_source"] != "declared_only" for r in rows["pinned_scripts"]),
          "pass needs a path and verified or attested digest for every script"),
         (status == "incomplete" or all(r["mode"] != "committed" or (
@@ -382,7 +397,8 @@ def check_freshness(verdict, project_dir, verify_large=False):
     for key in SMALL_ROWS:
         for row in verdict[key]:
             if row["path"] is None:
-                issues.append(_issue("UNPINNED", None, "no path for run " + row["run_id"]))
+                label = row.get("run_id") or row.get("role") or key
+                issues.append(_issue("UNPINNED", None, "no path for %s" % label))
                 continue
             path = _resolve(row["path"], project_dir)
             if key == "pinned_scripts" and row["mode"] == "committed":
@@ -464,15 +480,21 @@ def _waiver_row(path, waiver, project_dir, verify_large):
     return row
 
 
+def _inside(path, directory):
+    root = os.path.realpath(directory)
+    return os.path.commonpath((os.path.realpath(path), root)) == root
+
+
 def _project_mismatch(verdict, project_dir, repos):
     plan = os.path.join(project_dir, "plan.json")
     spec = os.path.join(project_dir, "PLAN.md")
     pin = next(r for r in verdict["pinned_specs"] if r["role"] == "spec")
-    path = os.path.realpath(_resolve(pin["path"], project_dir))
-    root = os.path.realpath(project_dir)
-    if verdict["plan_sha256"] and os.path.lexists(plan) and _check_pin(plan, verdict["plan_sha256"]):
+    path = _resolve(pin["path"], project_dir)
+    live_plan, plan_sha = os.path.lexists(plan), verdict["plan_sha256"]
+    if live_plan and plan_sha and _check_pin(plan, plan_sha):
         return _issue("PROJECT_MISMATCH", plan, "live plan does not match verdict")
-    if os.path.commonpath([root, path]) != root and _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT):
+    if not _inside(path, project_dir) and (
+            (live_plan and not plan_sha) or _check_pin(spec, pin["sha256"], limit=SMALL_LIMIT)):
         return _issue("PROJECT_MISMATCH", path, "spec does not belong to this project")
     if repos["applicable"] and not any(_has_commit(r["repo"], verdict["repo_commit"])
                                        for r in repos["repos"]):
@@ -542,19 +564,19 @@ def evaluate_phase_audits(plan, project_dir, audit_paths=(), waiver_paths=(),
             row.update(freshness=fresh["freshness"], freshness_issues=fresh["issues"],
                        provenance_gaps=fresh["gaps"])
         legacy = bool(row.get("legacy_pinned_runs"))
-        named_only = legacy or (verdict is None and pid != "*")
+        named_only = legacy or mismatch is not None or (verdict is None and pid != "*")
         covering = [w for w in waivers if _waiver_covers(w, pid, named_only)]
         if covering:
             row["waiver"] = covering[0]
             row["waivers"] = covering
         if row["errors"]:
             row["display_status"] = "INVALID"
-        elif mismatch:
-            row["display_status"] = "STALE"
         elif covering:
             stale = [s for w in covering for s in w["stale"]]
             row["display_status"] = "WAIVER_STALE" if stale else "WAIVED"
             row["eligible"] = not stale
+        elif mismatch:
+            row["display_status"] = "STALE"
         elif verdict is None:
             row["display_status"] = "NOT RUN"
         elif row["verdict_status"] != "pass":
@@ -604,7 +626,7 @@ def pinned_paths(result, project_dir):
     for path in result["audit_files"]:
         obj, error = CA._read_json(path)
         if not error and isinstance(obj, dict):
-            for key in SMALL_ROWS + ("pinned_binary_artifacts",):
+            for key in PIN_ROWS:
                 rows = obj.get(key)
                 if isinstance(rows, list):
                     for row in rows:
