@@ -15,6 +15,11 @@ Usage:
     contract.py record <run-dir> --exit-code N     # a run not made via submit
     contract.py check  <run-dir> [--json]
     contract.py calibrate --contract FILE --good DIR --empty DIR --wrong DIR
+    contract.py init <run-dir> --promoted --phase-id ID --script PATH ...
+    contract.py digest <run-dir>   # compute node: hash promoted outputs
+
+`--promoted` (opt-in, provenance.py) locks the committed driver, input and
+output digests and the job's observed counts; any breach is exit 4.
 
 Exit codes from `calibrate`: 0 CALIBRATED, 1 CALIBRATION_FAILED, 2 refused.
 
@@ -146,23 +151,33 @@ def append_line(path, line):
 def write_text(path, text):
     """Atomic text write. Returns an error string or None, never raises: a
     half-written job script submitted to Slurm is worse than a refusal."""
+    p = Path(path)
+    tmp = None
     try:
-        p = Path(path)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(text)
-        tmp.replace(p)
+        # Exclusive creation like mkstemp, but let the umask apply to 0666.
+        candidate = p.parent / (p.name + "." + os.urandom(8).hex() + ".tmp")
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        tmp = candidate
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, p)
+        tmp = None
         return None
     except (OSError, ValueError) as e:
         return f"{type(e).__name__}: {e}"
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def write_receipt(path, payload):
     """Write a receipt without ever blocking.
 
-    write_text() blocks in open() on a FIFO with no reader, so an OSError guard
-    cannot help. A predictable .tmp-<pid> name was itself attackable the same
-    way, so the temp file is created with mkstemp in the target directory
-    (O_EXCL, unpredictable name) and renamed over the target.
+    Open a private, exclusive temporary file with mkstemp, then rename it
+    over the target without ever opening the target itself.
     """
     import tempfile
     tmp_name = None
@@ -214,7 +229,7 @@ def now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def run(argv, cwd=None, timeout=30):
+def run(argv, cwd=None, timeout=30, *, input_text=None):
     """Run a command, returning (rc, stdout, stderr). Never raises, never hangs.
 
     start_new_session + killpg: a repository can configure diff.external to
@@ -224,10 +239,12 @@ def run(argv, cwd=None, timeout=30):
     """
     pr = None
     try:
-        pr = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE,
+        pr = subprocess.Popen(argv, cwd=cwd,
+                              stdin=subprocess.PIPE if input_text is not None else None,
+                              stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8",
                               errors="replace", start_new_session=True)
-        out, err = pr.communicate(timeout=timeout)
+        out, err = pr.communicate(input=input_text, timeout=timeout)
         return pr.returncode, (out or "").strip(), (err or "").strip()
     except subprocess.TimeoutExpired:
         try:
@@ -343,12 +360,14 @@ def scrub_url(value):
     return USERINFO_URL.sub(r"\1[redacted]@", value)
 
 
-def repo_state(cwd):
-    """Git identity of the code that ran, including a digest of uncommitted
-    changes -- a dirty tree is still reproducible if we fingerprint the diff."""
+def repo_state(cwd, *, data_paths=()):
+    """Git identity and diff digest, apart from qualifying large data."""
     if not git(cwd, "rev-parse", "--git-dir"):
         return {"tracked": False}
-    diff = git(cwd, "diff", "HEAD")
+    diff = (_provenance().diff_without_large_data(cwd, data_paths)
+            if data_paths else None)
+    if diff is None:
+        diff = git(cwd, "diff", "HEAD")
     return {
         "tracked": True,
         "commit": git(cwd, "rev-parse", "HEAD"),
@@ -548,10 +567,18 @@ DIGESTED_FIELDS = (
 )
 
 
+# Digested only when PRESENT: a contract written before promoted provenance
+# existed keeps the digest it was written with, while deleting these keys from
+# a promoted contract changes the digest and so cannot pass.
+OPTIONAL_DIGESTED_FIELDS = ("promoted", "provenance_contract")
+
+
 def criteria_digest(contract):
     """Stable fingerprint of every field that decides the verdict."""
-    payload = json.dumps({k: (contract or {}).get(k) for k in DIGESTED_FIELDS},
-                         sort_keys=True, default=str)
+    c = contract or {}
+    fields = {k: c.get(k) for k in DIGESTED_FIELDS}
+    fields.update({k: c[k] for k in OPTIONAL_DIGESTED_FIELDS if k in c})
+    payload = json.dumps(fields, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -715,7 +742,7 @@ def directory_freshness(path, declared_at, declared_epoch):
     return found_fresh, scanned, False, newest
 
 
-def preexisting_fingerprints(specs, base_dir, hash_limit_mb):
+def preexisting_fingerprints(specs, base_dir, hash_limit_mb, *, skip_large=None):
     """Digest each declared output that already exists, keyed by path.
 
     A file that does not exist yet needs no fingerprint: whatever appears there
@@ -733,6 +760,8 @@ def preexisting_fingerprints(specs, base_dir, hash_limit_mb):
             if not pth.is_file():
                 continue
             st = pth.stat()
+            if skip_large is not None and st.st_size > skip_large:
+                continue
             digest, truncated = sha256_file(pth, limit_bytes=hash_limit_mb
                                             * (1 << 20))
         except OSError:
@@ -1125,7 +1154,48 @@ def squeue_active(job_id, declared_at=None, bound_at=None):
 
 # --- commands ---------------------------------------------------------------
 
+def _provenance():
+    """The sibling provenance module, loaded only for promoted contracts.
+
+    By file location under a private name: the skill directory is not on
+    sys.path when contract.py is imported rather than run, and a bare
+    `import provenance` could pick up an unrelated module of that name."""
+    name = "_brood_verified_workflow_provenance"
+    mod = sys.modules.get(name)
+    if mod is None:
+        path = Path(__file__).parent / "provenance.py"
+        mod = type(sys)(name)
+        mod.__file__ = str(path)
+        sys.modules[name] = mod
+        try:
+            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"),
+                 mod.__dict__)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return mod
+
+
+PROMOTED_ONLY = ("phase_id", "script", "wrapper", "argv_json",
+                 "provenance_input", "provenance_inputs", "provenance_output",
+                 "observed_counts_file", "output_digests_file",
+                 "expected_bounds", "legacy_pinned", "script_sha256",
+                 "legacy_pin_reason", "hash_large")
+
+
+def promoted_refusal(msg):
+    print(f"CONTRACT_VIOLATED: {msg}", file=sys.stderr)
+    sys.exit(STATES["CONTRACT_VIOLATED"])
+
+
 def cmd_init(args):
+    if not args.promoted:
+        stray = [k for k in PROMOTED_ONLY if getattr(args, k, None)]
+        if stray:
+            sys.stderr.write("error: --{} appl{} only with --promoted\n".format(
+                ", --".join(k.replace("_", "-") for k in stray),
+                "ies" if len(stray) == 1 else "y"))
+            sys.exit(2)
     run_dir = Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     cpath = run_dir / CONTRACT
@@ -1155,6 +1225,16 @@ def cmd_init(args):
         sys.exit("error: a contract with no predicates cannot verify anything; "
                  "pass --output or --predicate")
 
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    provenance_contract = None
+    if args.promoted:
+        P = _provenance()
+        try:
+            provenance_contract = P.build(args, cwd, run_dir)
+        except P.ProvenanceError as e:
+            promoted_refusal(str(e))
+
+    defer_large = provenance_contract is not None and not args.hash_large
     contract = {
         "schema_version": SCHEMA_VERSION,
         "created_at": now_iso(),
@@ -1168,12 +1248,13 @@ def cmd_init(args):
         # record from the previous run still matched.
         "contract_id": os.urandom(8).hex(),
         "command": args.command,
-        "cwd": str(Path(args.cwd or os.getcwd()).resolve()),
-        "repo": repo_state(Path(args.cwd or os.getcwd())),
+        "cwd": str(cwd),
+        "repo": repo_state(cwd, data_paths=(
+            P.declared_data_paths(provenance_contract) if defer_large else ())),
         "environment": env_identity(),
         "inputs": [identify_input(
             i if os.path.isabs(i)
-            else os.path.join(str(Path(args.cwd or os.getcwd()).resolve()), i),
+            else os.path.join(str(cwd), i),
             args.hash_limit_mb) for i in args.input],
         "declared_outputs": list(args.output),
         # Opt-in, like result.py's `deterministic`. An old contract keeps its
@@ -1198,7 +1279,8 @@ def cmd_init(args):
         "preexisting_outputs": preexisting_fingerprints(
             list(args.output) + [pr.get("path") for pr in predicates
                                  if isinstance(pr, dict)],
-            args.cwd or os.getcwd(), args.hash_limit_mb),
+            cwd, args.hash_limit_mb,
+            skip_large=P.SMALL_FILE_BYTES if defer_large else None),
         "predicates": predicates,
         # Recorded for audit only -- NOT enforced. Enforcing would require
         # observing everything the job wrote, which this tool does not do.
@@ -1208,6 +1290,11 @@ def cmd_init(args):
         # Filled in below, once the fields it covers exist.
         "criteria_digest": None,
     }
+    if provenance_contract is not None:
+        # Persisted, so submit/record/check enforce it without flags, and
+        # digested, so it cannot be dropped to downgrade the contract.
+        contract["promoted"] = True
+        contract["provenance_contract"] = provenance_contract
     contract["criteria_digest"] = criteria_digest(contract)
     cpath.write_text(json.dumps(contract, indent=2) + "\n")
     if contract["retrospective"]:
@@ -1242,6 +1329,11 @@ def cmd_init(args):
 PRODUCTION_EVIDENCE_FILE = "production-window.json"
 
 
+def _shell_quote(value):
+    """One literal POSIX shell word, including embedded apostrophes."""
+    return "'" + str(value).replace("'", "'\"'\"'") + "'"
+
+
 def bracket_snippet(outputs, evidence_path):
     """Shell that digests each declared output at job start and job end.
 
@@ -1249,7 +1341,7 @@ def bracket_snippet(outputs, evidence_path):
     wrapper that mangles a real job script is a worse outcome than the defect
     it closes. Uses only coreutils that exist on every cluster node here.
     """
-    quoted = " ".join(f"'{o}'" for o in outputs)
+    quoted = " ".join(_shell_quote(o) for o in outputs)
     return f"""
 # --- contract.py production window (injected; edit the original, not this) ---
 __cx_digest() {{
@@ -1264,7 +1356,7 @@ __cx_digest() {{
 __cx_before="$(__cx_digest)"
 __cx_finish() {{
   __cx_after="$(__cx_digest)"
-  python3 - "$__cx_before" "$__cx_after" <<'__CXPY' > '{evidence_path}' 2>/dev/null || true
+  python3 - "$__cx_before" "$__cx_after" <<'__CXPY' > {_shell_quote(evidence_path)} 2>/dev/null || true
 import json, sys
 def parse(blob):
     out = {{}}
@@ -1329,6 +1421,38 @@ def production_evidence_fault(run_dir, contract):
     return None
 
 
+# With a promoted batch supplied on stdin, accept only known resource and
+# logging options. Positional arguments and options such as --wrap could
+# otherwise replace the batch, and --export can change interpreter startup.
+_PROMOTED_SBATCH_VALUES = {
+    "account", "constraint", "cpus-per-task", "dependency", "error", "gpus",
+    "gpus-per-node", "gres", "job-name", "mem", "mem-per-cpu", "mem-per-gpu",
+    "nodes", "ntasks", "ntasks-per-node", "output", "partition", "qos",
+    "reservation", "time",
+}
+_PROMOTED_SBATCH_FLAGS = {"exclusive", "hold", "requeue", "no-requeue"}
+
+
+def _promoted_batch(script, contract, force):
+    cwd = _shell_quote(contract["cwd"])
+    # Use a physical cwd, as at init. Keep the approved command's shell
+    # spelling: quoting decoded argv would change assignments and $PWD.
+    prefix = f"#!/bin/sh\nCDPATH= cd -P {cwd} || exit 1\n"
+    command = contract["command"] + "\n"
+    text = prefix + command
+    if os.path.lexists(script) and not force:
+        previous, error = read_text_bounded(script) if not script.is_symlink() else (
+            None, "not a regular batch script")
+        if error or previous != text:
+            promoted_refusal(f"{script} does not match the promoted command; "
+                             "use submit --force to regenerate it")
+    else:
+        error = write_text(script, text)
+        if error:
+            promoted_refusal(f"cannot generate {script}: {error}")
+    return prefix, command
+
+
 def cmd_submit(args):
     run_dir = Path(args.run_dir).resolve()
     cpath = run_dir / CONTRACT
@@ -1347,13 +1471,34 @@ def cmd_submit(args):
         sys.exit("error: unusable contract: " + "; ".join(shape[:3])
                  + ". Re-declare it with `init --force`.")
 
+    promoted = contract.get("promoted") is True
+    script = run_dir / "job.sbatch"
+    if promoted:
+        P = _provenance()
+        pc = contract["provenance_contract"]
+        if contract.get("criteria_digest") != criteria_digest(contract):
+            promoted_refusal("refusing to submit a changed promoted contract")
+        breaches = P.verify_entrypoint(pc, contract.get("command"),
+                                      contract.get("cwd")) + P.verify_inputs(pc, False)
+        if breaches:
+            promoted_refusal("refusing to submit a promoted run: "
+                             + "; ".join(breaches))
+        for arg in args.sbatch_arg:
+            name, eq, value = arg[2:].partition("=")
+            if not (arg.startswith("--") and (
+                    (eq and value and name in _PROMOTED_SBATCH_VALUES)
+                    or (not eq and name in _PROMOTED_SBATCH_FLAGS))):
+                promoted_refusal(f"unsupported promoted --sbatch-arg {arg!r}; "
+                                 "use a supported resource or logging option "
+                                 "(for example --sbatch-arg=--time=01:00:00)")
+        batch_prefix, batch_command = _promoted_batch(script, contract, args.force)
+
     if not shutil.which("sbatch"):
         sys.exit("error: sbatch not found on PATH. Run this on a node with "
                  "Slurm, or run the job yourself and log the outcome with "
                  "`record <run_dir> --exit-code N`.")
 
-    script = run_dir / "job.sbatch"
-    if not script.exists():
+    if not promoted and not script.exists():
         sys.exit(f"error: expected a batch script at {script}. Write the "
                  f"job script there, or point --script at it.")
 
@@ -1364,34 +1509,42 @@ def cmd_submit(args):
             sys.exit("error: this contract requires production evidence but "
                      "declares no outputs. Re-declare with --output PATH, or "
                      "without --require-production-evidence.")
-        raw_script, serr = read_text_bounded(script)
-        if serr:
-            sys.exit(f"error: cannot read {script}: {serr}. Fix the script, "
-                     f"then re-run `submit`.")
-        lines = raw_script.splitlines(keepends=True)
-        # After the shebang and every #SBATCH directive: injecting above them
-        # would make Slurm ignore the directives entirely.
-        insert_at = 0
-        for i, line in enumerate(lines):
-            if line.startswith("#!") or line.startswith("#SBATCH") \
-                    or not line.strip() or line.lstrip().startswith("#"):
-                insert_at = i + 1
-            else:
-                break
-        evidence = run_dir / PRODUCTION_EVIDENCE_FILE
-        wrapped = ("".join(lines[:insert_at])
-                   + bracket_snippet(outputs, evidence)
-                   + "".join(lines[insert_at:]))
-        submitted = run_dir / "job.bracketed.sbatch"
-        werr = write_text(submitted, wrapped)
-        if werr:
-            sys.exit(f"error: cannot write {submitted}: {werr}. Check the "
-                     f"directory is writable, then re-run `submit`.")
-        print(f"  bracketed a copy at {submitted.name}; your {script.name} is "
-              f"untouched")
+        bracket = bracket_snippet(outputs, run_dir / PRODUCTION_EVIDENCE_FILE)
+        if promoted:
+            # Both snapshots must resolve relative outputs in the locked cwd.
+            batch_prefix += bracket
+        else:
+            raw_script, serr = read_text_bounded(script)
+            if serr:
+                sys.exit(f"error: cannot read {script}: {serr}. Fix the script, "
+                         f"then re-run `submit`.")
+            lines = raw_script.splitlines(keepends=True)
+            # After the shebang and every #SBATCH directive: injecting above
+            # them would make Slurm ignore the directives entirely.
+            insert_at = 0
+            for i, line in enumerate(lines):
+                if line.startswith("#!") or line.startswith("#SBATCH") \
+                        or not line.strip() or line.lstrip().startswith("#"):
+                    insert_at = i + 1
+                else:
+                    break
+            wrapped = "".join(lines[:insert_at]) + bracket + "".join(lines[insert_at:])
+            submitted = run_dir / "job.bracketed.sbatch"
+            werr = write_text(submitted, wrapped)
+            if werr:
+                sys.exit(f"error: cannot write {submitted}: {werr}. Check the "
+                         f"directory is writable, then re-run `submit`.")
+            print(f"  bracketed a copy at {submitted.name}; your {script.name} is "
+                  f"untouched")
 
-    argv = ["sbatch", "--parsable", *args.sbatch_arg, str(submitted)]
-    rc, out, err = run(argv, cwd=str(run_dir), timeout=60)
+    argv = ["sbatch", "--parsable", *args.sbatch_arg]
+    if promoted:
+        # Hand Slurm the verified text, not a path that can change after the
+        # check. job.sbatch is a local copy for the operator to inspect.
+        rc, out, err = run(argv, cwd=str(run_dir), timeout=60,
+                           input_text=batch_prefix + batch_command)
+    else:
+        rc, out, err = run([*argv, str(submitted)], cwd=str(run_dir), timeout=60)
     if rc != 0:
         sys.exit(f"error: sbatch failed: {err or out}. Fix the batch "
                  f"script or the sbatch arguments, then re-run `submit`.")
@@ -1501,6 +1654,14 @@ def cmd_record(args):
         sys.exit(f"error: no contract at {run_dir / CONTRACT}. Run `init "
                  f"{run_dir}` first.")
     contract = _load_contract_for_record(run_dir)
+    if contract.get("promoted") is True and isinstance(
+            contract.get("provenance_contract"), dict):
+        # Warn, never refuse: the exit code is honest evidence either way,
+        # and `check` turns the breach into CONTRACT_VIOLATED.
+        for b in _provenance().verify_entrypoint(
+                contract["provenance_contract"], contract.get("command"),
+                contract.get("cwd") or str(run_dir)):
+            print(f"WARNING: promoted provenance: {b}", file=sys.stderr)
     attempt = {
         "contract_id": contract.get("contract_id"),
         "attempt": _next_attempt(run_dir),
@@ -1538,6 +1699,8 @@ CONTRACT_TYPES = {
     "schema_version": (int, type(None)),
     "created_at": (str, type(None)),
     "created_at_epoch": (int, float, type(None)),
+    "promoted": (bool,),
+    "provenance_contract": (dict, type(None)),
 }
 
 
@@ -1571,6 +1734,15 @@ def contract_problems(contract):
         for i, rec in enumerate(contract["inputs"]):
             if not isinstance(rec, dict):
                 problems.append(f"input record {i} is not an object")
+    if "promoted" in contract or "provenance_contract" in contract:
+        promoted = contract.get("promoted")
+        pc = contract.get("provenance_contract")
+        if promoted is True and not isinstance(pc, dict):
+            problems.append("'promoted' is true but provenance_contract is "
+                            "missing")
+        elif pc is not None and promoted is not True:
+            problems.append("provenance_contract is present but 'promoted' "
+                            "is not true")
     return problems
 
 
@@ -1586,6 +1758,7 @@ def cmd_check(args):
     arm_watchdog(getattr(args, "watchdog", 600), _timed_out)
     cpath = run_dir / CONTRACT
     if not cpath.exists():
+        disarm_watchdog()
         sys.exit(f"error: no contract at {cpath}. Run `init "
                  f"{cpath.parent}` first.")
     try:
@@ -1615,6 +1788,9 @@ def cmd_check(args):
         write_receipt(run_dir / VERIFICATION, verification)
         print(f"CONTRACT_VIOLATED  ({run_dir})")
         print(f"  - contract unreadable or malformed: {e}")
+        # Every exit disarms: a pending alarm outlives the verdict in any
+        # caller that runs main() in-process.
+        disarm_watchdog()
         sys.exit(STATES["CONTRACT_VIOLATED"])
 
     # Needed by both the scheduler block and the provenance block below.
@@ -1804,10 +1980,15 @@ def cmd_check(args):
                     if entry not in stale_outputs:
                         stale_outputs.append(entry)
             else:
+                st = op.stat()
                 limit = contract.get("hash_limit_mb")
-                same = unchanged_since_declaration(
-                    spec, base_dir, contract,
-                    limit if isinstance(limit, int) and limit > 0 else 256)
+                same = None
+                if (contract.get("promoted") is not True
+                        or getattr(args, "hash_large", False)
+                        or st.st_size <= _provenance().SMALL_FILE_BYTES):
+                    same = unchanged_since_declaration(
+                        spec, base_dir, contract,
+                        limit if isinstance(limit, int) and limit > 0 else 256)
                 if same is True and spec not in unchanged_outputs:
                     # REPORTED, NOT BLOCKING. Content-identity cannot tell a
                     # file that was never regenerated from one a deterministic
@@ -1988,6 +2169,24 @@ def cmd_check(args):
                            "criteria were fitted to the result; re-declare "
                            "before the run, or mark it --retrospective")
 
+    # Promoted provenance, last, so nothing after it can restore a pass. The
+    # driver and inputs are always re-verified; outputs and observed counts
+    # only once the job is terminal. A breach outranks every verdict except
+    # a scheduler FAILED, mirroring input drift above.
+    provenance_block = None
+    if contract.get("promoted") is True:
+        pending = state in ("RUNNING", "PREEMPTED")
+        provenance_block, breaches = _provenance().check(
+            contract, base_dir, cpath, not pending and state != "FAILED",
+            bool(getattr(args, "hash_large", False)))
+        if pending:
+            reasons.append("provenance: outputs and observed counts are "
+                           "verified once the job is terminal")
+        if breaches:
+            reasons.extend(f"provenance: {b}" for b in breaches)
+            if state != "FAILED":
+                state = "CONTRACT_VIOLATED"
+
     for n in ordering_notes:
         reasons.append(f"note: {n}")
 
@@ -2020,6 +2219,8 @@ def cmd_check(args):
         "evidence": evidence,
         "predicates": results,
     }
+    if provenance_block is not None:
+        verification["provenance"] = provenance_block
     werr = write_receipt(run_dir / VERIFICATION, verification)
     if werr:
         # The verdict must still reach the caller even when it cannot be
@@ -2219,6 +2420,30 @@ def cmd_calibrate(args):
     sys.exit(CALIBRATION_STATES[state])
 
 
+def cmd_digest(args):
+    """Write output_digests.json for a promoted contract's outputs.
+
+    Run inside the job, on the compute node, so multi-GB outputs are hashed
+    where they were written and never on a login node."""
+    run_dir = Path(args.run_dir).resolve()
+    contract = _load_contract_for_record(run_dir)
+    if contract.get("promoted") is not True or not isinstance(
+            contract.get("provenance_contract"), dict):
+        sys.exit(f"error: {run_dir / CONTRACT} is not a promoted contract")
+    P = _provenance()
+    try:
+        path, payload = P.write_digests(contract)
+    except P.ProvenanceError as e:
+        sys.exit(f"error: {e}")
+    if not isinstance(path, str) or not path:
+        sys.exit(f"error: {run_dir / CONTRACT} declares no output digests "
+                 f"file; re-declare it with `init --promoted --force`")
+    werr = write_receipt(Path(path), payload)
+    if werr:
+        sys.exit(f"error: cannot write {path}: {werr}")
+    print(f"wrote {path} ({len(payload['outputs'])} output digest(s))")
+
+
 # --- cli --------------------------------------------------------------------
 
 def main():
@@ -2253,12 +2478,54 @@ def main():
     p.add_argument("--retrospective", action="store_true",
                    help="criteria declared after the run; weaker assurance")
     p.add_argument("--force", action="store_true")
+    g = p.add_argument_group(
+        "promoted provenance (opt-in; any breach exits 4 CONTRACT_VIOLATED)")
+    g.add_argument("--promoted", action="store_true",
+                   help="lock driver, input/output digests and observed "
+                        "counts for a promoted phase result")
+    g.add_argument("--phase-id", default=None, help="required with --promoted")
+    g.add_argument("--script", default=None,
+                   help="the driver the job executes; must be committed, "
+                        "clean, and invoked by the command's argv")
+    g.add_argument("--wrapper", default=None,
+                   help="wrapper script, locked like --script")
+    g.add_argument("--argv-json", default=None,
+                   help="JSON list argv; must equal the parsed --command "
+                        "(after $PWD expansion)")
+    g.add_argument("--provenance-input", action="append", default=[],
+                   help='ROLE=PATH or JSON {"role","path","size_bytes",'
+                        '"sha256","source_run_id"}; repeatable')
+    g.add_argument("--provenance-inputs", default=None,
+                   help="JSON file holding a list of input objects")
+    g.add_argument("--provenance-output", action="append", default=[],
+                   help="ROLE=PATH; repeatable. Every --output is also a "
+                        "promoted output (role 'output' unless named here)")
+    g.add_argument("--observed-counts-file", default=None,
+                   help="JSON counts the job writes (default: "
+                        "<run-dir>/observed_counts.json)")
+    g.add_argument("--output-digests-file", default=None,
+                   help="compute-node output digests (default: "
+                        "<run-dir>/output_digests.json)")
+    g.add_argument("--expected-bounds", default=None,
+                   help='JSON or file, e.g. {"n_rows":{"min":5000}}')
+    g.add_argument("--legacy-pinned", action="store_true",
+                   help="uncommitted driver pinned by --script-sha256 and "
+                        "--legacy-pin-reason")
+    g.add_argument("--script-sha256", default=None)
+    g.add_argument("--legacy-pin-reason", default=None)
+    g.add_argument("--hash-large", action="store_true",
+                   help="hash files (and a driver) over 2 MiB here instead "
+                        "of requiring a compute-node digest")
     p.set_defaults(fn=cmd_init)
 
-    p = sub.add_parser("submit", help="sbatch run_dir/job.sbatch and record it")
+    p = sub.add_parser("submit", help="submit the batch to sbatch and record it")
     p.add_argument("run_dir")
     p.add_argument("--sbatch-arg", action="append", default=[],
-                   help="extra arg passed through to sbatch; repeatable")
+                   help="extra arg passed through to sbatch; repeatable. For "
+                        "promoted runs use supported resource or logging "
+                        "options (e.g. --sbatch-arg=--time=01:00:00)")
+    p.add_argument("--force", action="store_true",
+                   help="regenerate job.sbatch from the promoted contract")
     p.set_defaults(fn=cmd_submit)
 
     p = sub.add_parser("record",
@@ -2279,7 +2546,15 @@ def main():
                         "this many seconds (0 disables); guards against an "
                         "unresponsive filesystem, which no open() flag can")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--hash-large", action="store_true",
+                   help="promoted contracts: hash outputs and inputs over "
+                        "2 MiB here instead of requiring compute-node digests")
     p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("digest", help="promoted contracts: write compute-node "
+                                      "output digests (run inside the job)")
+    p.add_argument("run_dir")
+    p.set_defaults(fn=cmd_digest)
 
     p = sub.add_parser("calibrate",
                        help="prove the predicates pass good output and cleanly "
