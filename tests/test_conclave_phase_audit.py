@@ -165,7 +165,7 @@ class Base(unittest.TestCase):
                 write_post(self.board / "votes" / "p1", seat, {"vote": "approve"})
 
     def crux(self, stances):
-        failing = dict(self.answer()["checklist"], design_and_counts={"status": "fail", "citations": ["c"]})
+        failing = dict(self.answer()["checklist"], design_and_counts={"status": "fail", "citations": ["n_rows=1200"]})
         write_post(self.board / "r0", "s1", self.answer(findings=[finding()], checklist=failing))
         (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [
             {"id": "C1", "statement": "F1 is real", "origin_finding_ids": ["s1:F1"]}]}))
@@ -203,6 +203,35 @@ class Board(Base):
             (self.phase / "manifest.json").write_text(json.dumps(bad))
             self.assertEqual(self.new()[0], 2, bad)
         self.assertFalse((self.board / "board.json").exists() or (self.board / "snapshot").exists())
+        self.assertEqual(run(base + ["--plan", str(self.phase / "PLAN.md")])[0], 2)
+
+    def test_oversized_manifest_pins_its_digest_and_oversized_spec_is_refused(self):
+        self.scenario()
+        path = self.phase / "manifest.json"
+        path.write_text(path.read_text() + " " * (P.MAX_COPY_BYTES + 1))  # valid JSON, > limit
+        with mock.patch.object(P, "hash_large", side_effect=AssertionError("hashed")):
+            self.assertIsNone(self.new()[0])
+        self.honest()
+        verdict = self.verdict()  # validate_verdict([]) is asserted inside
+        self.assertEqual(verdict["status"], "pass")
+        self.assertIn({"role": "phase_manifest", "path": str(path), "sha256": sha(path.read_bytes())},
+                      verdict["pinned_specs"])
+        with mock.patch.object(P, "MAX_MANIFEST_BYTES", P.MAX_COPY_BYTES):
+            self.assertEqual(self.new(board=self.root / "b2")[0], 2)
+        path.write_text(path.read_text().strip())
+        (self.phase / "PLAN.md").write_text("#\n" + " " * (P.MAX_COPY_BYTES + 1))
+        self.assertEqual(self.new(board=self.root / "b3")[0], 2)
+        self.assertFalse((self.root / "b2" / "board.json").exists() or
+                         (self.root / "b3" / "board.json").exists())
+
+    def test_same_plan_via_flag_and_relative_manifest_path(self):
+        self.scenario()
+        (self.root / "plan.json").write_text('{"units": []}\n')
+        path = self.phase / "manifest.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), plan="../plan.json")))
+        self.assertIsNone(self.new("--plan", str(self.root / "plan.json"))[0])
+        (self.root / "other.json").write_text("{}\n")
+        self.assertEqual(self.new("--plan", str(self.root / "other.json"), board=self.root / "b2")[0], 2)
 
     def test_strata_and_large_binary_never_copied_or_hashed(self):
         with mock.patch.object(P, "hash_large", side_effect=AssertionError("hashed")):
@@ -311,6 +340,44 @@ class Provenance(Base):
                 if how == "ghost":  # path drift is an advisory note, never a failure
                     self.assertTrue(any("resolves to" in n for n in verdict["advisory_notes"]))
 
+    def test_missing_io_file_is_missing_evidence(self):
+        self.scenario()
+        (self.root / "data" / "rows.tsv").unlink()  # after its receipt recorded size and sha256
+        self.assertIsNone(self.new()[0])
+        self.honest()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual([(x["code"], x["path"]) for x in verdict["missing_provenance"]],
+                         [("MISSING_IO_FILE", str(self.root / "data" / "rows.tsv"))])
+
+    def test_large_committed_blob_is_not_loaded_without_verify_large(self):
+        big = self.repo / "scripts" / "big.py"
+        big.write_text("x = 1\n" * (P.MAX_COPY_BYTES // 6 + 1))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "big")
+        self.commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        limit, blobs, digest = P.MAX_COPY_BYTES, audit._blobs, P._sha256
+
+        def bounded(fn):
+            def wrapper(*a):
+                out = fn(*a)
+                sizes = [len(x) for x in (out if isinstance(out, list) else a[:1])]
+                if any(n > limit for n in sizes):
+                    raise AssertionError("loaded or hashed %s bytes" % sizes)
+                return out
+            return wrapper
+        self.scenario(a={"ep_path": str(big), "ep_realpath": str(big), "ep_repo_relpath": "scripts/big.py",
+                         "ep_script_sha256": sha(big.read_bytes())})
+        with mock.patch.object(audit, "_blobs", bounded(blobs)), \
+                mock.patch.object(P, "_sha256", bounded(digest)):
+            self.assertIsNone(self.new()[0])
+        missing = [x for x in self.prov()["missing"] if x["path"] == "scripts/big.py"]
+        self.assertEqual([x["code"] for x in missing], ["MISSING_PROMOTED_PROVENANCE"])
+        self.assertNotIn("SCRIPT_GIT_BLOB_MISMATCH", self.codes())
+        self.board = self.root / "b2"
+        self.assertIsNone(self.new("--verify-large-digests")[0])
+        self.assertEqual(self.codes(), set())
+
     def test_evaluate_reads_no_disk(self):
         self.build()
         prov = self.prov()
@@ -357,9 +424,21 @@ class Status(Base):
             verdict = self.verdict()
             self.assertEqual(verdict["status"], "incomplete")
             self.assertEqual(verdict["checklist_summary"]["driver_wiring"]["missing"], sorted(SEATS))
-        self.honest(checklist=dict(good, design_and_counts={"status": "fail", "citations": ["c"]}),
+        self.honest(checklist=dict(good, design_and_counts={"status": "fail", "citations": ["n_rows=1200"]}),
                     findings=[finding()])
         self.assertTrue(P.round0_report(self.board, self.meta())[0]["checklist_complete"])
+
+    def test_citations_must_name_evidence(self):
+        for text in ("executed_scripts/run-a/train.py:12", "receipts/run-a.json#provenance.observed_counts.n_rows",
+                     "sha256:ed183d67", "n_rows=5000", "file.py:10-20", "$.provenance.inputs", "folds: 16"):
+            self.assertTrue(P._valid_citation(text), text)
+        for text in ("x", "looks good", "ok", "PLAN.md", "sha256:xyz", "", None, 3):
+            self.assertFalse(P._valid_citation(text), text)
+        self.build()
+        self.honest(checklist={i: {"status": "pass", "citations": ["x"]} for i in P.CHECKLIST})
+        row = P.round0_report(self.board, self.meta())[0]
+        self.assertFalse(row["checklist_complete"])
+        self.assertEqual(self.verdict()["status"], "incomplete")
 
     def test_boundary_tampering_is_detected(self):
         self.build()

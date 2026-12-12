@@ -255,8 +255,10 @@ Run before promoting a phase's `findings.json`, starting the next phase, or writ
 `spec/`, `executed_scripts/` (copied from the path that ran), `receipts/`, `artifacts/`, `repo/`
 (clean git blobs) and `provenance_index.json`. Files over 2 MiB are never copied and never hashed
 unless `--verify-large-digests` (compute nodes only): `receipt_attested` is fine, `declared_only`
-keeps the verdict `incomplete`. Seats answer a multi-stratum read challenge and all six checklist
-items with citations. Deterministic hard-fails (script, git-blob, lineage, binary, count, phase-id
+keeps the verdict `incomplete`, as do unhashed committed git blobs over 2 MiB and receipt files
+absent on this host (`MISSING_IO_FILE`). The manifest (at most 16 MiB) is always hashed. Seats answer
+a multi-stratum read challenge and all six checklist items with evidence citations (`path:line`,
+snapshot or JSON path, digest, or `name=count`). Deterministic hard-fails (script, git-blob, lineage, binary, count, phase-id
 mismatches) force at least `hold_rework`; seats cannot outvote them. `verdict` / `verify-verdict`
 write and recheck `phase-audit-verdict.json`: `incomplete` > `hold_rework` > `unresolved_dispute` >
 `pass`, with hard-fails and confirmed bugs listed even when `incomplete` wins.

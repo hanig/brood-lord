@@ -1370,11 +1370,16 @@ def cmd_new(args):
     if not brief.is_file():
         die("no brief at %s" % brief)
     pin = phase = None
-    flags = (args.phase_id, args.spec, args.manifest, args.plan,
-             args.verify_large_digests)
-    if not all(flags[:3]) if args.mode == "phase-audit" else any(flags):
-        die("--mode phase-audit needs (and alone takes) --phase-id, --spec, "
-            "--manifest, --plan and --verify-large-digests")
+    flags = {"--phase-id": args.phase_id, "--spec": args.spec,
+             "--manifest": args.manifest, "--plan": args.plan,
+             "--verify-large-digests": args.verify_large_digests}
+    if args.mode != "phase-audit" and any(flags.values()):
+        die("%s only apply to --mode phase-audit" % ", ".join(
+            k for k, v in flags.items() if v))
+    if args.mode == "phase-audit" and not all(
+            flags[k] for k in ("--phase-id", "--spec", "--manifest")):
+        die("--mode phase-audit requires --phase-id, --spec, --manifest and "
+            "--repo (optional: --plan, --verify-large-digests, --ref, --focus)")
     if args.mode == "phase-audit":
         phase = audit_call(phase_audit.load_manifest, args.manifest,
                            args.phase_id, args.spec, args.plan,

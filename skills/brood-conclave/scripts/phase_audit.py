@@ -20,6 +20,7 @@ from audit import AuditError
 
 MODE, MIN_SEATS, VERDICT_NAME = "phase-audit", audit.MIN_SEATS, "phase-audit-verdict.json"
 MAX_COPY_BYTES, MAX_REPO_BYTES, TEMPLATE_PREFIX = 2 << 20, 64 << 20, "phase_audit_"
+MAX_MANIFEST_BYTES = 16 << 20  # parsed whole, so always hashed; never copied
 STATUSES = ("incomplete", "hold_rework", "unresolved_dispute", "pass")
 CHECKLIST = ("driver_wiring", "no_hardcoded_outputs", "design_and_counts",
              "provenance_and_caches", "comparator_and_leakage", "result_reconciliation")
@@ -28,13 +29,22 @@ STANCE_KEYS = CHECK_STATUSES + ("missing",)
 DIGEST_SOURCES = ("reverified", "receipt_attested", "declared_only")
 STRATA = ("spec", "executed_scripts", "receipts", "artifacts", "repo")
 SCRIPT_MODES = ("committed", "legacy_pinned", "wrapper")
-MISSING, DECLARED_ONLY = "MISSING_PROMOTED_PROVENANCE", "DECLARED_ONLY_BINARY"
-MISSING_CODES = (MISSING, DECLARED_ONLY)
+MISSING, DECLARED_ONLY, ABSENT = "MISSING_PROMOTED_PROVENANCE", "DECLARED_ONLY_BINARY", \
+    "MISSING_IO_FILE"
+MISSING_CODES = (MISSING, DECLARED_ONLY, ABSENT)
 HOLD_CODES = ("EXECUTED_SCRIPT_SHA_MISMATCH", "SCRIPT_GIT_BLOB_MISMATCH", "DIRTY_REPO_PROVENANCE",
               "INVALID_LEGACY_PIN", "UNBACKED_PROMOTED_ARTIFACT", "BROKEN_RUN_LINEAGE",
               "BINARY_INTEGRITY_MISMATCH", "COUNT_BOUND_VIOLATION", "PHASE_ID_MISMATCH")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+# A citation must name evidence: a file line, a snapshot stratum path, a JSON path, a digest
+# or a named count; prose like "ok" or "x" names none.
+CITATION = re.compile(
+    r"[\w.-]+(?:/[\w.-]+)*\.[A-Za-z0-9]+:\d+(?:-\d+)?\b"
+    r"|(?<![\w/])(?:spec|executed_scripts|receipts|artifacts|repo)/[\w.-]"
+    r"|\$\.\w|\bprovenance\.\w+\.\w"
+    r"|\bsha256:[0-9a-f]{8,64}\b|(?<![\w])[0-9a-f]{16,64}(?![\w])"
+    r"|\b[A-Za-z_][\w.]*\s*[=:]\s*-?\d+(?:\.\d+)?(?![\w.])")
 MANIFEST_KEYS = {"schema_version", "phase_id", "plan", "receipts", "promoted_artifacts"}
 _text, _read_json, _write_json, _sha256 = audit._text, audit._read_json, audit._write_json, \
     audit.sha256_bytes
@@ -77,10 +87,21 @@ def _name(path):
     return name if name not in ("", ".", "..") else "file"
 
 
+def _valid_citation(text):
+    """True when text names concrete evidence (see CITATION)."""
+    return _text(text) and bool(CITATION.search(text))
+
+
 def load_manifest(path, phase_id, spec, plan=None, verify_large=False):
     """The canonical phase manifest, or AuditError. Touches nothing."""
     _slug(phase_id, "--phase-id")
     source = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        oversized = os.stat(source).st_size > MAX_MANIFEST_BYTES
+    except OSError:
+        oversized = False  # unreadable: refused below
+    if oversized:
+        raise AuditError("--manifest %s exceeds %d bytes" % (path, MAX_MANIFEST_BYTES))
     data = _read_json(source)
     if not isinstance(data, dict) or set(data) - MANIFEST_KEYS or data.get("schema_version") != 1 \
             or data["schema_version"] is True or data.get("phase_id") not in (None, phase_id):
@@ -94,7 +115,7 @@ def load_manifest(path, phase_id, spec, plan=None, verify_large=False):
     plans = [os.path.abspath(os.path.expanduser(plan))] if plan else []
     plans += [where(data["plan"])] if data.get("plan") is not None else []
     receipts, promoted = data.get("receipts"), data.get("promoted_artifacts", [])
-    if len(set(plans)) > 1 or not receipts or not isinstance(receipts, list) or \
+    if len({os.path.realpath(p) for p in plans}) > 1 or not receipts or not isinstance(receipts, list) or \
             not isinstance(promoted, list):
         raise AuditError("manifest needs receipts and promoted_artifacts lists and one plan")
     receipts = [{"run_id": _slug(r.get("run_id"), "run_id"), "path": where(r.get("path"))}
@@ -139,18 +160,23 @@ def _observe(path, limit, verify_large):
     return obs, data
 
 
-def _git_blob(repo, commit, rel):
-    """{mode, sha256} of commit:rel, or {error}."""
+def _git_blob(repo, commit, rel, limit=MAX_COPY_BYTES, verify_large=False):
+    """{mode, size_bytes, sha256} of commit:rel, or {error}. A blob over limit is neither
+    loaded nor hashed (sha256 None) unless verify_large."""
     if not (isinstance(commit, str) and audit.OBJECT_ID.match(commit)) or rel.startswith("/") \
             or any(p in ("", ".", "..") for p in rel.split("/")):
         return {"error": "invalid git_commit or repo_relpath"}
     try:
-        record = audit._git(repo, "ls-tree", "-z", commit, "--", rel, data=b"").split(b"\0")[0]
+        record = audit._git(repo, "ls-tree", "-z", "-l", commit, "--", rel,
+                            data=b"").split(b"\0")[0]
         head, _, name = record.partition(b"\t")
-        mode, kind, oid = head.decode("ascii").split(" ") if record else ("", "", "")
+        mode, kind, oid, size = head.decode("ascii").split() if record else ("", "", "", "")
         if name.decode("utf-8", "surrogateescape") != rel or kind != "blob":
             return {"error": "not a tracked file"}
-        return {"mode": mode, "sha256": _sha256(audit._blobs(repo, [oid])[0])}
+        if int(size) > limit and not verify_large:
+            return {"mode": mode, "size_bytes": int(size), "sha256": None}
+        return {"mode": mode, "size_bytes": int(size),
+                "sha256": _sha256(audit._blobs(repo, [oid])[0])}
     except (AuditError, ValueError) as exc:
         return {"error": str(exc)[-200:]}
 
@@ -202,11 +228,11 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
                       "binary": b"\0" in data[:audit.BINARY_PROBE]})
         return rel
 
-    def look(path, stratum=None, rel=None):
+    def look(path, stratum=None, rel=None, cap=None):
         old = observed.get(path)
         if old and (not rel or old.get("snapshot") or not old["sha256"] or old["size_bytes"] > limit):
             return old
-        obs, data = _observe(path, limit, verify)
+        obs, data = _observe(path, cap or limit, verify)
         if old and (obs["size_bytes"], obs["sha256"]) != (old["size_bytes"], old["sha256"]):
             raise AuditError("%s changed while the board was being built" % path)
         if rel and data is not None:
@@ -220,14 +246,17 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
             if manifest[key] and not look(manifest[key], "spec", rel + _name(manifest[key])).get(
                     "snapshot"):
                 raise AuditError("--%s exceeds the %d-byte copy limit" % (key, limit))
-        look(manifest["source"])
+        if not _sha(look(manifest["source"], cap=MAX_MANIFEST_BYTES)["sha256"]):
+            raise AuditError("--manifest %s is unreadable or exceeds %d bytes"
+                             % (manifest["source"], MAX_MANIFEST_BYTES))
         put("spec", "phase-manifest.json",
             (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(), "canonical")
         for item in manifest["receipts"]:
             obs = look(item["path"], "receipts", "%s/%s" % (item["run_id"], _name(item["path"])))
             if not obs.get("snapshot"):
                 raise AuditError("receipt %s exceeds the copy limit" % item["path"])
-            _receipt_files(item, _read_json(snap / obs["snapshot"]), pin, look, git)
+            _receipt_files(item, _read_json(snap / obs["snapshot"]), pin, look, git,
+                           (limit, verify))
         for i, item in enumerate(manifest["promoted_artifacts"], 1):
             look(item["path"], "artifacts", "promoted/%02d-%s" % (i, _name(item["path"])))
         repo_files, excluded = _repo_files(pin, limit)
@@ -260,7 +289,7 @@ def init_phase_board(board, board_id, pin, manifest, max_copy_bytes=None):
     return {"mode": MODE, "audit": fields}
 
 
-def _receipt_files(item, receipt, pin, look, git):
+def _receipt_files(item, receipt, pin, look, git, bounds):
     """Observe what a receipt names: drivers and outputs (copied when small), inputs (hashed
     when small), and git blobs of committed drivers."""
     prov = receipt.get("provenance") if isinstance(receipt, dict) else None
@@ -274,7 +303,7 @@ def _receipt_files(item, receipt, pin, look, git):
             look(path, "executed_scripts", "%s/%s/%s" % (run_id, kind, _name(path)))
     commit, rel = ep.get("git_commit"), ep.get("repo_relpath")
     if ep.get("mode") == "committed" and _text(commit) and _text(rel):
-        git.setdefault("%s:%s" % (commit, rel), _git_blob(pin["repo"], commit, rel))
+        git.setdefault("%s:%s" % (commit, rel), _git_blob(pin["repo"], commit, rel, *bounds))
     for kind in ("outputs", "inputs"):
         entries = prov.get(kind) if isinstance(prov.get(kind), list) else []
         for i, entry in enumerate(entries, 1):
@@ -420,9 +449,14 @@ def _entrypoint(run_id, ep, base, observed, git, flag, out):
     if mode == "committed" and unpinned:
         flag("missing", MISSING, "%s: committed entrypoint lacks git_commit or repo_relpath" % run_id)
     why = "" if mode != "committed" or unpinned else \
-        "is not a file at %s (%s)" % (commit, blob["error"]) if blob.get("error") else "is a git symlink at %s" % commit if blob["mode"] == "120000" \
-        else "git blob sha256 %s is not the executed %s" % (blob["sha256"], want) \
-        if _sha(want) and blob["sha256"] != want else ""
+        "is not a file at %s (%s)" % (commit, blob["error"]) if blob.get("error") else \
+        "is a git symlink at %s" % commit if blob["mode"] == "120000" else "" \
+        if not _sha(blob["sha256"]) else "git blob sha256 %s is not the executed %s" % (
+            blob["sha256"], want) if _sha(want) and blob["sha256"] != want else ""
+    if mode == "committed" and not unpinned and not why and not blob.get("error") and \
+            not _sha(blob["sha256"]):
+        flag("missing", MISSING, "%s: git blob %s:%s is over the copy limit and was not hashed "
+             "(--verify-large-digests)" % (run_id, commit, rel), rel)
     if why:
         flag("hard", "SCRIPT_GIT_BLOB_MISMATCH", "%s: %s %s" % (run_id, rel, why), rel)
     if mode == "committed" and ep.get("repo_clean_tracked") is False:
@@ -460,6 +494,8 @@ def _io_entry(run_id, kind, entry, base, observed, limit, flag, out):
     if source == "declared_only":
         flag("missing", DECLARED_ONLY if large else MISSING,
              "%s has no receipt size_bytes and sha256" % what, path)
+    elif not obs.get("exists"):  # its receipt size and digest cannot be checked here
+        flag("missing", ABSENT, "%s is not a regular file on this host" % what, path)
     elif obs.get("exists") and (obs["size_bytes"], obs["sha256"] or digest) != (size, digest):
         flag("hard", "BINARY_INTEGRITY_MISMATCH", "%s on disk is %s bytes sha256 %s; receipt says "
              "%s bytes %s" % (what, obs["size_bytes"], obs["sha256"] or "(not hashed)", size,
@@ -528,8 +564,8 @@ def checklist_problems(checklist, findings):
         entry = checklist.get(item) if isinstance(checklist.get(item), dict) else {}
         status, cites = entry.get("status"), entry.get("citations")
         why = "is missing or has no valid status" if status not in CHECK_STATUSES else \
-            "is %s without citations" % status if status != "unverifiable" and not (
-                isinstance(cites, list) and cites and all(map(_text, cites))) else \
+            "is %s without evidence citations" % status if status != "unverifiable" and not (
+                isinstance(cites, list) and cites and all(map(_valid_citation, cites))) else \
             "is fail but no finding names it in checklist_item" \
             if status == "fail" and item not in named else ""
         stances[item] = "missing" if why else status
