@@ -191,13 +191,19 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   dirty or staged. It must be the program the command *executes*: after `env`,
   `VAR=val` and known launchers (`python*`, `bash`/`sh`/`zsh`, `srun`,
   `torchrun`, `accelerate launch`, `mpirun`) with their options, the first
-  program operand must resolve to `--script` (or to `--wrapper` when one is
-  given). Use one simple command: inline `-c`, stdin, working-directory
-  changes, unknown launcher flags, and shell operators or expansions other
-  than `$PWD`/`${PWD}` are refused. Use a locked wrapper for complex setup.
-  `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped;
-  `--argv-json` must equal the parsed `--command`. The check validates the
-  declaration, not a runtime trace of an independently written batch script.
+  program operand must resolve to `--script` (or `--wrapper` when given).
+  Assignments go only before the first command or after `env` options.
+  Launchers must be bare names on a trusted `PATH` or explicit paths in a
+  trusted system or active environment prefix, not in the repo or `/tmp`.
+  Use one simple command. Inline code, stdin, cwd changes, unrecognized
+  launcher options, interactive/custom shell startup, and explicit startup
+  or import environment overrides (e.g. `BASH_ENV`, `PYTHONPATH`) are refused.
+  Use a script path instead of `python -m` with `-I`, `-P`, or `-s`.
+  `$PWD`/`${PWD}` expand to `--cwd` unless quoted literally or escaped; other
+  shell operators/expansions are refused. `--argv-json` must equal the parsed
+  `--command`, including any empty arguments. Use a locked wrapper for
+  complex setup. The check validates the declaration, not the ambient job
+  environment or a runtime trace of an independently written batch script.
   `submit` and `check` re-hash the driver and diff the tracked tree (work tree
   and index) against the locked commit, so editing the driver or an imported
   library, or moving `HEAD`, after `init` is a violation even if committed.
@@ -210,16 +216,19 @@ python3 "$C" init <run-dir> --command "python3 src/train.py --config c.json" \
   "sha256","source_run_id"}` metadata via `--provenance-input JSON`; larger
   outputs need `python3 "$C" digest <run-dir>` run at the end of the job (on
   the compute node), or `check --hash-large` as an explicit opt-in. Sizes
-  are always compared with `stat`; `digest` also records the file's
-  `mtime_ns`, `ino` and `dev`. A changed mtime or inode after `digest`
-  is a stale-digest violation even at the same size; `dev` is diagnostic
-  because mount device numbers can differ by node. Every `--output`
+  are always compared with `stat`. Locally present large inputs at `init`
+  and outputs at `digest` also record `mtime_ns`, `ino` and `dev`. Without
+  local hashing, a large file's mtime and inode must both be present and
+  match the file; `dev` is diagnostic because mount device numbers can
+  differ by node. Every `--output`
   is a promoted output; `--provenance-output ROLE=PATH` assigns roles and adds
   outputs (an uncovered `--output` gets role `output`).
 - **Observed counts.** The job writes `<run-dir>/observed_counts.json` (or
   `--observed-counts-file`), a non-empty object of non-negative numbers,
-  modified no earlier than `init` (nanosecond comparison). It is required,
-  never filled from declared values, and every
+  with a filesystem timestamp no older than `contract.json`. Keep the files
+  on a filesystem that uses the same clock; equal timestamps are allowed for
+  writes in one filesystem tick. Use a fresh run directory so stale counts
+  cannot share that tick. Counts are never filled from declared values, and every
   `--expected-bounds` `min`/`max`/`equals` is enforced against it.
 
 `check` writes the frozen `provenance` block (`provenance_schema_version: 1`)

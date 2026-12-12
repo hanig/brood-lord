@@ -21,6 +21,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 
 PROVENANCE_SCHEMA_VERSION = 1
 RESULT_TIER = "promoted"
@@ -299,10 +300,14 @@ class _Refuse(Exception):
     pass
 
 
-_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
+_STARTUP_ENV = {"BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH", "PYTHONSTARTUP",
+                "PYTHONSAFEPATH", "LD_PRELOAD"}
 _PWD = re.compile(r"\$(?:\{PWD\}|PWD(?![A-Za-z0-9_]))")
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?\Z")
 _SHELLS = ("bash", "sh", "zsh")
+_LAUNCHERS = ("env", "srun", "mpirun", "mpiexec", "torchrun", "accelerate")
+_SYSTEM_PREFIXES = ("/usr", "/bin", "/opt", "/Library")
 
 # Python's own options (getopt-like clusters). -c is inline code, -m a module.
 _PY_NOARG = set("bBdEhiIOPqsSuvVx")
@@ -312,19 +317,17 @@ _PY_LONG_ARG = {"--check-hash-based-pycs"}
 _SH_LONG_NOARG = {"--login", "--noprofile", "--norc", "--posix",
                   "--restricted", "--verbose", "--noediting", "--debugger",
                   "--no-rcs", "--no-globalrcs"}
-_SH_LONG_ARG = {"--rcfile", "--init-file"}
+_SH_STARTUP = {"--interactive", "--rcfile", "--init-file"}
 
 # srun: getopt_long. Short options with a required argument; optional-argument
 # letters (I, K, k) only ever take an attached value. -D/--chdir is refused.
 _SRUN_SHORT_ARG = set("AbCcdeGiJLMmNnopqrSTtWwx")
 _SRUN_SHORT_OPT = set("IKk")
 _SRUN_SHORT_NOARG = set("EHhlOQsuVvXZ")
-_SRUN_LONG_NOARG = {"exclusive", "overcommit", "oversubscribe", "label",
-                    "unbuffered", "quiet", "verbose", "pty", "hold",
-                    "immediate", "no-kill", "kill-on-bad-exit", "exact",
-                    "overlap", "disable-status", "no-allocate",
-                    "preserve-env", "test-only", "contiguous", "spread-job",
-                    "use-min-nodes", "whole", "x11"}
+_SRUN_LONG_NOARG = {"overcommit", "oversubscribe", "label", "unbuffered",
+                    "quiet", "verbose", "hold", "exact", "disable-status",
+                    "no-allocate", "preserve-env", "test-only", "contiguous",
+                    "spread-job", "use-min-nodes", "whole", "x11"}
 _SRUN_LONG_ARG = {"account", "begin", "constraint", "cpus-per-task",
                   "dependency", "error", "gpus", "input", "job-name",
                   "licenses", "clusters", "distribution", "nodes", "ntasks",
@@ -335,14 +338,18 @@ _SRUN_LONG_ARG = {"account", "begin", "constraint", "cpus-per-task",
                   "ntasks-per-node", "ntasks-per-socket", "ntasks-per-core",
                   "ntasks-per-gpu", "cpu-bind", "mem-bind", "gpu-bind",
                   "mpi", "export", "jobid", "reservation", "comment",
-                  "signal", "het-group", "nice", "priority", "propagate",
-                  "kill-command", "task-prolog", "task-epilog", "prolog",
-                  "epilog", "sockets-per-node", "cores-per-socket",
-                  "threads-per-core", "hint", "network", "time-min", "tmp",
-                  "wckey", "open-mode", "mail-type", "mail-user",
-                  "container", "uid", "gid", "cpu-freq", "deadline",
-                  "delay-boot", "gpu-freq", "switches", "thread-spec",
-                  "resv-ports", "bcast", "compress", "acctg-freq"}
+                  "signal", "het-group", "priority", "task-prolog",
+                  "task-epilog", "prolog", "epilog", "sockets-per-node",
+                  "cores-per-socket", "threads-per-core", "hint", "network",
+                  "time-min", "tmp", "wckey", "open-mode", "mail-type",
+                  "mail-user", "container", "uid", "gid", "cpu-freq",
+                  "deadline", "delay-boot", "gpu-freq", "switches",
+                  "thread-spec", "acctg-freq"}
+# Slurm's slurm_opt.c marks these optional_argument; a value must be attached
+# with `=` and never consume the next word (which may be the program).
+_SRUN_LONG_OPT = {"nice", "propagate", "bcast", "compress", "kill-command",
+                 "resv-ports", "exclusive", "immediate", "kill-on-bad-exit",
+                 "no-kill", "overlap", "pty"}
 
 # torchrun / accelerate launch: accept only known options with known arity.
 # An argparse abbreviation can be ambiguous or change across versions.
@@ -413,6 +420,19 @@ def _argparse_option(tok, bools, args):
     raise _Refuse("cannot classify launcher option {!r}".format(tok))
 
 
+def _skip_assignments(argv, i):
+    while i < len(argv):
+        assignment = _ENV_ASSIGN.match(argv[i])
+        if assignment is None:
+            break
+        name = assignment[1]
+        if name in _STARTUP_ENV:
+            raise _Refuse("{} changes startup or import behavior; use a "
+                          "locked wrapper for explicit setup".format(name))
+        i += 1
+    return i
+
+
 def _skip_env(argv, i):
     while i < len(argv):
         tok = argv[i]
@@ -434,8 +454,9 @@ def _skip_env(argv, i):
     return i
 
 
-def _python(argv, i, cwd):
-    """(operand path, None) after `python [opts]`; refuses -c and stdin."""
+def _python(argv, i):
+    """Return the operand kind, operand and next position after `python`."""
+    altered_module_path = set()
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
@@ -459,6 +480,11 @@ def _python(argv, i, cwd):
                 raise _Refuse("python -c runs inline code, not the locked "
                               "script")
             if ch == "m":
+                if altered_module_path:
+                    raise _Refuse("python {} changes the module search path; "
+                                  "invoke the locked script by path".format(
+                                      " ".join("-" + c for c in
+                                               sorted(altered_module_path))))
                 module = tok[j + 1:] or (argv[i + 1] if i + 1 < len(argv)
                                          else "")
                 rest = i + (1 if tok[j + 1:] else 2)
@@ -469,6 +495,9 @@ def _python(argv, i, cwd):
             if ch not in _PY_NOARG:
                 raise _Refuse("unknown python option -{} in {!r}".format(
                     ch, tok))
+            # -I/-P can remove cwd; -s can remove user-site packages.
+            if ch in "IPs":
+                altered_module_path.add(ch)
             j += 1
         i += 1
     if i >= len(argv):
@@ -478,16 +507,15 @@ def _python(argv, i, cwd):
     return ("path", argv[i], i + 1)
 
 
-def _shell(argv, i):
+def _shell(argv, i, shell):
     while i < len(argv):
         tok = argv[i]
         if tok == "--" or tok == "-":
             i += 1
             break
         if tok.startswith("--"):
-            if tok in _SH_LONG_ARG:
-                i += 2
-                continue
+            if tok.split("=", 1)[0] in _SH_STARTUP:
+                raise _Refuse("shell option {!r} permits startup files".format(tok))
             if tok in _SH_LONG_NOARG:
                 i += 1
                 continue
@@ -498,9 +526,15 @@ def _shell(argv, i):
         if "c" in letters or "s" in letters:
             raise _Refuse("shell -c/-s runs inline or stdin code, not the "
                           "locked script")
-        if not letters.isalpha():
+        if "i" in letters:
+            raise _Refuse("shell option {!r} permits startup files".format(tok))
+        arg_flags = "oO" if shell == "bash" else "o"
+        if (not letters.isascii() or not letters.isalpha()
+                or (shell != "bash" and "O" in letters)
+                or any(ch in arg_flags for ch in letters[:-1])):
             raise _Refuse("cannot classify shell option {!r}".format(tok))
-        i += 2 if "o" in letters else 1
+        # Bash's -O/+O take a shopt name; zsh uses -o/+o, not -O/+O.
+        i += 2 if letters[-1] in arg_flags else 1
     if i >= len(argv):
         raise _Refuse("the shell reads its program from stdin here")
     return i
@@ -516,7 +550,7 @@ def _srun(argv, i):
             if name == "chdir":
                 raise _Refuse("srun --chdir moves the working directory away "
                               "from the contract's cwd")
-            if name in _SRUN_LONG_NOARG:
+            if name in _SRUN_LONG_OPT or name in _SRUN_LONG_NOARG:
                 i += 1
             elif name in _SRUN_LONG_ARG:
                 i += 1 if eq else 2
@@ -581,24 +615,52 @@ def _mpirun(argv, i):
     return i
 
 
-def executed_entrypoint(argv, cwd):
+def _trusted_program_path(tok, cwd, repo_roots):
+    """Can we interpret an explicit path as a standard launcher?"""
+    path = _abs(tok, cwd)
+    spelling, target = os.path.normpath(path), os.path.realpath(path)
+
+    def under(p, root):
+        return root != os.sep and os.path.commonpath((p, root)) == root
+
+    excluded = {"/tmp", os.path.realpath("/tmp")}
+    excluded.update(os.path.realpath(p) for p in repo_roots if p)
+    if any(under(p, root) for p in (spelling, target) for root in excluded):
+        return False
+    prefixes = (*_SYSTEM_PREFIXES, sys.prefix, os.environ.get("VIRTUAL_ENV"),
+                os.environ.get("CONDA_PREFIX"))
+    trusted = {p for p in prefixes if p and os.path.isabs(p)}
+    trusted |= {os.path.realpath(p) for p in trusted}
+    executable = os.path.realpath(sys.executable) if sys.executable else None
+    # Validate both the spelling and the symlink target. A trusted spelling
+    # must not turn a repository-local executable into a standard launcher.
+    return all(p == executable or any(under(p, root) for root in trusted)
+               for p in (spelling, target))
+
+
+def executed_entrypoint(argv, cwd, repo_roots=()):
     """The absolute path of the program `argv` executes, or raise _Refuse.
 
     `argv` is already $PWD-expanded. Launchers chain (`srun torchrun ...`,
     `env X=1 python3 ...`); interpreters end the walk at their first operand.
+    Only the shell command prefix or `env` can consume assignments.
     """
-    i = 0
+    i = _skip_assignments(argv, 0)
     while True:
         if i >= len(argv):
             raise _Refuse("no program to execute")
         tok = argv[i]
         base = os.path.basename(tok)
-        if _ENV_ASSIGN.match(tok):
-            i += 1
-        elif base == "env":
-            i = _skip_env(argv, i + 1)
+        if ("/" in tok and (base in _LAUNCHERS or base in _SHELLS
+                            or _PYTHON.fullmatch(base))
+                and not _trusted_program_path(tok, cwd, repo_roots)):
+            # This can still be a locked driver named e.g. `scripts/python3`;
+            # it cannot vouch for some other driver in its argument list.
+            return os.path.realpath(_abs(tok, cwd))
+        if base == "env":
+            i = _skip_assignments(argv, _skip_env(argv, i + 1))
         elif _PYTHON.match(base):
-            kind, operand, rest = _python(argv, i + 1, cwd)
+            kind, operand, rest = _python(argv, i + 1)
             if kind == "path":
                 return os.path.realpath(_abs(operand, cwd))
             if operand in _TORCH_LAUNCH_MODULES:
@@ -609,7 +671,7 @@ def executed_entrypoint(argv, cwd):
                 continue
             return os.path.realpath(_module_file(operand, cwd))
         elif base in _SHELLS:
-            i = _shell(argv, i + 1)
+            i = _shell(argv, i + 1, base)
             return os.path.realpath(_abs(argv[i], cwd))
         elif base == "srun":
             i = _srun(argv, i + 1)
@@ -722,9 +784,9 @@ def resolve_argv(command, argv_json, cwd):
                 "--argv-json {} does not match --command split into {}; the "
                 "recorded argv must be the command that runs".format(
                     declared, argv))
-    if not argv or not all(argv):
-        raise ProvenanceError("argv must be a non-empty list of non-empty "
-                              "strings")
+    if not argv or not argv[0]:
+        raise ProvenanceError("argv must be a non-empty list of strings with "
+                              "a non-empty first element")
     return argv
 
 
@@ -810,8 +872,11 @@ def _lock_input(obj, cwd, hash_large):
                 "input {} is {} bytes (> 2 MiB); supply its compute-node "
                 "sha256 and size_bytes, or pass --hash-large to read it "
                 "here".format(path, size))
-    return {"role": obj["role"], "path": path, "size_bytes": size,
-            "sha256": sha, "source_run_id": src, "locally_verified": local}
+    rec = {"role": obj["role"], "path": path, "size_bytes": size,
+           "sha256": sha, "source_run_id": src, "locally_verified": local}
+    if local and size > SMALL_FILE_BYTES:
+        rec.update(_stat_identity(st))
+    return rec
 
 
 def parse_bounds(raw):
@@ -882,7 +947,8 @@ def build(args, cwd, run_dir):
     target, what = ((wrapper["realpath"], "--wrapper") if wrapper
                     else (script["realpath"], "--script"))
     try:
-        ran = executed_entrypoint(argv, cwd)
+        roots = [ident["repo_root"] for ident in (script, wrapper) if ident]
+        ran = executed_entrypoint(argv, cwd, roots)
     except _Refuse as e:
         raise ProvenanceError(
             "argv {} does not invoke the declared {}: {}; the code that runs "
@@ -1079,6 +1145,13 @@ def verify_inputs(pc, hash_large):
             if sha != rec["sha256"]:
                 breaches.append("input {} content changed since "
                                 "init".format(path))
+        else:
+            stale = _stale_digest(rec, st)
+            if stale:
+                breaches.append("input {} does not match its locked file "
+                                "identity ({}); re-declare against the intended "
+                                "input, or check with --hash-large".format(
+                                    path, stale))
     return breaches
 
 
@@ -1102,15 +1175,19 @@ def _load_digests(path, cwd):
 DIGEST_STAT_KEYS = (("mtime_ns", "st_mtime_ns"), ("ino", "st_ino"))
 
 
+def _stat_identity(st):
+    return dict(((key, getattr(st, attr)) for key, attr in DIGEST_STAT_KEYS),
+                dev=st.st_dev)
+
+
 def _stale_digest(entry, st):
-    """Why a digest no longer describes the file at `st`, or None.
+    """Why stored stat identity cannot vouch for the digest, or None.
 
     Size alone cannot tell a same-length rewrite from the bytes that were
-    hashed; the inode and nanosecond mtime `digest` recorded can.
-    Checked only when present, so a hand-written digest stays usable."""
+    hashed; require both inode and nanosecond mtime without rehashing."""
     for key, attr in DIGEST_STAT_KEYS:
         if key not in entry:
-            continue
+            return "missing {}".format(key)
         v = entry[key]
         if not isinstance(v, int) or isinstance(v, bool):
             return "{} is not an integer".format(key)
@@ -1155,9 +1232,9 @@ def _verify_output(out, digests, hash_large, breaches):
     elif entry is not None:
         stale = _stale_digest(entry, st)
         if stale:
-            breaches.append("output {}: stale compute-node digest ({}); the "
-                            "file was modified or replaced after `contract.py "
-                            "digest` ran".format(path, stale))
+            breaches.append("output {}: stale compute-node digest ({}); "
+                            "run `contract.py digest` on the current output "
+                            "or check with --hash-large".format(path, stale))
             return rec
         rec["sha256"] = entry["sha256"]
     else:
@@ -1168,7 +1245,7 @@ def _verify_output(out, digests, hash_large, breaches):
     return rec
 
 
-def _observed(pc, epoch, breaches):
+def _observed(pc, contract_path, breaches):
     path = pc.get("observed_counts_file")
     val, err = read_json(path) if isinstance(path, str) else (None, "unset")
     if err:
@@ -1187,24 +1264,16 @@ def _observed(pc, epoch, breaches):
                         "bad: {}".format(", ".join(bad)))
     try:
         mtime_ns = os.stat(path).st_mtime_ns
+        contract_ns = os.stat(contract_path).st_mtime_ns
     except OSError as e:
-        breaches.append("cannot stat observed counts {}: {}".format(path, e))
+        breaches.append("cannot compare observed counts and contract "
+                        "timestamps: {}".format(e))
     else:
-        if not _counts_fresh(mtime_ns, pc.get("created_at_ns"), epoch):
+        # Compare filesystem stamps, not time.time_ns(): a filesystem can
+        # stamp both writes in one coarse tick behind the wall clock.
+        if mtime_ns < contract_ns:
             breaches.append("observed counts {} predate this contract".format(path))
     return val
-
-
-def _counts_fresh(mtime_ns, created_ns, epoch):
-    """Whether a counts file was written at or after the declaration.
-
-    Use integer nanoseconds so a file from 0.2s before init is refused.
-    Fall back to the epoch only for older promoted declarations."""
-    if isinstance(created_ns, bool) or not isinstance(created_ns, int):
-        if epoch is None:
-            return True
-        created_ns = int(epoch * 1e9)
-    return mtime_ns >= created_ns
 
 
 def _check_bounds(bounds, observed, breaches):
@@ -1229,7 +1298,7 @@ def _check_bounds(bounds, observed, breaches):
                 name, v, b["equals"]))
 
 
-def check(contract, cwd, epoch, terminal, hash_large):
+def check(contract, cwd, contract_path, terminal, hash_large):
     """(frozen provenance block, breaches) for `check`.
 
     The driver and inputs are always re-verified; outputs and observed counts
@@ -1261,7 +1330,7 @@ def check(contract, cwd, epoch, terminal, hash_large):
             breaches.append(derr)
         outputs = [_verify_output(o, digests, hash_large, breaches)
                    for o in outputs]
-        observed = _observed(pc, epoch, breaches)
+        observed = _observed(pc, contract_path, breaches)
         _check_bounds(pc.get("expected_bounds") or {}, observed, breaches)
     else:
         outputs = [{"role": o.get("role"), "path": o["path"],
@@ -1296,6 +1365,5 @@ def write_digests(contract, cwd):
         # a same-length rewrite after this digest is a stale-digest breach.
         items.append({"role": out.get("role"), "path": out["path"],
                       "size_bytes": size, "sha256": sha,
-                      "mtime_ns": st[0].st_mtime_ns, "ino": st[0].st_ino,
-                      "dev": st[0].st_dev})
+                      **_stat_identity(st[0])})
     return pc.get("output_digests_file"), {"outputs": items}

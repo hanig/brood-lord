@@ -1275,9 +1275,6 @@ def cmd_init(args):
         # Persisted, so submit/record/check enforce it without flags, and
         # digested, so it cannot be dropped to downgrade the contract.
         contract["promoted"] = True
-        # Integer nanoseconds: the float epoch above rounds, and the
-        # observed-counts freshness check must not have a sub-second gap.
-        provenance_contract["created_at_ns"] = time.time_ns()
         contract["provenance_contract"] = provenance_contract
     contract["criteria_digest"] = criteria_digest(contract)
     cpath.write_text(json.dumps(contract, indent=2) + "\n")
@@ -2097,7 +2094,7 @@ def cmd_check(args):
     if contract.get("promoted") is True:
         terminal = state not in ("RUNNING", "PREEMPTED", "FAILED")
         provenance_block, breaches = _provenance().check(
-            contract, base_dir, declared_epoch, terminal,
+            contract, base_dir, cpath, terminal,
             bool(getattr(args, "hash_large", False)))
         if not terminal and state != "FAILED":
             reasons.append("provenance: outputs and observed counts are "

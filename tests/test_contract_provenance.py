@@ -757,6 +757,117 @@ class TestRound2Entrypoint(Base):
                 self.assertNotEqual(ran, str(self.train), cmd)
 
 
+class TestRound3Entrypoint(Base):
+    """Declaration and parser policy only; fixtures are never executed."""
+
+    def test_empty_operand_is_retained_with_or_without_argv_json(self):
+        for extra in ((), ("--argv-json", json.dumps(
+                ["python3", "scripts/train.py", "--prefix", ""]))):
+            with self.subTest(explicit=bool(extra)):
+                self.assert_init_ok("--force", *extra, command=(
+                    'python3 scripts/train.py --prefix ""'))
+                self.assertEqual(self.contract()["provenance_contract"]["argv"],
+                                 ["python3", "scripts/train.py", "--prefix", ""])
+
+    def test_empty_program_is_refused(self):
+        self.assert_refused(self.promoted_init(command='"" scripts/train.py'),
+                            "non-empty")
+
+    def test_optional_srun_arguments_do_not_consume_the_program(self):
+        P = C._provenance()
+        for name in ("nice", "propagate", "bcast", "compress", "kill-command",
+                     "resv-ports", "exclusive", "immediate", "kill-on-bad-exit",
+                     "no-kill", "overlap", "pty"):
+            for eq in ("", "=1"):
+                option = "--" + name + eq
+                with self.subTest(option=option):
+                    self.assertEqual(P.executed_entrypoint([
+                        "srun", option, "python3", "-B", "scripts/train.py"
+                    ], self.repo), str(self.train))
+
+    def test_required_srun_options_still_consume_a_separate_argument(self):
+        P = C._provenance()
+        for option in ("--prolog", "--epilog"):
+            with self.subTest(option=option):
+                self.assertEqual(P.executed_entrypoint([
+                    "srun", option, "hook.sh", "python3", "-B", "scripts/train.py"
+                ], self.repo), str(self.train))
+
+    def test_assignments_only_in_shell_prefix_or_env(self):
+        P = C._provenance()
+        for prefix in (("srun",), ("mpirun",), ("mpiexec",),
+                       ("torchrun", "--no_python"),
+                       ("accelerate", "launch", "--no_python")):
+            with self.subTest(prefix=prefix):
+                # A bare word in program position is a program, not a
+                # shell assignment or an excuse to continue the walk.
+                with self.assertRaisesRegex(P._Refuse, "looked up on PATH"):
+                    P.executed_entrypoint([*prefix, "FOO=1"], self.repo)
+        self.assert_init_ok(command=(
+            "FOO=1 srun env -- BAR=2 python3 scripts/train.py"))
+
+    def test_shell_shopt_name_is_not_a_script_operand(self):
+        for option in ("-O", "+O"):
+            with self.subTest(option=option):
+                self.assert_init_ok("--force", command=(
+                    "bash {} nullglob scripts/train.py".format(option)))
+        self.assert_init_ok("--force", command="zsh -o nullglob scripts/train.py")
+
+    def assert_command_refused(self, command, reason):
+        contract = self.run_dir / "contract.json"
+        try:
+            self.assert_refused(self.promoted_init(command=command), reason)
+        finally:
+            if contract.exists():
+                contract.unlink()
+
+    def test_interactive_and_custom_shell_startup_are_refused(self):
+        for flags in ("-i", "-xi", "--interactive", "--rcfile empty.conf",
+                      "--init-file empty.conf"):
+            with self.subTest(flags=flags):
+                self.assert_command_refused(
+                    "bash {} scripts/train.py".format(flags), "shell option")
+
+    def test_startup_and_import_assignments_are_refused(self):
+        for name in ("BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
+                     "PYTHONSTARTUP", "PYTHONSAFEPATH", "LD_PRELOAD"):
+            for prefix in ("", "env -- ", "srun env "):
+                with self.subTest(name=name, prefix=prefix):
+                    self.assert_command_refused(
+                        "{}{}= python3 scripts/train.py".format(prefix, name),
+                        name)
+
+    def test_python_module_requires_default_path_semantics(self):
+        for flags in ("-I", "-P", "-s", "-uI", "-Pm"):
+            with self.subTest(flags=flags):
+                module_flag = "" if flags == "-Pm" else " -m"
+                self.assert_command_refused(
+                    "python3 {}{} scripts.train".format(flags, module_flag),
+                    "module search path")
+        self.assert_init_ok(command="python3 -I scripts/train.py")
+
+    def test_explicit_interpreters_require_a_trusted_path(self):
+        for program in ("./python3", str(self.scratch / "python3"),
+                        str(self.scratch / "env"), str(self.scratch / "bash"),
+                        str(self.scratch / "srun")):
+            with self.subTest(program=program):
+                self.assert_command_refused(
+                    "{} scripts/train.py".format(program),
+                    "does not invoke the declared --script")
+        self.assert_init_ok(command="/usr/bin/python3 scripts/train.py")
+
+    def test_explicit_path_must_stay_trusted_after_symlink_resolution(self):
+        P = C._provenance()
+        # Simulate a symlink; do not create any path in a system directory.
+        program = "/opt/site/bin/python3"
+        target = str(self.scratch / "python3")
+        canonicalize = os.path.realpath
+        with mock.patch.object(os.path, "realpath", side_effect=(
+                lambda p, **kw: target if p == program else canonicalize(p, **kw))):
+            self.assert_command_refused(
+                program + " scripts/train.py", "does not invoke")
+
+
 class TestRound2TreeIdentity(Base):
     """Imported library code is part of the lock (round 2)."""
 
@@ -918,8 +1029,7 @@ class TestRound2Freshness(Base):
     def test_counts_written_half_a_second_before_init_are_stale(self):
         self.assert_init_ok()
         self.finish()
-        created = self.contract()["provenance_contract"]["created_at_ns"]
-        self.assertIsInstance(created, int)
+        created = (self.run_dir / "contract.json").stat().st_mtime_ns
         counts = str(self.run_dir / "observed_counts.json")
         old = created - 500000000 + 123
         os.utime(counts, ns=(old, old))
@@ -928,17 +1038,107 @@ class TestRound2Freshness(Base):
     def test_counts_written_after_init_are_fresh(self):
         self.assert_init_ok()
         self.finish()
-        created = self.contract()["provenance_contract"]["created_at_ns"]
+        created = (self.run_dir / "contract.json").stat().st_mtime_ns
         counts = str(self.run_dir / "observed_counts.json")
         os.utime(counts, ns=(created + 1000, created + 1000))
         code, receipt = self.check()
         self.assertEqual(code, PASS, receipt["reasons"])
 
-    def test_whole_second_mtime_in_the_declaration_second_is_stale(self):
+
+class TestRound3FileIdentity(Base):
+    def declare_large_input(self):
+        payload = b"a" * BIG
+        self.data.write_bytes(payload)
+        self.assert_init_ok("--provenance-input", json.dumps({
+            "role": "dataset", "path": str(self.data), "size_bytes": BIG,
+            "sha256": sha(payload),
+        }), inputs=False)
+        return self.data.stat()
+
+    def test_unchanged_large_input_is_not_rehashed_and_keeps_receipt_shape(self):
+        before = self.declare_large_input()
+        locked = self.contract()["provenance_contract"]["inputs"][0]
+        self.assertEqual((locked["mtime_ns"], locked["ino"], locked["dev"]),
+                         (before.st_mtime_ns, before.st_ino, before.st_dev))
+        self.finish()
         P = C._provenance()
-        created = 1700000000 * 10 ** 9 + 400000000
-        self.assertFalse(P._counts_fresh(1700000000 * 10 ** 9, created, None))
-        self.assertTrue(P._counts_fresh(1700000001 * 10 ** 9, created, None))
+        with mock.patch.object(P, "sha256_file", wraps=P.sha256_file) as hashed:
+            code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
+        self.assertNotIn(mock.call(str(self.data)), hashed.call_args_list)
+        self.assertEqual(list(receipt["provenance"]["inputs"][0]), FROZEN_INPUT)
+
+    def test_large_input_same_size_rewrite_is_refused_at_submit_and_check(self):
+        before = self.declare_large_input()
+        self.data.write_bytes(b"b" * BIG)
+        later = before.st_mtime_ns + 2 * 10 ** 9
+        os.utime(self.data, ns=(later, later))
+        self.assertEqual(self.data.stat().st_ino, before.st_ino)
+        with self.subTest(stage="check"):
+            self.finish()
+            self.assert_violated("mtime_ns")
+        self.assert_violated("content changed", "--hash-large")
+        (self.run_dir / "job.sbatch").write_text("#!/bin/sh\n")
+        with mock.patch.object(C.shutil, "which", return_value="sbatch"), \
+                mock.patch.object(C, "run", return_value=(0, "123", "")) as run:
+            code, _, err = self.cli("submit", str(self.run_dir))
+        self.assertEqual(code, VIOLATED, err)
+        self.assertIn("mtime_ns", err)
+        run.assert_not_called()
+
+    def test_large_input_replacement_with_unchanged_mtime_is_refused(self):
+        before = self.declare_large_input()
+        replacement = self.data.with_name("replacement")
+        replacement.write_bytes(b"c" * BIG)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(replacement, self.data)
+        self.assertNotEqual(self.data.stat().st_ino, before.st_ino)
+        self.assertEqual(self.data.stat().st_mtime_ns, before.st_mtime_ns)
+        self.finish()
+        self.assert_violated("ino")
+
+    def test_large_output_needs_both_mtime_and_inode_without_local_hashing(self):
+        self.assert_init_ok()
+        payload = b"a" * BIG
+        self.finish(payload=payload)
+        st = self.out.stat()
+        digest_file = self.run_dir / "output_digests.json"
+        full = {"path": str(self.out), "size_bytes": BIG, "sha256": sha(payload),
+                "ino": st.st_ino, "mtime_ns": st.st_mtime_ns}
+        for key in ("mtime_ns", "ino"):
+            with self.subTest(missing=key):
+                entry = {k: v for k, v in full.items() if k != key}
+                digest_file.write_text(json.dumps([entry]))
+                self.assert_violated("missing {}".format(key))
+                code, receipt = self.check("--hash-large")
+                self.assertEqual(code, PASS, receipt["reasons"])
+
+    def test_large_output_metadata_without_identity_cannot_certify_a_rewrite(self):
+        self.assert_init_ok()
+        payload = b"a" * BIG
+        self.finish(payload=payload)
+        (self.run_dir / "output_digests.json").write_text(json.dumps([{
+            "path": str(self.out), "size_bytes": BIG, "sha256": sha(payload),
+        }]))
+        self.out.write_bytes(b"b" * BIG)
+        receipt = self.assert_violated("missing mtime_ns")
+        self.assertIsNone(receipt["provenance"]["outputs"][0]["sha256"])
+        self.assert_violated("does not match its compute-node sha256",
+                             "--hash-large")
+
+
+class TestRound3CountsFilesystemClock(Base):
+    def test_counts_stamped_in_same_filesystem_tick_are_fresh(self):
+        with mock.patch.object(C.time, "time_ns", return_value=1700000000400000000):
+            self.assert_init_ok()
+        self.finish()
+        # Emulate a filesystem using a truncated/coarse clock, on both
+        # files. Write order is init then counts despite equal timestamps.
+        tick = 1700000000 * 10 ** 9
+        for name in ("contract.json", "observed_counts.json"):
+            os.utime(self.run_dir / name, ns=(tick, tick))
+        code, receipt = self.check()
+        self.assertEqual(code, PASS, receipt["reasons"])
 
 
 class TestRound2LargeDriver(Base):
