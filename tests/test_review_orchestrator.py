@@ -293,13 +293,13 @@ class TestOrchestratorSeating(unittest.TestCase):
                     mock.patch.object(C, "finish_decision", return_value=1) as finish, \
                     mock.patch.object(sys, "argv", ["committee.py", "tiebreak", "s"]), \
                     self.assertRaises(SystemExit):
-                C.main()
+                guarded_main(C.main)
             self.assertIn("author unknown", finish.call_args.args[4])
             self.assertEqual(len(self.gets()), runs)
         with mock.patch.object(C, "load_session", return_value=dict(session)), \
                 mock.patch.object(sys, "argv", ["committee.py", "show", "s"]), \
                 redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            C.main()
+            guarded_main(C.main)
         self.assertEqual(len(self.gets()), 2)
 
     def test_identity_matching_covers_lor_routes_and_resolved_pins(self):
