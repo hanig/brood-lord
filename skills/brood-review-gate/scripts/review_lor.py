@@ -219,6 +219,10 @@ SESSION_GET_TIMEOUT = 20.0
 SESSION_GET_MAX_CHARS = 1 << 22
 
 
+def _no_constant(token):
+    raise ValueError("non-JSON constant")
+
+
 def _unique_keys(pairs):
     if len({key for key, _ in pairs}) != len(pairs):
         raise ValueError("duplicate key")
@@ -248,7 +252,7 @@ def lor_orchestrator_model(environ=None, timeout=None):
     try:
         if len(out) > SESSION_GET_MAX_CHARS:
             raise ValueError("oversized")
-        data = json.loads(out, object_pairs_hook=_unique_keys)
+        data = json.loads(out, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
     except (ValueError, RecursionError):
         return None, "lor session get returned malformed, oversized or ambiguous JSON"
     if not isinstance(data, dict) or data.get("session_id") != sid:

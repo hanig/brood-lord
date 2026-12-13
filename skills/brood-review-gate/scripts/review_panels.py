@@ -79,7 +79,7 @@ def exclude_authors(reviewers, models, orchestrator=frozenset()):
         identity = seat_identity(reviewer)
         reason = None
         if identity is None or None in models:
-            reason = "model maker could not be determined for the seat or an author"
+            reason = UNKNOWN_MAKER
         elif identity in models:
             reason = "authored this change" if identity in authors else ORCHESTRATOR
         if reason:
@@ -93,6 +93,7 @@ def exclude_authors(reviewers, models, orchestrator=frozenset()):
 
 
 ORCHESTRATOR = "active orchestrator"
+UNKNOWN_MAKER = "model maker could not be determined for the seat or an author"
 
 
 def seat_canonical_ids(seat):

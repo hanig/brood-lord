@@ -325,6 +325,83 @@ class TestOrchestratorSeating(unittest.TestCase):
                 R.load_reviewers()
             self.assertIn("orchestrator_substitute must be another seat's name", err.getvalue())
 
+    def roster(self, edit):
+        data = json.loads(R.CONFIG.read_text())
+        edit(data)
+        (self.d / "roster.json").write_text(json.dumps(data))
+        patch = mock.patch.object(R, "CONFIG", self.d / "roster.json")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_unmet_plan_substitution_fills_both_seats_at_quorum_one(self):
+        self.orchestrate(lor_id("astra"))
+        neon = ("--author", author("gemini-neon"))
+        single = ("--quorum", "1", "--allow-single-reviewer", "plan seats on one change")
+        report, _ = self.invoke_review(*neon, "--profile", "plan", *single)
+        panel = set(report["seat_routes"])
+        self.assertEqual((len(panel), panel & {"astra", "gemini-neon"}), (2, set()))
+        reserves = set(json.loads(R.CONFIG.read_text())["reserves"]["plan"])
+        self.assertEqual(len(panel - {"mythos-5.2"} & reserves), 1)
+
+    def test_unmet_substitution_restores_a_larger_profile_or_refuses(self):
+        self.orchestrate(lor_id("astra"))
+        neon = ("--author", author("gemini-neon"))
+        self.roster(lambda d: d["reserves"].update(deep=["deepseek-v4-pro", "luna"]))
+        self.orchestrate("example/orchestrator")  # Lor session, no seat runs as it
+        want = set(self.invoke_review("--profile", "deep")[0]["seat_routes"])
+        self.assertIn("astra", want)
+        self.orchestrate(lor_id("astra"))
+        report, _ = self.invoke_review(*neon, "--profile", "deep")
+        self.assertEqual(set(report["seat_routes"]), want - {"astra"} | {"deepseek-v4-pro"})
+        report, _ = self.invoke_review(*neon, "--author", author("sol"), "--profile", "deep")
+        self.assertEqual(set(report["seat_routes"]),
+                         want - {"astra", "sol"} | {"deepseek-v4-pro", "luna"})
+        # Contrast: with no orchestrator conflict, author exclusion still fills to quorum only.
+        self.orchestrate("example/orchestrator")
+        report, _ = self.invoke_review("--author", author("sol"), "--profile", "deep")
+        self.assertEqual(set(report["seat_routes"]), want - {"sol"})
+        self.orchestrate(lor_id("astra"))
+        # Exhausted (reserves are authors): refuse, never a shorter panel.
+        code, text, calls = self.run_main(R, self.review_argv(
+            *neon, "--author", author("deepseek-v4-pro"), "--author", author("luna"),
+            "--profile", "deep"))
+        self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+        self.assertIn("refusing rather than lowering the panel", text)
+
+    def test_unmet_refusal_without_reserves_does_not_claim_reserves(self):
+        self.orchestrate(lor_id("astra"))
+        code, text, _ = self.run_main(R, self.review_argv(
+            "--author", author("gemini-neon"), "--profile", "deep"))
+        self.assertEqual(code, R.STATES["REVIEW_UNAVAILABLE"], text)
+        self.assertIn("no profile reserve", text)
+        self.assertNotIn("reserves leave", text)
+
+    def test_lookup_rejects_non_json_constants(self):
+        good = json.dumps({"session_id": "parent",
+                           "agent": {"llm": {"canonical_model_id": lor_id("astra")}}})
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                (self.d / "session").write_text(good[:-1] + f', "m": {token}, "s": "{SECRET}"}}')
+                model, why = L.lor_orchestrator_model()
+                self.assertIsNone(model)
+                self.assertIn("malformed", why)
+                self.assertNotIn(SECRET, why)
+        (self.d / "session").write_text(good[:-1] + ', "m": 1.5e3}')
+        self.assertEqual(L.lor_orchestrator_model(), (lor_id("astra"), None))
+
+    def test_plan_seat_with_unknown_maker_is_refused_even_with_an_orchestrator(self):
+        def unknown(data):
+            for r in data["reviewers"]:
+                if r["name"] == "mythos-5.2":
+                    r["model"] = "not a model"
+        self.roster(unknown)
+        for model in (lor_id("astra"), "example/orchestrator"):
+            with self.subTest(model=model):
+                self.orchestrate(model)
+                code, text, calls = self.run_main(R, self.review_argv(plan=True))
+                self.assertEqual((code, calls), (4, []), text)
+                self.assertIn("derivable model maker", text)
+
 
 if __name__ == "__main__":
     unittest.main()

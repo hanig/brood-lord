@@ -615,7 +615,8 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
             reviewers, roster, excluded_check=is_excluded if args.author or orch else None)
     reviewers, excluded = facade.exclude_authors(reviewers, authors, orch)
     excluded = swapped + excluded
-    if excluded and args.kind == "plan" and not (args.author or args.list or orch):
+    if args.kind == "plan" and not (args.author or args.list) and any(
+            e["reason"] == facade._panels.UNKNOWN_MAKER for e in excluded):
         facade.config_error("Pass plan reviewers with a derivable model maker.")
     if excluded:
         required = max(args.quorum, 2 if args.kind == "plan" else 1)
@@ -627,6 +628,8 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
         plan_check = facade._check_canonical_plan if args.kind == "plan" else None
         attempted = False
         selection = None
+        # An unmet orchestrator substitution restores the whole intended panel, not just quorum.
+        size = max(required, intended) if unmet else required
         if not (args.list or args.only or args.escalate):
             names = {r["name"] for r in eligible}
 
@@ -635,7 +638,7 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
                     reserves, roster, excluded_check=lambda r: r["name"] in names or is_excluded(r))
 
             panel, attempted = facade._panels.fill_profile(
-                roster, profile, eligible, authors, required, excluded, plan_check,
+                roster, profile, eligible, authors, size, excluded, plan_check,
                 substitute_reserves=substitute_reserves, orchestrator=orch)
             if panel is not None:
                 eligible, added = panel
@@ -659,8 +662,10 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
                 reason += " Profile reserves cannot restore quorum and contrast."
             if short:
                 reason = (f"{', '.join(unmet)} runs as the active Lor orchestrator's model, its "
-                          f"substitute is ineligible and reserves leave {remaining} of {intended} "
-                          "seats; refusing rather than lowering the panel.")
+                          "substitute is ineligible and " + (
+                              f"reserves leave {remaining} of {intended}" if attempted else
+                              f"no profile reserve applies; {remaining} of {intended}") +
+                          " seats remain; refusing rather than lowering the panel.")
             facade.disarm_watchdog()
             if args.json:
                 print(facade.json.dumps({"state": "REVIEW_UNAVAILABLE",
