@@ -605,8 +605,8 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
     own = [r["name"] for r in reviewers if model and facade._panels.runs_as(r, model)]
     if args.only and own:
         facade.config_error(f"--only names {', '.join(own)}, which runs as the active Lor "
-                            "orchestrator's model; it cannot review its own run. Name "
-                            "independent seats (an eligible substitute may be named).")
+                            "orchestrator's model; it cannot review its own run. Drop it "
+                            "from --only (an eligible substitute may be named).")
     if not args.only:
         reviewers, swapped, unmet = facade._panels.orchestrator_substitutions(
             reviewers, roster, model, authors | orch)

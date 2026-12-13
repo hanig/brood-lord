@@ -1802,7 +1802,7 @@ def load_reviewers():
     for r in revs:
         sub = names.get(r.get("orchestrator_substitute"))
         if "orchestrator_substitute" in r and (sub is None or sub is r):
-            config_error(f"reviewer {r['name']!r} orchestrator_substitute must name another seat")
+            config_error(f"reviewer {r['name']!r} orchestrator_substitute must be another seat's name")
     _panels.configure_reserves(revs, data.get("reserves", {}), in_profile, config_error)
     return revs
 
@@ -1859,7 +1859,8 @@ def active_orchestrator():
         why = "lor session get returned an invalid canonical model id"
     if why:
         config_error(f"cannot identify the active Lor orchestrator for seating: {why}. "
-                     "Run from a healthy Lor session; no reviewer was called.")
+                     "Pass a LOR_SESSION_ID that `lor session get` describes; no reviewer "
+                     "was called.")
     return model
 
 

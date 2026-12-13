@@ -323,7 +323,7 @@ class TestOrchestratorSeating(unittest.TestCase):
             with mock.patch.object(R, "CONFIG", self.d / "r.json"), \
                     mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
                 R.load_reviewers()
-            self.assertIn("orchestrator_substitute must name another seat", err.getvalue())
+            self.assertIn("orchestrator_substitute must be another seat's name", err.getvalue())
 
 
 if __name__ == "__main__":
