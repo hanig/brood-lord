@@ -87,10 +87,17 @@ def _continuation(plan, state, args, published=None):
                 f"published unit {args.new_id!r} was created as a clean-slate "
                 f"restart (--fresh); cannot rerun as a seeded continuation")
     if fresh:
+        prompt = Path(args.prompt_file).read_bytes().decode("utf-8")
+        if not prompt.strip():
+            # A restart discards the seed, so its prompt is the only carrier
+            # of the distilled learnings; an empty one cannot be a restart.
+            raise PlanError("--fresh requires a non-empty --prompt-file")
         # Clean-slate restart: the drifted OLD head need not exist on origin
         # and is never read, so no seed or OLD-head ancestry is derived. The
         # target branch must still resolve, since the fresh worktree starts
-        # at its tip. No ref, branch or worktree is touched.
+        # at its tip. That check may create and delete a private temporary
+        # fetch ref and update fetch metadata; OLD's branch and recovery refs
+        # are never mutated, and OLD's output need not be pushed.
         target_tip = target["target_commit"]
         problem = SP._seed_reachability_problem(
             {"ref": target["target_ref"], "base": target_tip, "head": target_tip},
@@ -102,7 +109,7 @@ def _continuation(plan, state, args, published=None):
         new.pop("seed", None)
         new.update(id=args.new_id, description="Clean-slate restart of " + args.unit,
                    author_history=SA.collect_author_history(old, us),
-                   prompt=Path(args.prompt_file).read_bytes().decode("utf-8"))
+                   prompt=prompt)
         return new
     ref = (args.head_ref if args.head_ref is not None
            else "refs/heads/" + intent["branch"])

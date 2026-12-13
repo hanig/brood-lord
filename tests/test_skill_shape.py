@@ -319,7 +319,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/survey-interview.md', 'cluster.qos-scope', 4),
         ('references/survey-interview.md', 'interview.dispatch-complete', 3),
         ('references/survey-interview.md', 'interview.judgment-only', 6),
-        ('references/survey-interview.md', 'plan.output-mockup', 5),
+        ('references/survey-interview.md', 'plan.output-mockup', 6),
         ('references/survey-interview.md', 'interview.reporting-cadence', 5),
         ('references/survey-interview.md', 'interview.orchestration-env', 1),
         ('references/survey-interview.md', 'interview.code-agent', 7),
@@ -405,7 +405,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/authority-adjudication.md", "review.rounds", 1),
         ("references/delegation-evidence.md", "code.agent-switch", 1),
         ("references/delegation-evidence.md", "delegation.configuration", 1),
-        ("references/delegation-evidence.md", "delegation.continuation", 6),
+        ("references/delegation-evidence.md", "delegation.continuation", 8),
         ("references/delegation-evidence.md", "delegation.prompt", 6),
         ("references/delegation-evidence.md", "delegation.whole-loop", 1),
         ("references/delegation-evidence.md", "evidence.checkable", 1),
@@ -1170,6 +1170,45 @@ class TestAuthoredSkillShape(unittest.TestCase):
         for surface in (text, (skill / "references/delegation-evidence.md").read_text(encoding="utf-8"),
                         (SKILLS.parent / "README.md").read_text(encoding="utf-8")):
             self.assertIn("Omit either flag when its update is not needed", surface)
+
+    def test_clean_slate_restart_and_output_mockup_guidance_is_substantive(self):
+        # Core provisions, checked as case-insensitive key terms rather than
+        # exact sentences, on the registry text and its generated body copy.
+        def registry(skill):
+            return {e["id"]: e["normative_text"]
+                    for e in DECLARATION_REGISTRY.load_registry(SKILLS / skill)}
+        orchestrate, project = registry("brood-orchestrate"), registry("brood-project")
+        evidence = (SKILLS / "brood-orchestrate/references/delegation-evidence.md").read_text(
+            encoding="utf-8")
+        interview = (SKILLS / "brood-project/references/survey-interview.md").read_text(
+            encoding="utf-8")
+        required = (
+            ("brood-orchestrate", orchestrate["delegation.continuation"], evidence, (
+                "--fresh", "mutually exclusive", "seeded", "recovery ref",
+                "target_branch", "preserv", "cleanup", "author_history",
+                "round ledger", "--dispositions", "own round 1", "defect history")),
+            ("brood-orchestrate", orchestrate["review.premise-check"], evidence, (
+                "--premise-memo", "review.py", "automatic")),
+            ("brood-project", project["plan.output-mockup"], interview, (
+                "once per unlocked deliverable", "existing", "sign-off",
+                "illustrative", "non-promotable", "phase audit", "actual results",
+                "routine", "locked")),
+        )
+        for skill, text, _, terms in required:
+            body = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn(text, body)
+            for term in terms:
+                with self.subTest(skill=skill, term=term):
+                    self.assertIn(term.lower(), text.lower())
+        for reference, terms in ((evidence, ("only this seeded path needs a recovery ref",
+                                             "cleans nothing up", "review.py` flags",
+                                             "own round 1")),
+                                 (interview, ("not a separate sign-off",
+                                              "non-promotable", "actual results"))):
+            for term in terms:
+                with self.subTest(reference_term=term):
+                    self.assertIn(term.lower(), reference.lower())
+        self.assertNotIn("touches any existing ref", registry("brood-swarm")["code.default-agent"])
 
     def test_continuation_guidance_reads_utf8_under_ascii_locale(self):
         from unittest import mock

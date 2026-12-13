@@ -345,10 +345,13 @@ python3 scripts/unit.py check <unit_dir> [--json]
 copies OLD with a new id, prompt, description, author history and seed from
 coordinator state and live Git. `--fresh` (mutually exclusive with `--head-ref`) is a clean-slate
 restart: it omits `seed` so the successor starts from `target_branch`, keeps
-author history, and neither reads OLD's branch on origin nor touches any ref. Preview leaves `plan.json` and coordinator
+author history, never requires pushing OLD's output and never mutates OLD's
+branch or recovery refs; full-plan validation still checks any seed already
+declared. Preview leaves `plan.json` and coordinator
 state unchanged, though Git may still update fetch metadata such as
-`FETCH_HEAD` when resolving remote refs; `--write` appends
-atomically. Omit either flag when its update is not needed. Use
+`FETCH_HEAD` and create and delete a private temporary ref when resolving
+remote refs; `--write` appends
+atomically. Omit either flag when its update is not needed (`--repoint-dependents` or `--tickets`). Use
 `swarm.py continue --repoint-dependents --tickets DRAFT` with the required
 arguments above to prepare both updates: repointing replaces OLD with NEW in
 dependent `needs` and refuses any dependent with recorded attempts, and the

@@ -455,8 +455,21 @@ class ContinueCommandTests(unittest.TestCase):
         return expected
 
     def test_fresh_and_head_ref_are_mutually_exclusive(self):
-        self.assert_refusal("--fresh and --head-ref are mutually exclusive",
-                            "--fresh", "--head-ref", "refs/heads/override")
+        # argparse refuses the pair as a usage error (exit 2) before any plan
+        # I/O: a missing plan path yields the same usage error, not a read error.
+        before = self.snapshot()
+        for plan in (str(self.plan_path), str(self.tmp / "absent-plan.json")):
+            result = self.run_cli("continue", plan, "--state-dir", str(self.state_dir),
+                                  "--unit", "old", "--new-id", "new", "--prompt-file",
+                                  str(self.prompt), "--fresh", "--head-ref",
+                                  "refs/heads/override", "--write")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("not allowed with argument", result.stderr)
+            self.assertNotIn("cannot continue", result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.tmp / "absent-plan.json").exists())
+        # Programmatic callers bypass argparse and still hit the PlanError guard.
         _, SC = self.import_continue()
         args = SimpleNamespace(plan=str(self.plan_path), state_dir=str(self.state_dir),
                                unit="old", new_id="new", prompt_file=str(self.prompt),
@@ -464,6 +477,44 @@ class ContinueCommandTests(unittest.TestCase):
         before = self.snapshot()
         self.assertEqual(SC.continue_plan(args, lambda p: None), 1)
         self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_refuses_blank_prompt_but_seeded_behavior_is_unchanged(self):
+        for blank in (b"", b" \t\r\n\n  "):
+            self.prompt.write_bytes(blank)
+            self.assert_refusal("--fresh requires a non-empty --prompt-file", "--fresh")
+            # The seeded path keeps its prior behavior: it accepts the same
+            # bytes verbatim, since the seed itself carries the prior work.
+            unit = self.result_unit(self.continuation())
+            self.assertIn("seed", unit)
+            self.assertEqual(unit["prompt"].encode("utf-8"), blank)
+        # Non-blank prompts keep their exact bytes, surrounding whitespace included.
+        raw = "\n  restart: why it failed\r\n\tkeep X\n\n".encode("utf-8")
+        self.prompt.write_bytes(raw)
+        unit = self.result_unit(self.continuation("--fresh"))
+        self.assertEqual(unit["prompt"].encode("utf-8"), raw)
+
+    def test_fresh_carries_real_identities_across_mixed_history(self):
+        _, SC = self.import_continue()
+        ancestor = {"unit": "ancestor", "attempt": "z0", "identity": "p/ancestor"}
+        captured = {"unit": "older", "attempt": "z1", "identity": "p/older"}
+        self.unit["author_history"] = [ancestor]
+        self.unit["seed"] = {"ref": "refs/heads/swarm-a1", "base": self.base,
+                             "head": self.head}
+        # a1 is a legacy intent (identity unknown); a2 froze a real provider
+        # and its own captured history.
+        self.us["attempt_launch_intents"]["a2"] = dict(
+            self.intent, schema_version=6, attempt_id="a2", provider="p/second",
+            author_history=[captured])
+        args = SimpleNamespace(unit="old", new_id="new", state_dir=str(self.state_dir),
+                               head_ref=None, prompt_file=str(self.prompt), fresh=True)
+        state_before = copy.deepcopy(self.state)
+        new = SC._continuation(self.plan, self.state, args)
+        self.assertNotIn("seed", new)
+        self.assertEqual(new["author_history"], [
+            ancestor, {"unit": "old", "attempt": "a1", "identity": None},
+            captured, {"unit": "old", "attempt": "a2", "identity": "p/second"}])
+        self.assertEqual(self.state, state_before)
+        self.assertEqual(self.unit["author_history"], [ancestor])
 
     def test_fresh_keeps_control_plane_refusals(self):
         del self.us["attempt_dir"]
@@ -502,7 +553,7 @@ class ContinueCommandTests(unittest.TestCase):
         result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_fresh_works_on_unpushed_attempt_and_touches_no_refs(self):
+    def test_fresh_works_on_unpushed_attempt_and_leaves_old_refs_unchanged(self):
         self.git("push", "-q", "origin", ":refs/heads/swarm-a1")
         self.git("update-ref", "refs/recovery/old-a1", self.tip)
         self.us["attempt_produced_heads"] = {}
@@ -577,6 +628,12 @@ class ContinueCommandTests(unittest.TestCase):
                                head_ref=None, prompt_file=str(self.prompt), fresh=True)
         new = SC._continuation(self.plan, self.state, args)
         self.assertNotIn("seed", new)
+        # target_branch advances after planning and before dispatch: the
+        # worktree must start at the tip observed at dispatch, not at planning.
+        planned = self.target
+        self.target = self.commit("target advanced after planning")
+        self.git("push", "-q", "origin", "main")
+        self.assertNotEqual(self.target, planned)
         attempt = self.tmp / "runs/new/attempt-1"
         attempt.mkdir(parents=True)
         state = {"units": {}}
@@ -596,6 +653,7 @@ class ContinueCommandTests(unittest.TestCase):
         facts = record["attempt_launch_facts"][attempt.name]
         workspace = facts["execution_workspace"]
         self.assertEqual(self.git("-C", workspace, "rev-parse", "HEAD"), self.target)
+        self.assertEqual(self.git("-C", workspace, "rev-parse", "HEAD^"), planned)
         for drifted in (self.head, self.tip):
             self.assertNotEqual(self.target, drifted)
             ancestor = subprocess.run(

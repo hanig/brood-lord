@@ -3411,8 +3411,9 @@ def main():
     c.add_argument("--unit", required=True)
     c.add_argument("--new-id", required=True)
     c.add_argument("--prompt-file", required=True)
-    c.add_argument("--head-ref", help="exact remote refs/heads/... override")
-    c.add_argument("--fresh", action="store_true",
+    seed_mode = c.add_mutually_exclusive_group()
+    seed_mode.add_argument("--head-ref", help="exact remote refs/heads/... override")
+    seed_mode.add_argument("--fresh", action="store_true",
                    help="clean-slate restart: omit seed so the successor starts "
                         "at target_branch (mutually exclusive with --head-ref)")
     c.add_argument("--write", action="store_true",

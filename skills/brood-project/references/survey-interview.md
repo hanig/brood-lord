@@ -89,9 +89,10 @@ On a new complex project, fold two or three design questions into the same pass 
 Routine work and already-locked specs get none of these questions. <!-- declaration: interview.judgment-only -->
 
 The cheapest moment to catch a wrong deliverable is before anything expensive runs. <!-- declaration: plan.output-mockup -->
-An interactive report, dashboard or web tool gets a clickable HTML mockup with stub data, iterated with the owner before real pipelines are wired. <!-- declaration: plan.output-mockup -->
+Build one mockup per unlocked deliverable and bring it into the existing interview or plan-review feedback as planning input, not a separate sign-off. <!-- declaration: plan.output-mockup -->
+An interactive report, dashboard or web tool gets a clickable HTML mockup with stub data, iterated before real pipelines are wired. <!-- declaration: plan.output-mockup -->
 A scientific or ML project gets an example `findings.json` or metric-table schema, a figure layout with a legend skeleton, or a 1-batch end-to-end smoke output. <!-- declaration: plan.output-mockup -->
-Explicit owner confirmation already on record counts; silence does not. <!-- declaration: plan.output-mockup -->
+Stubs, examples and smoke outputs are marked illustrative and non-promotable; the phase audit still judges actual results. <!-- declaration: plan.output-mockup -->
 Bugfixes, refactors, mechanical migrations and phases with a locked schema or UI skip the mockup entirely. <!-- declaration: plan.output-mockup -->
 
 ## Reporting cadence and escalation
