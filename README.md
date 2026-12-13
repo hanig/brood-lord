@@ -345,9 +345,10 @@ python3 scripts/unit.py check <unit_dir> [--json]
 copies OLD with a new id, prompt, description, author history and seed from
 coordinator state and live Git. `--fresh` (mutually exclusive with `--head-ref`) is a clean-slate
 restart: it omits `seed` so the successor starts from `target_branch`, keeps
-author history, never requires pushing OLD's output and never mutates OLD's
-branch or recovery refs; full-plan validation still checks any seed already
-declared. Preview leaves `plan.json` and coordinator
+author history, never requires pushing OLD's own failed output and never mutates OLD's
+branch or recovery refs. Full-plan validation still checks every seed already
+declared, OLD's own input seed included: a stale declared seed refuses the
+write with no change until an authorized process restores its reachability. Preview leaves `plan.json` and coordinator
 state unchanged, though Git may still update fetch metadata such as
 `FETCH_HEAD` and create and delete a private temporary ref when resolving
 remote refs; `--write` appends

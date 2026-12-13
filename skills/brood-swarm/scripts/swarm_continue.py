@@ -88,7 +88,9 @@ def _continuation(plan, state, args, published=None):
                 f"restart (--fresh); cannot rerun as a seeded continuation")
     if fresh:
         prompt = Path(args.prompt_file).read_bytes().decode("utf-8")
-        if not prompt.strip():
+        # A leading UTF-8 byte-order mark is encoding metadata, not content:
+        # ignore it only for this decision and keep the prompt bytes intact.
+        if not prompt[prompt.startswith("\ufeff"):].strip():
             # A restart discards the seed, so its prompt is the only carrier
             # of the distilled learnings; an empty one cannot be a restart.
             raise PlanError("--fresh requires a non-empty --prompt-file")
@@ -97,7 +99,9 @@ def _continuation(plan, state, args, published=None):
         # target branch must still resolve, since the fresh worktree starts
         # at its tip. That check may create and delete a private temporary
         # fetch ref and update fetch metadata; OLD's branch and recovery refs
-        # are never mutated, and OLD's output need not be pushed.
+        # are never mutated, and OLD's own output need not be pushed. A seed
+        # OLD already declares is a plan input: full-plan validation below
+        # still checks it, and a stale one refuses the write.
         target_tip = target["target_commit"]
         problem = SP._seed_reachability_problem(
             {"ref": target["target_ref"], "base": target_tip, "head": target_tip},

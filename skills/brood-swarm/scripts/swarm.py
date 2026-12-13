@@ -3415,7 +3415,8 @@ def main():
     seed_mode.add_argument("--head-ref", help="exact remote refs/heads/... override")
     seed_mode.add_argument("--fresh", action="store_true",
                    help="clean-slate restart: omit seed so the successor starts "
-                        "at target_branch (mutually exclusive with --head-ref)")
+                        "at target_branch (mutually exclusive with --head-ref); "
+                        "seeds already declared in the plan are still validated")
     c.add_argument("--write", action="store_true",
                    help="atomically append the validated unit to the plan")
     c.add_argument("--repoint-dependents", action="store_true",

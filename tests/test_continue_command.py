@@ -493,6 +493,24 @@ class ContinueCommandTests(unittest.TestCase):
         unit = self.result_unit(self.continuation("--fresh"))
         self.assertEqual(unit["prompt"].encode("utf-8"), raw)
 
+    def test_fresh_ignores_only_a_leading_bom_when_judging_blankness(self):
+        # A UTF-8 byte-order mark is encoding metadata, not instructions: a
+        # BOM followed only by whitespace is still a blank restart prompt.
+        for blank in (b"\xef\xbb\xbf", b"\xef\xbb\xbf\n", b"\xef\xbb\xbf\r\n",
+                      b"\xef\xbb\xbf \t\r\n\n"):
+            self.prompt.write_bytes(blank)
+            self.assert_refusal("--fresh requires a non-empty --prompt-file", "--fresh")
+            # The legacy seeded path still accepts the same bytes verbatim.
+            unit = self.result_unit(self.continuation())
+            self.assertIn("seed", unit)
+            self.assertEqual(unit["prompt"].encode("utf-8"), blank)
+        # A nonblank prompt keeps every byte, its leading BOM included.
+        raw = b"\xef\xbb\xbf\nrestart: keep invariant X\r\n"
+        self.prompt.write_bytes(raw)
+        unit = self.result_unit(self.continuation("--fresh", "--write"))
+        self.assertEqual(unit["prompt"].encode("utf-8"), raw)
+        self.assertEqual(self.plan_now()["units"][-1], unit)
+
     def test_fresh_carries_real_identities_across_mixed_history(self):
         _, SC = self.import_continue()
         ancestor = {"unit": "ancestor", "attempt": "z0", "identity": "p/ancestor"}
@@ -572,6 +590,34 @@ class ContinueCommandTests(unittest.TestCase):
         after = self.snapshot()
         # Only plan.json changed; every Git ref, index, HEAD and worktree is identical.
         self.assertEqual(after[1:], before[1:])
+
+    def test_fresh_still_validates_old_declared_seed_but_not_old_output(self):
+        # OLD's own failed output need not be on origin: with no declared seed
+        # the restart derives and validates without it.
+        self.git("push", "-q", "origin", ":refs/heads/swarm-a1")
+        self.us["attempt_produced_heads"] = {}
+        self.save()
+        self.assertNotIn("seed", self.result_unit(self.continuation("--fresh")))
+        # A seed OLD already declares is an input of the plan, not OLD's
+        # output; full-plan validation keeps checking it, so a stale one
+        # (ref deleted or force-moved off the declared range) refuses the
+        # restart with no plan, state, ref or worktree change.
+        self.unit["seed"] = {"ref": "refs/heads/swarm-a1", "base": self.base,
+                             "head": self.head}
+        self.save()
+        self.assert_refusal("cannot be fetched", "--fresh")
+        self.git("push", "-q", "origin", self.unrelated + ":refs/heads/swarm-a1")
+        self.assert_refusal("is not reachable in order from seed.ref", "--fresh")
+        result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # Restoring the declared seed's reachability (an authorized step
+        # outside `continue`) lets the same restart through, still unseeded.
+        self.git("push", "-qf", "origin", self.tip + ":refs/heads/swarm-a1")
+        unit = self.result_unit(self.continuation("--fresh", "--write"))
+        self.assertNotIn("seed", unit)
+        self.assertEqual(self.plan_now()["units"], [self.unit, unit])
+        result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_fresh_repoints_and_maps_tickets_idempotently(self):
         self.dependents()

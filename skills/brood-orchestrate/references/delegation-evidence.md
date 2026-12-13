@@ -25,7 +25,9 @@ A seeded continuation names its recovery ref and completed evidence, while a ret
 
 Patch forward from the recovery ref when the defect is localized and the architecture is sound; only this seeded path needs a recovery ref. <!-- declaration: delegation.continuation -->
 Restart with `swarm.py continue --fresh` when the branch has structural drift, a tangled multi-round diff, or a broken premise; the successor carries no `seed` and starts at `target_branch`. <!-- declaration: delegation.continuation -->
-A restart neither requires pushing OLD's output nor mutates OLD's branch or recovery refs, and it cleans nothing up: preserve OLD's work before any eventual cleanup, and delete no branch because of the restart. <!-- declaration: delegation.continuation -->
+A restart neither requires pushing OLD's own failed output nor mutates OLD's branch or recovery refs. <!-- declaration: delegation.continuation -->
+A seed OLD already declares is a plan input, not OLD's output: full-plan validation still checks it, so a stale declared seed refuses the restart until an authorized process restores its reachability. <!-- declaration: delegation.continuation -->
+A restart cleans nothing up: preserve OLD's work before any eventual cleanup, and delete no branch because of the restart. <!-- declaration: delegation.continuation -->
 The restart prompt distills why the prior attempt failed, the verified invariants to keep, and the new approach from `target_branch`, not a replay of abandoned commits. <!-- declaration: delegation.continuation -->
 An L2 premise stop is a reason to weigh this choice, not an automatic restart; `--premise-memo FILE` and `--continue-patching REASON` are `review.py` flags, not `swarm.py` flags. <!-- declaration: review.premise-check -->
 A restart stays in the same lineage: the 3-round cap, `PLAN.md` round ledger, defect history and `author_history` carry over, and a moved merge-base never resets the budget. <!-- declaration: delegation.continuation, review.premise-check -->

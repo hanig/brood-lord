@@ -319,7 +319,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/survey-interview.md', 'cluster.qos-scope', 4),
         ('references/survey-interview.md', 'interview.dispatch-complete', 3),
         ('references/survey-interview.md', 'interview.judgment-only', 6),
-        ('references/survey-interview.md', 'plan.output-mockup', 6),
+        ('references/survey-interview.md', 'plan.output-mockup', 7),
         ('references/survey-interview.md', 'interview.reporting-cadence', 5),
         ('references/survey-interview.md', 'interview.orchestration-env', 1),
         ('references/survey-interview.md', 'interview.code-agent', 7),
@@ -405,7 +405,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/authority-adjudication.md", "review.rounds", 1),
         ("references/delegation-evidence.md", "code.agent-switch", 1),
         ("references/delegation-evidence.md", "delegation.configuration", 1),
-        ("references/delegation-evidence.md", "delegation.continuation", 8),
+        ("references/delegation-evidence.md", "delegation.continuation", 10),
         ("references/delegation-evidence.md", "delegation.prompt", 6),
         ("references/delegation-evidence.md", "delegation.whole-loop", 1),
         ("references/delegation-evidence.md", "evidence.checkable", 1),
@@ -1209,6 +1209,49 @@ class TestAuthoredSkillShape(unittest.TestCase):
                 with self.subTest(reference_term=term):
                     self.assertIn(term.lower(), reference.lower())
         self.assertNotIn("touches any existing ref", registry("brood-swarm")["code.default-agent"])
+
+    def test_mockup_exemption_requires_every_relevant_decision_locked(self):
+        # A partial lock (fixed schema, open UI or the reverse) must neither
+        # exempt the deliverable nor demand a preview of the locked aspect.
+        import re
+        project = SKILLS / "brood-project"
+        text = next(e["normative_text"] for e in
+                    DECLARATION_REGISTRY.load_registry(project)
+                    if e["id"] == "plan.output-mockup")
+        interview = (project / "references/survey-interview.md").read_text(encoding="utf-8")
+        for surface in (text, interview):
+            low = surface.lower()
+            self.assertNotRegex(low, r"(schema or ui|ui or schema)[^.;]*\bskip")
+            self.assertNotRegex(low, r"locked (schema or ui|ui or schema)")
+            self.assertRegex(low, r"\ball\b[^.;]*locked[^.;]*skip|skip[^.;]*\ball\b[^.;]*locked")
+            self.assertIn("partial lock", low)
+            self.assertRegex(low, r"\bonly\b[^.;]*\bopen\b")
+        self.assertIn(text, (project / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_fresh_guidance_still_validates_old_declared_input_seed(self):
+        # --fresh need not push OLD's own failed output, but a seed OLD already
+        # declares stays a validated plan input; no surface may scope seed
+        # validation away from OLD or imply the restart drops a stale seed.
+        texts = {}
+        for skill, ident in (("brood-swarm", "code.default-agent"),
+                             ("brood-orchestrate", "delegation.continuation")):
+            texts[ident] = next(e["normative_text"] for e in
+                                DECLARATION_REGISTRY.load_registry(SKILLS / skill)
+                                if e["id"] == ident)
+            self.assertIn(texts[ident], (SKILLS / skill / "SKILL.md").read_text(
+                encoding="utf-8"))
+        surfaces = dict(texts, evidence=(
+            SKILLS / "brood-orchestrate/references/delegation-evidence.md").read_text(
+                encoding="utf-8"), readme=(SKILLS.parent / "README.md").read_text(
+                encoding="utf-8"))
+        for name, surface in surfaces.items():
+            low = surface.lower()
+            with self.subTest(surface=name):
+                self.assertNotIn("declared on other units", low)
+                self.assertIn("old's own failed output", low)
+                self.assertRegex(low, r"(old's own input seed|seed old already declares)")
+                self.assertIn("stale declared seed", low)
+                self.assertIn("authorized process", low)
 
     def test_continuation_guidance_reads_utf8_under_ascii_locale(self):
         from unittest import mock
