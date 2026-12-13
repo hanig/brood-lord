@@ -81,10 +81,38 @@ class TestOrchestratorSeating(unittest.TestCase):
         self.assertEqual(call["argv"], ["session", "get", "--session-id", "parent"])
         self.assertNotIn("OPENAI_API_KEY", call["env"])
         self.assertIn("LOR_SESSION_TOKEN", call["env"])
-        for env in ({"LOR_SESSION_ID": ""}, {"LOR_SESSION_ID": "  "}):
-            with mock.patch.dict(os.environ, env):
-                self.assertEqual(L.lor_orchestrator_model(), (None, None))
+        # Only absent or exactly empty means no Lor session; whitespace is malformed.
+        with mock.patch.dict(os.environ, {"LOR_SESSION_ID": ""}):
+            self.assertEqual(L.lor_orchestrator_model(), (None, None))
+            del os.environ["LOR_SESSION_ID"]
+            self.assertEqual(L.lor_orchestrator_model(), (None, None))
+        for sid in (" ", "  ", "\t", "\n", " parent", "parent "):
+            with self.subTest(sid=sid), mock.patch.dict(os.environ, {"LOR_SESSION_ID": sid}):
+                model, why = L.lor_orchestrator_model()
+                self.assertIsNone(model)
+                self.assertIn("LOR_SESSION_ID is malformed", why)
         self.assertEqual(len(self.gets()), 2)
+
+    def test_whitespace_session_id_refuses_both_clis_before_lookup_or_write(self):
+        self.orchestrate(lor_id("astra"))
+        argvs = [(R, self.review_argv("--profile", "deep")), (R, self.review_argv(plan=True)),
+                 (R, ["review.py", "--list", "--no-probe", "--profile", "deep"]),
+                 (C, ["committee.py", "ask", "s", "--prompt", "p"]),
+                 (C, ["committee.py", "open", "s", "--problem", "p"]),
+                 (C, ["committee.py", "tiebreak", "s", "--stop-and-ask", "x"])]
+
+        def tree():
+            return sorted(str(x) for x in self.d.rglob("*") if x.name != "gets")
+        for sid in (" ", "\t\n"):
+            for module, argv in argvs:
+                with self.subTest(sid=sid, argv=argv[:3]), \
+                        mock.patch.dict(os.environ, {"LOR_SESSION_ID": sid}):
+                    before = tree()
+                    code, text, calls = self.run_main(module, argv)
+                    self.assertEqual(code if module is R else 4, 4, text)  # committee: die(msg)
+                    self.assertIn("cannot identify the active Lor orchestrator", str(code) + text)
+                    self.assertIn("LOR_SESSION_ID is malformed", str(code) + text)
+                    self.assertEqual((calls, len(self.gets()), tree()), ([], 0, before))
 
     def test_lookup_refusals_never_disclose_the_reply(self):
         good = {"session_id": "parent", "agent": {"llm": {"canonical_model_id": lor_id("astra")}}}
@@ -381,6 +409,38 @@ class TestOrchestratorSeating(unittest.TestCase):
         (self.d / "gets").unlink()
         self.assertIn("astra", self.invoke_review(
             "--author", author("gemini-neon"), "--profile", "deep")[0]["seat_routes"])
+
+    def test_unmet_refusal_names_only_configured_profiles_and_reserves_still_fill(self):
+        self.orchestrate(lor_id("astra"))
+        neon = ("--author", author("gemini-neon"))
+        # The gate-r3 counterexample: quorum 4 remains, but the intended panel does not.
+        code, text, calls = self.run_main(R, self.review_argv(*neon, "--profile", "deep",
+                                                              "--quorum", "4"))
+        self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+        reason = json.loads(text[:text.rindex("}") + 1])["reason"]
+        self.assertIn("refusing rather than lowering the panel", reason)
+        self.assertIn("Choose another configured profile (--profile fast or --profile "
+                      "standard); it is not guaranteed", reason)
+        # Only configured profiles are named, and a plan review has no other profile.
+        def edit(data):
+            for r in data["reviewers"]:
+                r["profiles"] = [x for x in r.get("profiles", []) if x != "fast"]
+            data["reserves"]["plan"] = []
+        self.roster(edit)
+        text = self.run_main(R, self.review_argv(*neon, "--profile", "deep"))[1]
+        self.assertIn("(--profile standard);", text)
+        self.assertNotIn("--profile fast", text)
+        code, text, calls = self.run_main(R, self.review_argv(*neon, plan=True))
+        self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+        self.assertIn("No other configured profile applies", text)
+        self.assertNotIn("--profile", text)
+        # Eligible reserves still seat the full intended panel at quorum 4.
+        self.roster(lambda d: d["reserves"].update(deep=["deepseek-v4-pro", "luna"]))
+        (self.d / "gets").unlink()
+        report, _ = self.invoke_review(*neon, "--profile", "deep", "--quorum", "4")
+        self.assertEqual(len(report["seat_routes"]), 5)
+        self.assertIn("deepseek-v4-pro", report["seat_routes"])
+        self.assertNotIn("astra", report["seat_routes"])
 
     def astra_reserve(self, profile, primaries, reserves):
         """Roster copy: `primaries` join `profile`, Astra leaves it and `reserves` replace its reserves."""

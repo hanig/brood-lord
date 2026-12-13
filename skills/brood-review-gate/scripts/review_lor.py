@@ -231,15 +231,17 @@ def _unique_keys(pairs):
 
 def lor_orchestrator_model(environ=None, timeout=None):
     """(canonical model id, None) for this Lor session's own agent, (None, None)
-    without LOR_SESSION_ID (no lookup), else (None, safe reason). One bounded
-    argv call; the opt-out never skips it. The response and stderr carry
+    only when LOR_SESSION_ID is absent or exactly empty (no lookup), else
+    (None, safe reason); a whitespace-only id is malformed, never unset. One
+    bounded argv call; the opt-out never skips it. The response and stderr carry
     unrelated session metadata, so neither is returned, printed or kept."""
     env = os.environ if environ is None else environ
-    sid = env.get("LOR_SESSION_ID") or ""
-    if not sid.strip():
+    sid = env.get("LOR_SESSION_ID")
+    if sid is None or sid == "":
         return None, None
     if not _LOR_SESSION.fullmatch(sid):
-        return None, "LOR_SESSION_ID is malformed"
+        return None, ("LOR_SESSION_ID is malformed (outside a Lor session, unset it "
+                      "or leave it empty)")
     lor = _lor_bin(env)
     if not lor:
         return None, "lor CLI not found on PATH"

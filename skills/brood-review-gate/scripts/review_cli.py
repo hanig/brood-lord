@@ -675,6 +675,14 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
                               f"reserves leave {remaining} of {intended}" if attempted else
                               f"no profile reserve applies; {remaining} of {intended}") +
                           " seats remain; refusing rather than lowering the panel.")
+                others = [] if args.kind == "plan" else [
+                    p for p in facade.LADDER if p != profile and any(
+                        r.get("enabled", True) and facade.in_profile(r, p) for r in roster)]
+                reason += (" Choose another configured profile (" + " or ".join(
+                    f"--profile {p}" for p in others) + "); it is not guaranteed to seat "
+                    "a full independent panel either." if others else
+                    " No other configured profile applies to this review; only eligible "
+                    "profile reserves can seat the full panel.")
             facade.disarm_watchdog()
             if args.json:
                 print(facade.json.dumps({"state": "REVIEW_UNAVAILABLE",

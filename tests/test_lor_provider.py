@@ -287,7 +287,7 @@ class TestLor(unittest.TestCase):
         got = [json.loads(x)["argv"] for x in gets.read_text().splitlines()] if gets.exists() else []
         gets.unlink(missing_ok=True)  # exactly one orchestrator lookup per Lor invocation
         sid = os.environ.get("LOR_SESSION_ID", "")
-        self.assertEqual(got, [["session", "get", "--session-id", sid]] if sid.strip() else [])
+        self.assertEqual(got, [["session", "get", "--session-id", sid]] if sid else [])
         report = json.loads(out.getvalue())
         self.assertTrue(report["journal"]["written"], err.getvalue())
         journal = json.loads(Path(report["journal"]["path"]).read_text())
