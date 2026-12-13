@@ -1,0 +1,330 @@
+"""Live Lor orchestrator seating (one-way Neon substitution); offline, fake `lor`.
+
+Model ids come from reviewers.json; synthetic ids are not declared models.
+"""
+
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+from unittest import mock
+
+from tests.watchdog_guard import guarded_main
+import tests.test_lor_provider as TL
+
+C, R = TL.C, TL.R
+L, P = R._lor, R._panels
+SECRET = "SENSITIVE-METADATA"
+
+
+def seats():
+    return TL.seats()
+
+
+def lor_id(name):
+    return seats()[name]["lor_model"]
+
+
+def author(name):
+    seat = seats()[name]
+    return f"{seat['provider']}/{seat['model']}"
+
+
+class TestOrchestratorSeating(unittest.TestCase):
+    # Shared fake-lor fixture, reused without inheriting (and re-running) its tests.
+    setUp, mode, calls = TL.TestLor.setUp, TL.TestLor.mode, TL.TestLor.calls
+    invoke_review = TL.TestLor.invoke_review
+
+    def orchestrate(self, model, **extra):
+        reply = dict({"session_id": "parent", "metadata": SECRET,
+                      "agent": {"llm": {"canonical_model_id": model}}}, **extra)
+        (self.d / "session").write_text(reply if isinstance(reply, str) else json.dumps(reply))
+
+    def gets(self):
+        path = self.d / "gets"
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    def run_main(self, module, argv):
+        out, err, calls = io.StringIO(), io.StringIO(), []
+        (self.d / "gets").unlink(missing_ok=True)
+        env = {"HANIG_REVIEW_SLURM": "off", "XDG_STATE_HOME": str(self.d / "state")}
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(R._subs, "claude_availability", return_value=None), \
+                mock.patch.object(R._subs, "codex_availability", return_value=None), \
+                mock.patch.dict(R.PROVIDERS, {p: lambda rev, *a, **k: calls.append(rev) or (None, "x")
+                                              for p in R.PROVIDERS}), \
+                mock.patch.object(C, "ask_member", side_effect=AssertionError("member asked")), \
+                mock.patch.object(C, "save_session", side_effect=AssertionError("session saved")), \
+                mock.patch.object(R, "reserve_review_round",
+                                  side_effect=AssertionError("round reserved")), \
+                self.assertRaises(SystemExit) as exit_:
+            guarded_main(module.main)
+        return exit_.exception.code, out.getvalue() + err.getvalue(), calls
+
+    def review_argv(self, *flags, plan=False):
+        path = self.d / "x.py"
+        path.write_text("x = 1\n")
+        kind = ["--kind", "plan"] if plan else ["--kind", "implementation", "--round", "1",
+                                                "--claim", R.HONEST_RUN_CLAIM]
+        return ["review.py", "--json", "--file", str(path), *kind, *flags]
+
+    def test_lookup_reads_exact_identity_once_and_skips_without_session(self):
+        self.orchestrate(lor_id("astra"))
+        for opt_out in ("", "1"):  # the opt-out never hides the orchestrator
+            with mock.patch.dict(os.environ, {L.OPT_OUT_PRIMARY: opt_out}):
+                self.assertEqual(L.lor_orchestrator_model(), (lor_id("astra"), None))
+        [call, _] = self.gets()
+        self.assertEqual(call["argv"], ["session", "get", "--session-id", "parent"])
+        self.assertNotIn("OPENAI_API_KEY", call["env"])
+        self.assertIn("LOR_SESSION_TOKEN", call["env"])
+        for env in ({"LOR_SESSION_ID": ""}, {"LOR_SESSION_ID": "  "}):
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(L.lor_orchestrator_model(), (None, None))
+        self.assertEqual(len(self.gets()), 2)
+
+    def test_lookup_refusals_never_disclose_the_reply(self):
+        good = {"session_id": "parent", "agent": {"llm": {"canonical_model_id": lor_id("astra")}}}
+        dup = json.dumps(good)[:-1] + ', "session_id": "parent"}'
+        replies = {"not json " + SECRET: "malformed", dup: "ambiguous",
+                   json.dumps(dict(good, session_id="other", m=SECRET)): "did not describe",
+                   json.dumps({"session_id": "parent", "agent": {"llm": {}}, "m": SECRET}): "no agent",
+                   json.dumps(dict(good, agent={"llm": {"canonical_model_id": 5}})): "no agent",
+                   json.dumps([good]): "did not describe"}
+        for reply, want in replies.items():
+            with self.subTest(want=want):
+                (self.d / "session").write_text(reply)
+                model, why = L.lor_orchestrator_model()
+                self.assertIsNone(model)
+                self.assertIn(want, why)
+                self.assertNotIn(SECRET, why)
+        (self.d / "get-mode").write_text("fail")
+        self.assertEqual(L.lor_orchestrator_model(), (None, "lor session get failed (exit 1)"))
+        (self.d / "get-mode").write_text("hang")
+        with mock.patch.object(L, "SESSION_GET_TIMEOUT", 0.3):
+            self.assertIn("timed out", L.lor_orchestrator_model()[1])
+        before = len(self.gets())
+        for env, want in (({"LOR_SESSION_ID": "bad id"}, "malformed"),
+                          ({"PATH": "/nonexistent"}, "not found")):
+            with mock.patch.dict(os.environ, env):
+                self.assertIn(want, L.lor_orchestrator_model()[1])
+        self.assertEqual(len(self.gets()), before)
+
+    def test_failed_lookup_refuses_before_any_call_reservation_or_session_write(self):
+        cases = [("session", "not json " + SECRET), ("get-mode", "fail"),
+                 ("session", json.dumps({"session_id": "parent", "m": SECRET,
+                                         "agent": {"llm": {"canonical_model_id": "bad id"}}}))]
+        argvs = [(R, self.review_argv()), (R, self.review_argv(plan=True)),
+                 (R, ["review.py", "--list", "--no-probe"]),
+                 (C, ["committee.py", "ask", "s", "--prompt", "p"]),
+                 (C, ["committee.py", "open", "s", "--problem", "p"]),
+                 (C, ["committee.py", "tiebreak", "s", "--stop-and-ask", "x"])]
+        for name, content in cases:
+            (self.d / name).write_text(content)
+            for module, argv in argvs:
+                with self.subTest(case=content[:12], argv=argv[:2]):
+                    (self.d / "gets").unlink(missing_ok=True)
+                    code, text, calls = self.run_main(module, argv)
+                    self.assertEqual(code if module is R else 4, 4, text)  # committee: die(msg)
+                    self.assertIn("cannot identify the active Lor orchestrator", str(code) + text)
+                    self.assertNotIn(SECRET, str(code) + text)
+                    self.assertNotIn("SENSITIVE-STDERR", str(code) + text)
+                    self.assertEqual((calls, len(self.gets())), ([], 1))
+            (self.d / name).unlink()
+
+    def test_astra_orchestrator_seats_neon_in_plan_deep_and_escalation_once(self):
+        baseline = {f: set(self.invoke_review(*f)[0]["seat_routes"])
+                    for f in (("--profile", "standard"), ("--profile", "deep"))}
+        self.orchestrate(lor_id("astra"))
+        report, calls = self.invoke_review(plan=True)
+        self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "gemini-neon"})
+        self.assertEqual(report["seat_routes"]["gemini-neon"]["model"], lor_id("gemini-neon"))
+        self.assertEqual(report["excluded"], [{"name": "astra", "model": seats()["astra"]["model"],
+                                               "reason": "active orchestrator; gemini-neon substitutes"}])
+        report, calls = self.invoke_review("--profile", "standard")
+        self.assertEqual(set(report["seat_routes"]), baseline[("--profile", "standard")])
+        report, calls = self.invoke_review("--profile", "deep")
+        self.assertEqual(set(report["seat_routes"]),
+                         baseline[("--profile", "deep")] - {"astra"} | {"gemini-neon"})
+        neon = [r for r in calls if r["name"] == "gemini-neon"]
+        self.assertEqual([(r["model"], r["profiles"], r["_orchestrator_replaced"]) for r in neon],
+                         [(seats()["gemini-neon"]["model"], seats()["astra"]["profiles"], "astra")])
+        self.assertEqual({r["name"] for r in report["results"]}, set(report["seat_routes"]))
+        report, calls = self.invoke_review("--profile", "fast", "--escalate")
+        self.assertEqual(report["tiers_run"], ["fast", "standard", "deep"])
+        self.assertEqual([r["name"] for r in calls].count("gemini-neon"), 1)
+        self.assertNotIn("astra", [r["name"] for r in calls])
+
+    def test_explicit_self_is_refused_but_eligible_neon_may_be_named(self):
+        self.orchestrate(lor_id("astra"))
+        for only in ("astra,sonnet-5.5", "sonnet-5.5,astra-tiebreak"):
+            with self.subTest(only=only):
+                code, text, calls = self.run_main(R, self.review_argv("--only", only))
+                self.assertEqual((code, calls), (4, []))
+                self.assertIn("runs as the active Lor orchestrator's model", text)
+                self.assertEqual(len(self.gets()), 1)
+        (self.d / "gets").unlink()
+        report, _ = self.invoke_review("--only", "gemini-neon,sonnet-5.5")
+        self.assertEqual(set(report["seat_routes"]), {"gemini-neon", "sonnet-5.5"})
+
+    def test_ineligible_neon_uses_profile_reserves_or_refuses(self):
+        self.orchestrate(lor_id("astra"))
+        report, _ = self.invoke_review("--author", author("gemini-neon"), plan=True)
+        self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "terra"})
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, report["excluded"])
+        for flags in (("--profile", "deep"), ("--profile", "fast", "--escalate")):
+            with self.subTest(flags=flags):
+                code, text, calls = self.run_main(
+                    R, self.review_argv("--author", author("gemini-neon"), *flags))
+                self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+                self.assertIn("refusing rather than lowering the panel", text)
+
+    def test_list_reflects_effective_seats(self):
+        argv = ["review.py", "--list", "--no-probe", "--profile", "deep"]
+        for model, shown, hidden in ((lor_id("astra"), "gemini-neon", "astra"),
+                                     ("example/orchestrator", "astra", "gemini-neon")):
+            with self.subTest(model=model):
+                self.orchestrate(model)
+                code, text, _ = self.run_main(R, argv)
+                table = text.split("REVIEWER", 1)[1].split("\n\n", 1)[0]
+                rows = {line.split()[0] for line in table.splitlines()[1:]}
+                self.assertIn(shown, rows)
+                self.assertNotIn(hidden, rows)
+                self.assertEqual(len(self.gets()), 1)
+        self.orchestrate(lor_id("astra"))
+        self.assertIn("astra excluded: active orchestrator; gemini-neon substitutes",
+                      self.run_main(R, argv)[1])
+
+    def test_committee_profiles_unchanged_and_neon_orchestrator_uses_reserves(self):
+        for profile in ("committee", "planning"):
+            base = [r["name"] for r in C.pick_members([], [], profile)]
+            got = [r["name"] for r in C.pick_members([], [], profile, model=lor_id("astra"))]
+            self.assertEqual(got, base)
+            self.assertEqual((got.count("gemini-neon"), "astra" in got), (1, False))
+        audit = {}
+        got = C.pick_members([], [], "committee", audit=audit, model=lor_id("gemini-neon"))
+        self.assertNotIn("gemini-neon", [r["name"] for r in got])
+        self.assertIn({"name": "gemini-neon", "model": seats()["gemini-neon"]["model"],
+                       "reason": "active orchestrator"}, audit["excluded"])
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaisesRegex(
+                SystemExit, "astra runs as the active"):
+            C.pick_members(["sonnet-5.5,astra"], model=lor_id("astra"))
+        self.assertEqual([r["name"] for r in C.pick_members(["gemini-neon,sonnet-5.5"],
+                                                            model=lor_id("astra"))],
+                         ["sonnet-5.5", "gemini-neon"])
+
+    def tiebreak(self, voters, authors=()):
+        args = SimpleNamespace(name="split", timeout=1)
+        session = {"members": {"first": {"voters": [seats()[v] for v in voters]}}}
+        with mock.patch.object(C, "save_session"), \
+                mock.patch.object(C, "decision_reply", return_value=(None, "offline")) as ask, \
+                mock.patch.object(C, "finish_decision") as finish:
+            C.tiebreak(args, session, {"author": [author(a) for a in authors]})
+        chosen = ask.call_args.args[0]["name"] if ask.called else finish.call_args.args[3]
+        return chosen, session, finish.call_args.args
+
+    def test_tiebreak_neon_first_then_reserves_else_owner(self):
+        self.orchestrate("example/orchestrator")
+        self.assertEqual(self.tiebreak(["sonnet-5.5"])[0], "astra-tiebreak")
+        self.orchestrate(lor_id("astra"))
+        for voters, authors, want in ((["sonnet-5.5"], (), "gemini-neon"),
+                                      (["gemini-neon"], (), "mythos-5.2"),
+                                      (["sonnet-5.5"], ("gemini-neon",), "mythos-5.2"),
+                                      (["gemini-neon"], ("mythos-5.2",), "fern-0.1"),
+                                      (["gemini-neon", "mythos-5.2", "fern-0.1"], (), "kimi-k3"),
+                                      (["gemini-neon", "mythos-5.2", "fern-0.1", "kimi-k3"], (),
+                                       "OWNER")):
+            with self.subTest(voters=voters, authors=authors):
+                (self.d / "gets").unlink(missing_ok=True)
+                chosen, session, finish = self.tiebreak(voters, authors)
+                self.assertEqual(chosen, want)
+                self.assertEqual(len(self.gets()), 1)
+                if want == "OWNER":
+                    self.assertIn("active orchestrator", finish[4])
+                    continue
+                selection = session["tiebreak_selection"]
+                self.assertEqual(selection["substituted"], [want])
+                self.assertIn({"name": "astra-tiebreak", "model": seats()["astra-tiebreak"]["model"],
+                               "reason": "active orchestrator; gemini-neon substitutes"
+                               if want == "gemini-neon" else "active orchestrator"},
+                              selection["excluded"])
+        self.orchestrate(lor_id("gemini-neon"))  # no reverse swap: Neon is only excluded
+        self.assertEqual(self.tiebreak(["sonnet-5.5"])[0], "astra-tiebreak")
+        self.assertEqual(self.tiebreak(["astra"])[0], "mythos-5.2")
+
+    def test_saved_sessions_refuse_orchestrator_members_including_model_changes(self):
+        astra = seats()["astra"]
+        voter = {"provider": astra["provider"], "model": astra["model"]}
+        sessions = {"astra member": {"astra": dict(voter, history=[])},
+                    "earlier model": {"sonnet-5.5": {"provider": "claude", "model": "x-old",
+                                                     "history": [], "voters": [voter]}}}
+        self.orchestrate(lor_id("astra"))
+        for label, members in sessions.items():
+            for fn in (C.cmd_ask, C.cmd_review):
+                with self.subTest(label=label, fn=fn.__name__):
+                    args = SimpleNamespace(name="s", author=[], prompt="p", prompt_file=None,
+                                           with_peers=False, timeout=1, label=None)
+                    session = {"members": json.loads(json.dumps(members)), "turns": []}
+                    with mock.patch.object(C, "load_session", return_value=session), \
+                            mock.patch.object(C, "run_turn") as turn, \
+                            mock.patch.object(C, "save_session"), redirect_stdout(io.StringIO()):
+                        self.assertEqual(fn(args), C.STATES["DIVERGED"])
+                    turn.assert_not_called()
+                    self.assertIn("refused: active orchestrator", session["resolution"]["reason"])
+                    self.assertEqual(list(session["members"]), list(members))
+            inputs, error = C.decision_inputs(
+                SimpleNamespace(author=[author("terra")], stop_and_ask=None, mandate_file="x"),
+                {"members": json.loads(json.dumps(members)), "turns": []})
+            self.assertIsNone(inputs)
+            self.assertIn("refused: active orchestrator", error)
+        self.orchestrate("example/orchestrator")
+        session = {"members": {"astra": dict(voter, history=[])}, "turns": []}
+        self.assertIsNone(C.session_author_conflict(session, "example/orchestrator"))
+
+    def test_one_lookup_per_committee_invocation_and_show_stays_offline(self):
+        self.orchestrate(lor_id("astra"))
+        session = {"name": "s", "phase": "plan", "opened_at": "t", "members": {}, "turns": []}
+        for runs in (1, 2):
+            with mock.patch.object(C, "load_session", return_value=dict(session)), \
+                    mock.patch.object(C, "finish_decision", return_value=1) as finish, \
+                    mock.patch.object(sys, "argv", ["committee.py", "tiebreak", "s"]), \
+                    self.assertRaises(SystemExit):
+                C.main()
+            self.assertIn("author unknown", finish.call_args.args[4])
+            self.assertEqual(len(self.gets()), runs)
+        with mock.patch.object(C, "load_session", return_value=dict(session)), \
+                mock.patch.object(sys, "argv", ["committee.py", "show", "s"]), \
+                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            C.main()
+        self.assertEqual(len(self.gets()), 2)
+
+    def test_identity_matching_covers_lor_routes_and_resolved_pins(self):
+        muse, astra = seats()["muse-wonder"], seats()["astra"]
+        self.assertNotEqual(muse["model"], muse["lor_model"])
+        self.assertTrue(P.runs_as(muse, muse["lor_model"]))
+        resolved = dict(astra, model="gpt-test-resolved", _resolved_from=astra["model"])
+        self.assertTrue(P.runs_as(resolved, lor_id("astra")))
+        ids = P.orchestrator_identities(lor_id("astra"), [resolved])
+        kept, excluded = P.exclude_authors([resolved], set(), ids)
+        self.assertEqual((kept, excluded[0]["reason"]), ([], "active orchestrator"))
+        self.assertFalse(P.runs_as(seats()["gemini-neon"], lor_id("astra")))
+        self.assertEqual(P.orchestrator_identities(None, list(seats().values())), frozenset())
+
+    def test_registry_substitute_must_name_another_seat(self):
+        data = json.loads(R.CONFIG.read_text())
+        for value in ("no-such-seat", "astra"):
+            revs = [dict(r, orchestrator_substitute=value) if r["name"] == "astra" else r
+                    for r in data["reviewers"]]
+            (self.d / "r.json").write_text(json.dumps(dict(data, reviewers=revs)))
+            with mock.patch.object(R, "CONFIG", self.d / "r.json"), \
+                    mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+                R.load_reviewers()
+            self.assertIn("orchestrator_substitute must name another seat", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

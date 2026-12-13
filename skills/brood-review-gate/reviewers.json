@@ -294,6 +294,8 @@
    "provider": "openai",
    "model": "gpt-6.3-astra",
    "lor_model": "openai/gpt-6.3-astra",
+   "orchestrator_substitute": "gemini-neon",
+   "_orchestrator_substitute": "Owner decision 2026-12-13: when the live Lor orchestrator (lor session get) runs as this seat, gemini-neon takes it, one way only; ineligible -> reserves or refusal. See SKILL.md.",
    "family": {
     "listing": "openai",
     "vendor": "",
@@ -418,6 +420,7 @@
    "provider": "openai",
    "model": "gpt-6.3-astra",
    "lor_model": "openai/gpt-6.3-astra",
+   "orchestrator_substitute": "gemini-neon",
    "family": {
     "listing": "openai",
     "vendor": "",

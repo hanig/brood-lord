@@ -591,15 +591,31 @@ def _validate_protocol_flags(args, facade):
 def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, facade):
     """Exclude declared authors, apply reserve substitution, and validate plan panel."""
     authors = facade.author_model_ids(args.author, roster)
+    model = getattr(args, "orchestrator", None)
+    orch = facade._panels.orchestrator_identities(model, roster)
 
     def is_excluded(rev):
-        return None in authors or facade._panels.seat_identity(rev) in authors | {None}
+        return None in authors or facade._panels.seat_identity(rev) in authors | orch | {None}
 
+    def in_tiers(rev):
+        return rev.get("enabled", True) and (not args.escalate or any(
+            facade.in_profile(rev, tier) for tier in facade.escalation_tiers(args)))
+
+    intended, swapped, unmet = len([r for r in reviewers if in_tiers(r)]), [], []
+    own = [r["name"] for r in reviewers if model and facade._panels.runs_as(r, model)]
+    if args.only and own:
+        facade.config_error(f"--only names {', '.join(own)}, which runs as the active Lor "
+                            "orchestrator's model; it cannot review its own run. Name "
+                            "independent seats (an eligible substitute may be named).")
+    if not args.only:
+        reviewers, swapped, unmet = facade._panels.orchestrator_substitutions(
+            reviewers, roster, model, authors | orch)
     if not (args.only or args.list):
         reviewers = facade._lor.resolve_lor_substitutions(
-            reviewers, roster, excluded_check=is_excluded if args.author else None)
-    reviewers, excluded = facade.exclude_authors(reviewers, authors)
-    if excluded and args.kind == "plan" and not (args.author or args.list):
+            reviewers, roster, excluded_check=is_excluded if args.author or orch else None)
+    reviewers, excluded = facade.exclude_authors(reviewers, authors, orch)
+    excluded = swapped + excluded
+    if excluded and args.kind == "plan" and not (args.author or args.list or orch):
         facade.config_error("Pass plan reviewers with a derivable model maker.")
     if excluded:
         required = max(args.quorum, 2 if args.kind == "plan" else 1)
@@ -607,9 +623,7 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
             required = max(required, 2, len({r["name"] for r in roster
                            if r.get("enabled", True)
                            and facade.in_profile(r, args.fresh_cycle_from)}))
-        eligible = [r for r in reviewers if r.get("enabled", True)
-                    and (not args.escalate or any(facade.in_profile(r, tier)
-                                                  for tier in facade.escalation_tiers(args)))]
+        eligible = [r for r in reviewers if in_tiers(r)]
         plan_check = facade._check_canonical_plan if args.kind == "plan" else None
         attempted = False
         selection = None
@@ -622,7 +636,7 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
 
             panel, attempted = facade._panels.fill_profile(
                 roster, profile, eligible, authors, required, excluded, plan_check,
-                substitute_reserves=substitute_reserves)
+                substitute_reserves=substitute_reserves, orchestrator=orch)
             if panel is not None:
                 eligible, added = panel
                 reviewers = eligible
@@ -635,13 +649,18 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
             print("Panel substitution " + facade.redact(facade.json.dumps(selection)),
                   file=facade.sys.stderr if args.json else facade.sys.stdout, flush=True)
         remaining = len(eligible)
-        if not args.list and not selection and (
-                attempted or (excluded and remaining < required)):
+        short = unmet and remaining < intended
+        if not args.list and (short or not selection and (
+                attempted or (excluded and remaining < required))):
             reason = (f"author exclusion leaves {remaining} eligible reviewers; "
                       f"required quorum is {required}. Select more independent "
                       "reviewers; author exclusion cannot lower quorum.")
             if attempted:
                 reason += " Profile reserves cannot restore quorum and contrast."
+            if short:
+                reason = (f"{', '.join(unmet)} runs as the active Lor orchestrator's model, its "
+                          f"substitute is ineligible and reserves leave {remaining} of {intended} "
+                          "seats; refusing rather than lowering the panel.")
             facade.disarm_watchdog()
             if args.json:
                 print(facade.json.dumps({"state": "REVIEW_UNAVAILABLE",

@@ -1787,7 +1787,7 @@ def load_reviewers():
                 and r["effort"] not in _lor.LOR_EFFORTS):
             config_error(f"lor reviewer {r['name']!r} has unsupported effort {r['effort']!r}; "
                          f"Pass {', '.join(_lor.LOR_EFFORTS)} or omit effort")
-        for field in ("lor_model", "lor_replaces"):
+        for field in ("lor_model", "lor_replaces", "orchestrator_substitute"):
             if field in r and not (isinstance(r[field], str) and r[field].strip()):
                 config_error(f"reviewer '{field}' must be a non-empty string, got {r[field]!r}")
         if r.get("effort") is not None and not isinstance(r["effort"], str):
@@ -1798,6 +1798,11 @@ def load_reviewers():
                 or not all(isinstance(x, str) for x in r["profiles"])):
             config_error(f"reviewer 'profiles' must be a list of strings, got "
                          f"{r['profiles']!r}")
+    names = {r["name"]: r for r in revs}
+    for r in revs:
+        sub = names.get(r.get("orchestrator_substitute"))
+        if "orchestrator_substitute" in r and (sub is None or sub is r):
+            config_error(f"reviewer {r['name']!r} orchestrator_substitute must name another seat")
     _panels.configure_reserves(revs, data.get("reserves", {}), in_profile, config_error)
     return revs
 
@@ -1844,6 +1849,18 @@ def load_effective_reviewers(start=None):
             print(f"routing: {r['name']} resolved {r['_resolved_from']} -> "
                   f"{r['model']}", file=sys.stderr)
     return reviewers
+
+
+def active_orchestrator():
+    """The live Lor orchestrator's canonical model id, once per invocation, or
+    None without LOR_SESSION_ID. A failed lookup refuses before any seating."""
+    model, why = _lor.lor_orchestrator_model()
+    if model is not None and not valid_identity(model):
+        why = "lor session get returned an invalid canonical model id"
+    if why:
+        config_error(f"cannot identify the active Lor orchestrator for seating: {why}. "
+                     "Run from a healthy Lor session; no reviewer was called.")
+    return model
 
 
 def availability(rev):
@@ -2389,6 +2406,7 @@ def _main():
     roster = reviewers
     _cli._validate_protocol_flags(args, _SELF)
     _cli.premise_preflight(args, dispositions, _SELF)
+    args.orchestrator = active_orchestrator()
     profile, profile_reason = select_profile(args)
     args.selected_profile = profile
     tier_text = f"tier: {profile} ({profile_reason})"

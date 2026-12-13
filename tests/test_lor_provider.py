@@ -23,9 +23,16 @@ FAKE = '''#!%s
 import json, os, subprocess, sys, time
 d = os.environ["FAKE_LOR"]; mode = open(d + "/mode").read(); verb = sys.argv[2]
 stop_fail, mode = mode.endswith("stop-fail"), mode.split("+")[0]
-open(d + "/calls", "a").write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "ls": os.listdir("."),
+open(d + ("/gets" if verb == "get" else "/calls"), "a").write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "ls": os.listdir("."),
     "env": sorted(os.environ), "stdin": sys.stdin.read() if verb == "start" else ""}) + "\\n")
 BLANK = ("timeout", "drop", "pass", "error", "cancel", "empty")
+if verb == "get":  # this session's own agent; a test may plant the raw reply
+    gm = open(d + "/get-mode").read() if os.path.exists(d + "/get-mode") else ""
+    if gm == "hang": time.sleep(60)
+    if gm == "fail": sys.exit("SENSITIVE-STDERR unrelated session metadata")
+    print(open(d + "/session").read() if os.path.exists(d + "/session") else json.dumps(
+        {"session_id": sys.argv[4], "agent": {"llm": {"canonical_model_id": "example/orchestrator"}}}))
+    sys.exit(0)
 ev = lambda e: print(json.dumps({"recorded": {"event": e}}), flush=True)
 if verb == "list":
     if mode == "list-hang": time.sleep(60)
@@ -276,6 +283,11 @@ class TestLor(unittest.TestCase):
                 mock.patch.object(R, "release_round"), self.assertRaises(SystemExit) as exit_:
             guarded_main(R.main)
         self.assertEqual(exit_.exception.code, code, out.getvalue() + err.getvalue())
+        gets = self.d / "gets"
+        got = [json.loads(x)["argv"] for x in gets.read_text().splitlines()] if gets.exists() else []
+        gets.unlink(missing_ok=True)  # exactly one orchestrator lookup per Lor invocation
+        sid = os.environ.get("LOR_SESSION_ID", "")
+        self.assertEqual(got, [["session", "get", "--session-id", sid]] if sid.strip() else [])
         report = json.loads(out.getvalue())
         self.assertTrue(report["journal"]["written"], err.getvalue())
         journal = json.loads(Path(report["journal"]["path"]).read_text())

@@ -214,6 +214,51 @@ def lor_available_models(environ=None, timeout=10.0):
                      and cid.strip())
 
 
+_LOR_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+SESSION_GET_TIMEOUT = 20.0
+SESSION_GET_MAX_CHARS = 1 << 22
+
+
+def _unique_keys(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def lor_orchestrator_model(environ=None, timeout=None):
+    """(canonical model id, None) for this Lor session's own agent, (None, None)
+    without LOR_SESSION_ID (no lookup), else (None, safe reason). One bounded
+    argv call; the opt-out never skips it. The response and stderr carry
+    unrelated session metadata, so neither is returned, printed or kept."""
+    env = os.environ if environ is None else environ
+    sid = env.get("LOR_SESSION_ID") or ""
+    if not sid.strip():
+        return None, None
+    if not _LOR_SESSION.fullmatch(sid):
+        return None, "LOR_SESSION_ID is malformed"
+    lor = _lor_bin(env)
+    if not lor:
+        return None, "lor CLI not found on PATH"
+    seconds = SESSION_GET_TIMEOUT if timeout is None else timeout
+    rc, out, _err, error = _run([lor, "session", "get", "--session-id", sid], "",
+                                build_lor_child_env(env), tempfile.gettempdir(), seconds)
+    if error or rc != 0:
+        return None, (f"lor session get timed out after {seconds:.1f}s" if error and "timed out" in error
+                      else "lor session get failed" + (f" (exit {rc})" if rc is not None else ""))
+    try:
+        if len(out) > SESSION_GET_MAX_CHARS:
+            raise ValueError("oversized")
+        data = json.loads(out, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return None, "lor session get returned malformed, oversized or ambiguous JSON"
+    if not isinstance(data, dict) or data.get("session_id") != sid:
+        return None, "lor session get did not describe this LOR_SESSION_ID"
+    model = _get(data, "agent", "llm", "canonical_model_id")
+    if not isinstance(model, str) or not model:
+        return None, "lor session get returned no agent.llm.canonical_model_id"
+    return model, None
+
+
 def resolve_lor_substitutions(selected, all_reviewers, *, explicit_only=False,
                               excluded_check=None, available_models=None,
                               environ=None):
