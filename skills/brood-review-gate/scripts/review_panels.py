@@ -118,14 +118,15 @@ def orchestrator_identities(model, roster):
     return frozenset(ids - {None})
 
 
-def orchestrator_substitutions(selected, roster, model, blocked):
+def orchestrator_substitutions(selected, roster, model, blocked, seated=()):
     """One-way swap of a seat running as the live orchestrator for its configured
     orchestrator_substitute when that seat is enabled, independent of `blocked`
-    identities (authors, orchestrator, voters) and not already seated. Returns
-    (seats, swapped exclusions, unmet names); unmet seats stay for exclusion."""
+    identities (authors, orchestrator, voters) and not already in `selected` or
+    `seated` (a reserve list passes the panel it fills). Returns (seats, swapped
+    exclusions, unmet names); unmet seats stay for exclusion, order is kept."""
     by_name = {r["name"]: r for r in roster}
-    names = {r["name"] for r in selected}
-    taken = {seat_identity(r) for r in selected}
+    names = {r["name"] for r in [*selected, *seated]}
+    taken = {seat_identity(r) for r in [*selected, *seated]}
     result, swapped, unmet = [], [], []
     for rev in selected:
         name = rev.get("orchestrator_substitute")
@@ -149,6 +150,14 @@ def orchestrator_substitutions(selected, roster, model, blocked):
             result.append(rev)
             unmet.append(rev["name"])
     return result, swapped, unmet
+
+
+def settle_swaps(excluded, seated):
+    """A swap record stands only while its substitute is seated; otherwise the
+    orchestrator's seat was merely excluded (e.g. a reserve the fill passed over)."""
+    replaced = {r.get("_orchestrator_replaced") for r in seated}
+    return [dict(e, reason=ORCHESTRATOR) if e["reason"].startswith(ORCHESTRATOR + ";")
+            and e["name"] not in replaced else e for e in excluded]
 
 
 def seat_exclusion(seat, reason):

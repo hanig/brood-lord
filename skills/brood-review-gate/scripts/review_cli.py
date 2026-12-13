@@ -634,6 +634,9 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
             names = {r["name"] for r in eligible}
 
             def substitute_reserves(reserves):
+                reserves, moved, _ = facade._panels.orchestrator_substitutions(
+                    reserves, roster, model, authors | orch, seated=eligible)
+                excluded.extend(moved)
                 return facade._lor.resolve_lor_substitutions(
                     reserves, roster, excluded_check=lambda r: r["name"] in names or is_excluded(r))
 
@@ -643,8 +646,14 @@ def _apply_author_exclusion(args, roster, reviewers, profile, profile_reason, fa
             if panel is not None:
                 eligible, added = panel
                 reviewers = eligible
+                # Primary orchestrator swaps stay in the audit beside the reserves.
+                added = [r for r in eligible if "_orchestrator_replaced" in r
+                         and r not in added] + added
                 selection = facade._panels.panel_selection(
                     profile, excluded, added, eligible)
+            excluded[:] = facade._panels.settle_swaps(excluded, eligible)
+            if selection:
+                selection["excluded"] = excluded
         if not args.json:
             for removal in excluded:
                 print(f"{removal['name']} excluded: {removal['reason']}")

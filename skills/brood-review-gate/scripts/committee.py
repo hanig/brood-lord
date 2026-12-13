@@ -195,16 +195,19 @@ def pick_members(explicit, authors=(), profile="committee", *, audit=None, model
     chosen, swapped, _ = R._panels.orchestrator_substitutions(
         chosen, roster, model, author_ids | orch)
     kept, excluded = R.exclude_authors(chosen, author_ids, orch)
-    rejected = []
+    rejected, subs = [], [r for r in kept if "_orchestrator_replaced" in r]
     if swapped and audit is not None:
-        audit.update(R._panels.panel_selection(
-            profile, swapped, [r for r in kept if "_orchestrator_replaced" in r], kept))
+        audit.update(R._panels.panel_selection(profile, swapped, subs, kept))
     if excluded:
         result = None
         if not explicit and MIN_MEMBERS <= len(chosen) <= MAX_MEMBERS:
             occupied = {r["name"] for r in kept}
+            reserves, moved, _ = R._panels.orchestrator_substitutions(
+                R._panels.reserve_seats(roster, profile), roster, model,
+                author_ids | orch, seated=kept)
+            swapped += moved
             reserves = R._lor.resolve_lor_substitutions(
-                R._panels.reserve_seats(roster, profile), roster,
+                reserves, roster,
                 excluded_check=lambda r: r["name"] in occupied
                 or R._panels.seat_identity(r) in author_ids | orch | {None})
             reserves, rejected = R.exclude_authors(reserves, author_ids, orch)
@@ -214,9 +217,10 @@ def pick_members(explicit, authors=(), profile="committee", *, audit=None, model
         if result is None:
             die(conflict_text(excluded) + ". Name independent members with --member.")
         kept, added = result
+        swapped = R._panels.settle_swaps(swapped, kept)
         if audit is not None:
             audit.update(R._panels.panel_selection(profile, swapped + excluded + rejected,
-                                                   added, kept))
+                                                   subs + added, kept))
     chosen = kept
     if not MIN_MEMBERS <= len(chosen) <= MAX_MEMBERS:
         die(f"a committee is {MIN_MEMBERS} or {MAX_MEMBERS} members; got "
@@ -737,8 +741,11 @@ def tiebreak(args, session, inputs):
     # Astra-led Lor run: its configured substitute rules first if independent.
     seats, excluded, _ = R._panels.orchestrator_substitutions(
         [primary], roster, model, authors | orch | voters)
-    seats += [r for r in R._panels.reserve_seats(roster, "tiebreak")
-              if r["name"] != seats[0]["name"]]
+    reserves, moved, _ = R._panels.orchestrator_substitutions(
+        R._panels.reserve_seats(roster, "tiebreak"), roster, model,
+        authors | orch | voters, seated=seats)
+    excluded += moved
+    seats += [r for r in reserves if r["name"] != seats[0]["name"]]
     for member in seats:
         reserve = member is not primary
         if reserve:
@@ -757,14 +764,15 @@ def tiebreak(args, session, inputs):
         else:
             if excluded:
                 record["tiebreak_selection"] = R._panels.panel_selection(
-                    "tiebreak", excluded, kept, kept)
+                    "tiebreak", R._panels.settle_swaps(excluded, kept), kept, kept)
                 session["tiebreak_selection"] = record["tiebreak_selection"]
                 save_session(args.name, session)
             break
     else:
         details = "; ".join(
             f"{r['model']} authored the disputed work and cannot judge itself"
-            if r["reason"] == "authored this change" else r["reason"] for r in excluded)
+            if r["reason"] == "authored this change" else r["reason"]
+            for r in R._panels.settle_swaps(excluded, []))
         return finish_decision(args, session, record, "OWNER", "tie-break refused: " + details)
     prompt = (
         'Rule on this split. Return {"status":"RULING", "adopts":"member name", '

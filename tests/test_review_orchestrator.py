@@ -375,6 +375,173 @@ class TestOrchestratorSeating(unittest.TestCase):
         self.assertEqual(code, R.STATES["REVIEW_UNAVAILABLE"], text)
         self.assertIn("no profile reserve", text)
         self.assertNotIn("reserves leave", text)
+        # Binding only when an orchestrator seat's substitute is ineligible: the same
+        # Neon-authored deep review runs in full without an orchestrator conflict.
+        self.orchestrate("example/orchestrator")
+        (self.d / "gets").unlink()
+        self.assertIn("astra", self.invoke_review(
+            "--author", author("gemini-neon"), "--profile", "deep")[0]["seat_routes"])
+
+    def astra_reserve(self, profile, primaries, reserves):
+        """Roster copy: `primaries` join `profile`, Astra leaves it and `reserves` replace its reserves."""
+        def edit(data):
+            for r in data["reviewers"]:
+                profiles = [x for x in r.get("profiles", []) if x != profile]
+                r["profiles"] = profiles + [profile] if r["name"] in primaries else profiles
+            data["reserves"][profile] = reserves
+        self.roster(edit)
+
+    def selections(self):
+        """Capture every panel_selection audit record the CLI builds."""
+        seen = []
+        real = P.panel_selection
+        patch = mock.patch.object(P, "panel_selection", side_effect=lambda *a: seen.append(
+            real(*a)) or seen[-1])
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def test_astra_profile_reserve_is_filled_by_neon_in_order_or_refused(self):
+        self.astra_reserve("plan", {"mythos-5.2", "sonnet-5.5"}, ["astra", "terra"])
+        sonnet, neon = author("sonnet-5.5"), author("gemini-neon")
+        swap = {"name": "astra", "model": seats()["astra"]["model"],
+                "reason": "active orchestrator; gemini-neon substitutes"}
+        self.orchestrate(lor_id("astra"))
+        seen = self.selections()
+        report, calls = self.invoke_review("--profile", "plan", "--quorum", "2", "--author", sonnet)
+        self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "gemini-neon"})
+        self.assertEqual(report["seat_routes"]["gemini-neon"]["model"], lor_id("gemini-neon"))
+        self.assertEqual([(r["name"], r.get("_orchestrator_replaced")) for r in calls
+                          if r["name"] != "mythos-5.2"], [("gemini-neon", "astra")])
+        self.assertIn(swap, report["excluded"])
+        self.assertEqual(seen[-1]["substituted"], ["gemini-neon"])
+        # Neon ineligible (author): Astra is excluded and the next reserve, in order, fills.
+        report, _ = self.invoke_review("--profile", "plan", "--quorum", "2",
+                                       "--author", sonnet, "--author", neon)
+        self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "terra"})
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, report["excluded"])
+        # No reverse swap and no change without an Astra orchestrator.
+        for model in (lor_id("gemini-neon"), "example/orchestrator"):
+            self.orchestrate(model)
+            report, _ = self.invoke_review("--profile", "plan", "--quorum", "2", "--author", sonnet)
+            self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "astra"})
+        # Sole reserve with Neon ineligible: refuse, never seat Astra or a shorter panel.
+        self.astra_reserve("plan", {"mythos-5.2", "sonnet-5.5"}, ["astra"])
+        self.orchestrate(lor_id("astra"))
+        code, text, calls = self.run_main(R, self.review_argv(
+            "--profile", "plan", "--quorum", "2", "--author", sonnet, "--author", neon))
+        self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+
+    def test_sole_astra_reserve_seats_neon_at_quorum_two(self):
+        self.astra_reserve("plan", {"mythos-5.2", "sonnet-5.5"}, ["astra"])
+        self.orchestrate(lor_id("astra"))
+        report, calls = self.invoke_review("--profile", "plan", "--quorum", "2",
+                                           "--author", author("sonnet-5.5"))
+        self.assertEqual(sorted(r["name"] for r in calls), ["gemini-neon", "mythos-5.2"])
+        self.assertEqual(report["seat_routes"]["gemini-neon"]["model"], lor_id("gemini-neon"))
+        # Neon alone cannot restore two seats: refuse, and do not claim it substituted.
+        code, text, calls = self.run_main(R, self.review_argv(
+            "--profile", "plan", "--quorum", "2", "--author", author("sonnet-5.5"),
+            "--author", author("mythos-5.2")))
+        self.assertEqual((code, calls), (R.STATES["REVIEW_UNAVAILABLE"], []), text)
+        self.assertIn('"reason": "active orchestrator"', text)
+        self.assertNotIn("gemini-neon substitutes", text)
+
+    def test_reserve_swap_skips_a_substitute_seated_by_name_or_identity(self):
+        roster, model = list(seats().values()), lor_id("astra")
+        neon = seats()["gemini-neon"]
+        twin = dict(neon, name="neon-twin")  # same model under another name
+        for seated in ([], [neon], [twin]):
+            with self.subTest(seated=[r["name"] for r in seated]):
+                got, moved, unmet = P.orchestrator_substitutions(
+                    [seats()["astra"], seats()["terra"]], roster, model, set(), seated=seated)
+                self.assertEqual([r["name"] for r in got],
+                                 ["astra" if seated else "gemini-neon", "terra"])
+                self.assertEqual((len(moved), unmet), (0, ["astra"]) if seated else (1, []))
+
+    def test_astra_reserve_never_duplicates_a_seated_neon(self):
+        self.astra_reserve("plan", {"mythos-5.2", "sonnet-5.5", "gemini-neon"}, ["astra", "terra"])
+        self.orchestrate(lor_id("astra"))
+        report, calls = self.invoke_review("--profile", "plan", "--quorum", "3",
+                                           "--author", author("sonnet-5.5"))
+        self.assertEqual(set(report["seat_routes"]), {"mythos-5.2", "gemini-neon", "terra"})
+        self.assertEqual([r["name"] for r in calls].count("gemini-neon"), 1)
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, report["excluded"])
+
+    def test_committee_astra_reserve_is_filled_by_neon_without_duplicates(self):
+        self.astra_reserve("committee", {"deepseek-v4-pro", "sonnet-5.5"}, ["astra", "terra"])
+        model, deepseek = lor_id("astra"), author("deepseek-v4-pro")
+        audit = {}
+        got = C.pick_members([], [deepseek], "committee", audit=audit, model=model)
+        self.assertEqual([(r["name"], r.get("_orchestrator_replaced")) for r in got],
+                         [("sonnet-5.5", None), ("gemini-neon", "astra")])
+        self.assertEqual(audit["substituted"], ["gemini-neon"])
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator; gemini-neon substitutes"}, audit["excluded"])
+        got = C.pick_members([], [deepseek, author("gemini-neon")], "committee", model=model)
+        self.assertEqual([r["name"] for r in got], ["sonnet-5.5", "terra"])
+        self.assertEqual([r["name"] for r in C.pick_members(
+            [], [deepseek], "committee", model="example/orchestrator")], ["sonnet-5.5", "astra"])
+        self.astra_reserve("committee", {"deepseek-v4-pro", "sonnet-5.5", "gemini-neon"},
+                           ["astra", "terra"])
+        audit = {}
+        got = [r["name"] for r in C.pick_members([], [deepseek], "committee", audit=audit,
+                                                 model=model)]
+        self.assertEqual((got.count("gemini-neon"), "astra" in got, got[-1]), (1, False, "terra"))
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, audit["excluded"])
+
+    def test_reserve_swap_passed_over_by_contrast_is_audited_as_exclusion_only(self):
+        self.astra_reserve("committee", {"deepseek-v4-pro", "sonnet-5.5"}, ["astra", "terra"])
+        audit = {}
+        got = C.pick_members([], [author("sonnet-5.5")], "committee", audit=audit,
+                             model=lor_id("astra"))
+        self.assertEqual([r["name"] for r in got], ["deepseek-v4-pro", "terra"])
+        self.assertEqual(audit["substituted"], ["terra"])
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, audit["excluded"])
+
+    def test_tiebreak_astra_reserve_behind_another_primary_seats_neon(self):
+        def edit(data):
+            for r in data["reviewers"]:
+                if r["name"] in ("astra-tiebreak", "sol-tiebreak"):
+                    r["enabled"] = r["name"] == "sol-tiebreak"
+            data["reserves"]["tiebreak"] = ["astra", "mythos-5.2"]
+        self.roster(edit)
+        self.orchestrate(lor_id("astra"))
+        chosen, session, _ = self.tiebreak(["sol"])
+        self.assertEqual(chosen, "gemini-neon")
+        selection = session["tiebreak_selection"]
+        self.assertEqual(selection["substituted"], ["gemini-neon"])
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator; gemini-neon substitutes"},
+                      selection["excluded"])
+        chosen, session, _ = self.tiebreak(["sol"], ("gemini-neon",))
+        self.assertEqual(chosen, "mythos-5.2")
+        self.assertIn({"name": "astra", "model": seats()["astra"]["model"],
+                       "reason": "active orchestrator"}, session["tiebreak_selection"]["excluded"])
+
+    def test_audit_keeps_the_primary_swap_when_a_reserve_also_fills(self):
+        self.orchestrate(lor_id("astra"))
+        audit = {}
+        got = C.pick_members([], [author("mythos-5.2")], "plan", audit=audit, model=lor_id("astra"))
+        names = [r["name"] for r in got]
+        self.assertIn("gemini-neon", names)
+        self.assertEqual(audit["substituted"], [n for n in names if n != "mythos-5.2"
+                                                and n in audit["substituted"]])
+        self.assertEqual(sorted(audit["substituted"]), sorted(set(names) - {"mythos-5.2"}))
+        self.assertEqual(len(audit["substituted"]), len(set(audit["substituted"])))
+
+    def test_review_audit_keeps_the_primary_swap_when_a_reserve_also_fills(self):
+        self.orchestrate(lor_id("astra"))
+        seen = self.selections()
+        report, _ = self.invoke_review("--author", author("mythos-5.2"), plan=True)
+        panel = set(report["seat_routes"])
+        self.assertIn("gemini-neon", panel)
+        self.assertEqual(sorted(seen[-1]["substituted"]), sorted(panel))
+        self.assertEqual(len(seen[-1]["substituted"]), len(panel))
 
     def test_lookup_rejects_non_json_constants(self):
         good = json.dumps({"session_id": "parent",
