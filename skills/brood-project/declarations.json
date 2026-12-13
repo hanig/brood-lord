@@ -14,6 +14,7 @@
     "plan.decision-ledger",
     "plan.unit-contract",
     "plan.gate-advisory",
+    "plan.output-mockup",
     "survey.read-before-ask",
     "survey.incomplete-walk",
     "survey.partition-state",
@@ -151,6 +152,13 @@
       "normative_text": "Run `review.py --kind plan` once on PLAN.md and plan.json with `--author` for every planning member and for the tiebreak seat when it decided; give its findings to the committee as advisory input and record how each was handled in the ledger, because measured plan reviews also fail plans that later passed review."
     },
     {
+      "id": "plan.output-mockup",
+      "normative_text": "Once per unlocked deliverable, before heavy compute or multi-unit dispatch, when any relevant deliverable decision (its shape, UI or interaction, or output comparison schema) is not already locked by an existing spec or prior phase, build a concrete output mockup that previews only the aspects still open and bring it into the existing owner interview or plan-review feedback as planning input; it adds no separate sign-off step. For interactive HTML reports, dashboards or web tools, iterate a quick clickable HTML mockup with stub or minimal data before wiring real pipelines. For scientific or ML projects, use a lightweight concrete output: an example `findings.json` or metric-table schema, a figure layout with a legend skeleton, or a 1-batch end-to-end smoke output. Mark every stub, example and smoke output as illustrative and non-promotable: it is never a result, never promoted, and never substitutes for the phase audit, which judges actual results. Routine bugfixes, refactors and mechanical migrations, and deliverables whose relevant decisions are all already locked by an existing spec or prior phase, skip the mockup with zero ceremony; a partial lock never exempts the deliverable, so a fixed data schema with an open interactive UI (or a fixed UI over an open schema) previews only the open aspect.",
+      "references": [
+        "references/survey-interview.md"
+      ]
+    },
+    {
       "id": "survey.read-before-ask",
       "normative_text": "Run `survey.py` and read its results before speaking; never ask for a fact the host, repository, or survey can answer.",
       "references": [
@@ -198,7 +206,7 @@
     },
     {
       "id": "interview.judgment-only",
-      "normative_text": "Use `grill-with-docs` when installed, otherwise ask one recommended-answer question at a time, only about judgment THAT inspection cannot settle. At least: done criteria, the scientific claim, discardable work, budget, protected destinations, retry exposure, orchestration environment, coding backend, and reporting cadence. The list is a floor, not an exhaustive set -- a value `swarm.py schema` requires and inspection cannot supply is a question too.",
+      "normative_text": "Use `grill-with-docs` when installed, otherwise ask one recommended-answer question at a time, only about judgment THAT inspection cannot settle. At least: done criteria, the scientific claim, discardable work, budget, protected destinations, retry exposure, orchestration environment, coding backend, and reporting cadence. The list is a floor, not an exhaustive set -- a value `swarm.py schema` requires and inspection cannot supply is a question too. On a new complex project whose design assumptions or deliverable shape are not already locked, fold 2-3 concise recommended-answer questions into the same interview pass, before `committee.py open --profile planning`, probing (1) the load-bearing design assumptions, (2) failure modes or misleading-comparison traps, and (3) what the final deliverable must look and feel like. These add no extra round trip; omit them for routine work or an already-locked spec.",
       "references": [
         "references/survey-interview.md"
       ]

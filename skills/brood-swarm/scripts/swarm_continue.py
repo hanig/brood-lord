@@ -33,7 +33,16 @@ def _remote_head(repo, raw, remote, ref):
     return head
 
 
+def _fresh_requested(args):
+    """Read --fresh; callers built without the attribute mean a seeded continuation."""
+    fresh = bool(getattr(args, "fresh", False))
+    if fresh and getattr(args, "head_ref", None) is not None:
+        raise PlanError("--fresh and --head-ref are mutually exclusive")
+    return fresh
+
+
 def _continuation(plan, state, args, published=None):
+    fresh = _fresh_requested(args)
     units = plan.get("units")
     if not isinstance(units, list):
         raise PlanError("plan units must be a JSON list")
@@ -66,6 +75,46 @@ def _continuation(plan, state, args, published=None):
             or (intent.get("repository_remote_raw") is not None
                 and intent["repository_remote_raw"] != raw)):
         raise PlanError("origin push destination differs from the anchored repository")
+    if published is not None:
+        # A published successor's mode is fixed at creation; a rerun in the
+        # other mode must refuse rather than mutate or silently re-derive it.
+        if fresh and "seed" in published:
+            raise PlanError(
+                f"published unit {args.new_id!r} was created as a seeded "
+                f"continuation; cannot rerun with --fresh")
+        if not fresh and "seed" not in published:
+            raise PlanError(
+                f"published unit {args.new_id!r} was created as a clean-slate "
+                f"restart (--fresh); cannot rerun as a seeded continuation")
+    if fresh:
+        prompt = Path(args.prompt_file).read_bytes().decode("utf-8")
+        # A leading UTF-8 byte-order mark is encoding metadata, not content:
+        # ignore it only for this decision and keep the prompt bytes intact.
+        if not prompt[prompt.startswith("\ufeff"):].strip():
+            # A restart discards the seed, so its prompt is the only carrier
+            # of the distilled learnings; an empty one cannot be a restart.
+            raise PlanError("--fresh requires a non-empty --prompt-file")
+        # Clean-slate restart: the drifted OLD head need not exist on origin
+        # and is never read, so no seed or OLD-head ancestry is derived. The
+        # target branch must still resolve, since the fresh worktree starts
+        # at its tip. That check may create and delete a private temporary
+        # fetch ref and update fetch metadata; OLD's branch and recovery refs
+        # are never mutated, and OLD's own output need not be pushed. A seed
+        # OLD already declares is a plan input: full-plan validation below
+        # still checks it, and a stale one refuses the write.
+        target_tip = target["target_commit"]
+        problem = SP._seed_reachability_problem(
+            {"ref": target["target_ref"], "base": target_tip, "head": target_tip},
+            repo, raw, remote)
+        if problem:
+            raise PlanError(problem)
+        new = copy.deepcopy(old)
+        # OLD may itself be a seeded continuation; a restart inherits none.
+        new.pop("seed", None)
+        new.update(id=args.new_id, description="Clean-slate restart of " + args.unit,
+                   author_history=SA.collect_author_history(old, us),
+                   prompt=prompt)
+        return new
     ref = (args.head_ref if args.head_ref is not None
            else "refs/heads/" + intent["branch"])
     judged = SE.trusted_produced_head(state, args.unit, attempt_dir)
@@ -230,6 +279,7 @@ def continue_plan(args, validate):
         path = Path(args.plan).resolve()
         tickets = getattr(args, "tickets", None)
         repoint = getattr(args, "repoint_dependents", False)
+        _fresh_requested(args)
         with ExitStack() as stack:
             stream = stack.enter_context(_plan_file(path, args.write))
             before = stream.read()

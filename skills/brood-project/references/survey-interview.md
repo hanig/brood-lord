@@ -83,6 +83,19 @@ that list is a floor rather than an exhaustive set; it is deliberately not <!-- 
 copied here. A second copy is what let the reporting cadence leave one surface <!-- declaration: interview.judgment-only -->
 while surviving in another. <!-- declaration: interview.judgment-only -->
 
+## Design assumptions and output mockup
+
+On a new complex project, fold two or three design questions into the same pass before the planning committee opens: load-bearing assumptions, misleading-comparison traps, and the deliverable's look and feel. <!-- declaration: interview.judgment-only -->
+Routine work and already-locked specs get none of these questions. <!-- declaration: interview.judgment-only -->
+
+The cheapest moment to catch a wrong deliverable is before anything expensive runs. <!-- declaration: plan.output-mockup -->
+Build one mockup per unlocked deliverable and bring it into the existing interview or plan-review feedback as planning input, not a separate sign-off. <!-- declaration: plan.output-mockup -->
+An interactive report, dashboard or web tool gets a clickable HTML mockup with stub data, iterated before real pipelines are wired. <!-- declaration: plan.output-mockup -->
+A scientific or ML project gets an example `findings.json` or metric-table schema, a figure layout with a legend skeleton, or a 1-batch end-to-end smoke output. <!-- declaration: plan.output-mockup -->
+Stubs, examples and smoke outputs are marked illustrative and non-promotable; the phase audit still judges actual results. <!-- declaration: plan.output-mockup -->
+Routine bugfixes, refactors and mechanical migrations, and deliverables whose relevant decisions are all locked, skip the mockup entirely; a nonroutine repair whose UI or comparison is still unlocked previews only that open aspect. <!-- declaration: plan.output-mockup -->
+A partial lock is not an exemption: a fixed metric schema under an open dashboard interaction gets a mockup of the interaction only, and a fixed UI over an open schema gets one of the schema only. <!-- declaration: plan.output-mockup -->
+
 ## Reporting cadence and escalation
 
 Cadence and escalation are two answers, not one. Cadence is how often a

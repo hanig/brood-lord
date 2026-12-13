@@ -17,9 +17,21 @@ Runner configuration remains structured plan data so the coordinator can validat
 
 Changing the coding backend or model mid-project is runner configuration too, and it lives in coordinator state rather than in the plan or a prompt: `swarm.py set-agent` records a revisioned override, and each attempt freezes the agent it was dispatched with. The orchestrator therefore never rewrites a delegated prompt or `plan.json` to move work between `lor`, `claude`, `codex` and `pi`. <!-- declaration: code.agent-switch -->
 
-For both optional updates, use `swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE --head-ref RECOVERY_REF --repoint-dependents --tickets DRAFT` to preview a continuation. Omit either flag when its update is not needed. `--write` publishes it and updates the existing draft; repointing refuses dependents with recorded attempts. The draft copies the predecessor entry with `unit` and `continuation_of` adjusted; it does not file tracker issues or rewrite tracker relations. Plan and draft writes are sequential; after an interrupted draft write, rerun the same command to complete the draft update. <!-- declaration: delegation.continuation -->
+For both optional updates, use `swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE --head-ref RECOVERY_REF --repoint-dependents --tickets DRAFT` to preview a seeded continuation. Omit either flag when its update is not needed (`--repoint-dependents` or `--tickets`). `--write` publishes it and updates the existing draft; repointing refuses dependents with recorded attempts. The draft copies the predecessor entry with `unit` and `continuation_of` adjusted; it does not file tracker issues or rewrite tracker relations. Plan and draft writes are sequential; after an interrupted draft write, rerun the same command to complete the draft update. <!-- declaration: delegation.continuation -->
 
-A continuation names its recovery ref and completed evidence, while a retry receives a fresh attempt and repeats the unit. <!-- declaration: delegation.continuation, retry.boundary -->
+A seeded continuation names its recovery ref and completed evidence, while a retry receives a fresh attempt and repeats the unit. <!-- declaration: delegation.continuation, retry.boundary -->
+
+## Patch forward or restart cleanly
+
+Patch forward from the recovery ref when the defect is localized and the architecture is sound; only this seeded path needs a recovery ref. <!-- declaration: delegation.continuation -->
+Restart with `swarm.py continue --fresh` when the branch has structural drift, a tangled multi-round diff, or a broken premise; the successor carries no `seed` and starts at `target_branch`. <!-- declaration: delegation.continuation -->
+A restart neither requires pushing OLD's own failed output nor mutates OLD's branch or recovery refs. <!-- declaration: delegation.continuation -->
+A seed OLD already declares is a plan input, not OLD's output: full-plan validation still checks it, so a stale declared seed refuses the restart until an authorized process restores its reachability. <!-- declaration: delegation.continuation -->
+A restart cleans nothing up: preserve OLD's work before any eventual cleanup, and delete no branch because of the restart. <!-- declaration: delegation.continuation -->
+The restart prompt distills why the prior attempt failed, the verified invariants to keep, and the new approach from `target_branch`, not a replay of abandoned commits. <!-- declaration: delegation.continuation -->
+An L2 premise stop is a reason to weigh this choice, not an automatic restart; `--premise-memo FILE` and `--continue-patching REASON` are `review.py` flags, not `swarm.py` flags. <!-- declaration: review.premise-check -->
+A restart stays in the same lineage: the 3-round cap, `PLAN.md` round ledger, defect history and `author_history` carry over, and a moved merge-base never resets the budget. <!-- declaration: delegation.continuation, review.premise-check -->
+Within one gate identity, `review.py` rounds after round 1 take `--dispositions FILE`; a new gate identity starts at its own round 1 while the ledger keeps the cumulative count. <!-- declaration: delegation.continuation -->
 
 ## Phase-audit evidence in delegated prompts
 

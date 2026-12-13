@@ -209,6 +209,7 @@ PROJECT_DECLARATIONS = (
     "plan.decision-ledger",
     "plan.unit-contract",
     "plan.gate-advisory",
+    "plan.output-mockup",
     "survey.read-before-ask",
     "survey.incomplete-walk",
     "survey.partition-state",
@@ -317,7 +318,8 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ('references/survey-interview.md', 'cluster.memory-charging', 3),
         ('references/survey-interview.md', 'cluster.qos-scope', 4),
         ('references/survey-interview.md', 'interview.dispatch-complete', 3),
-        ('references/survey-interview.md', 'interview.judgment-only', 4),
+        ('references/survey-interview.md', 'interview.judgment-only', 6),
+        ('references/survey-interview.md', 'plan.output-mockup', 7),
         ('references/survey-interview.md', 'interview.reporting-cadence', 5),
         ('references/survey-interview.md', 'interview.orchestration-env', 1),
         ('references/survey-interview.md', 'interview.code-agent', 7),
@@ -403,7 +405,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/authority-adjudication.md", "review.rounds", 1),
         ("references/delegation-evidence.md", "code.agent-switch", 1),
         ("references/delegation-evidence.md", "delegation.configuration", 1),
-        ("references/delegation-evidence.md", "delegation.continuation", 2),
+        ("references/delegation-evidence.md", "delegation.continuation", 10),
         ("references/delegation-evidence.md", "delegation.prompt", 6),
         ("references/delegation-evidence.md", "delegation.whole-loop", 1),
         ("references/delegation-evidence.md", "evidence.checkable", 1),
@@ -414,6 +416,7 @@ REFERENCE_ELABORATION_INVENTORIES = {
         ("references/delegation-evidence.md", "review.effort", 1),
         ("references/delegation-evidence.md", "review.honesty", 1),
         ("references/delegation-evidence.md", "review.panel-source", 1),
+        ("references/delegation-evidence.md", "review.premise-check", 2),
         ("references/dispatch-preamble.md", "delegation.contract", 2),
         ("references/dispatch-preamble.md", "code.constrained-host", 2),
         ("references/dispatch-preamble.md", "delegation.preamble", 32),
@@ -1167,6 +1170,92 @@ class TestAuthoredSkillShape(unittest.TestCase):
         for surface in (text, (skill / "references/delegation-evidence.md").read_text(encoding="utf-8"),
                         (SKILLS.parent / "README.md").read_text(encoding="utf-8")):
             self.assertIn("Omit either flag when its update is not needed", surface)
+
+    def test_clean_slate_restart_and_output_mockup_guidance_is_substantive(self):
+        # Core provisions, checked as case-insensitive key terms rather than
+        # exact sentences, on the registry text and its generated body copy.
+        def registry(skill):
+            return {e["id"]: e["normative_text"]
+                    for e in DECLARATION_REGISTRY.load_registry(SKILLS / skill)}
+        orchestrate, project = registry("brood-orchestrate"), registry("brood-project")
+        evidence = (SKILLS / "brood-orchestrate/references/delegation-evidence.md").read_text(
+            encoding="utf-8")
+        interview = (SKILLS / "brood-project/references/survey-interview.md").read_text(
+            encoding="utf-8")
+        required = (
+            ("brood-orchestrate", orchestrate["delegation.continuation"], evidence, (
+                "--fresh", "mutually exclusive", "seeded", "recovery ref",
+                "target_branch", "preserv", "cleanup", "author_history",
+                "round ledger", "--dispositions", "own round 1", "defect history")),
+            ("brood-orchestrate", orchestrate["review.premise-check"], evidence, (
+                "--premise-memo", "review.py", "automatic")),
+            ("brood-project", project["plan.output-mockup"], interview, (
+                "once per unlocked deliverable", "existing", "sign-off",
+                "illustrative", "non-promotable", "phase audit", "actual results",
+                "routine", "locked")),
+        )
+        for skill, text, _, terms in required:
+            body = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn(text, body)
+            for term in terms:
+                with self.subTest(skill=skill, term=term):
+                    self.assertIn(term.lower(), text.lower())
+        for reference, terms in ((evidence, ("only this seeded path needs a recovery ref",
+                                             "cleans nothing up", "review.py` flags",
+                                             "own round 1")),
+                                 (interview, ("not a separate sign-off",
+                                              "non-promotable", "actual results"))):
+            for term in terms:
+                with self.subTest(reference_term=term):
+                    self.assertIn(term.lower(), reference.lower())
+        # The exemption covers routine work only, as the declaration says; an
+        # unqualified "bugfixes" would exempt a nonroutine UI repair.
+        self.assertIn("routine bugfixes", interview.lower())
+        self.assertNotRegex(interview.lower(), r"(?<!routine )\bbugfix")
+        self.assertNotIn("touches any existing ref", registry("brood-swarm")["code.default-agent"])
+
+    def test_mockup_exemption_requires_every_relevant_decision_locked(self):
+        # A partial lock (fixed schema, open UI or the reverse) must neither
+        # exempt the deliverable nor demand a preview of the locked aspect.
+        import re
+        project = SKILLS / "brood-project"
+        text = next(e["normative_text"] for e in
+                    DECLARATION_REGISTRY.load_registry(project)
+                    if e["id"] == "plan.output-mockup")
+        interview = (project / "references/survey-interview.md").read_text(encoding="utf-8")
+        for surface in (text, interview):
+            low = surface.lower()
+            self.assertNotRegex(low, r"(schema or ui|ui or schema)[^.;]*\bskip")
+            self.assertNotRegex(low, r"locked (schema or ui|ui or schema)")
+            self.assertRegex(low, r"\ball\b[^.;]*locked[^.;]*skip|skip[^.;]*\ball\b[^.;]*locked")
+            self.assertIn("partial lock", low)
+            self.assertRegex(low, r"\bonly\b[^.;]*\bopen\b")
+        self.assertIn(text, (project / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_fresh_guidance_still_validates_old_declared_input_seed(self):
+        # --fresh need not push OLD's own failed output, but a seed OLD already
+        # declares stays a validated plan input; no surface may scope seed
+        # validation away from OLD or imply the restart drops a stale seed.
+        texts = {}
+        for skill, ident in (("brood-swarm", "code.default-agent"),
+                             ("brood-orchestrate", "delegation.continuation")):
+            texts[ident] = next(e["normative_text"] for e in
+                                DECLARATION_REGISTRY.load_registry(SKILLS / skill)
+                                if e["id"] == ident)
+            self.assertIn(texts[ident], (SKILLS / skill / "SKILL.md").read_text(
+                encoding="utf-8"))
+        surfaces = dict(texts, evidence=(
+            SKILLS / "brood-orchestrate/references/delegation-evidence.md").read_text(
+                encoding="utf-8"), readme=(SKILLS.parent / "README.md").read_text(
+                encoding="utf-8"))
+        for name, surface in surfaces.items():
+            low = surface.lower()
+            with self.subTest(surface=name):
+                self.assertNotIn("declared on other units", low)
+                self.assertIn("old's own failed output", low)
+                self.assertRegex(low, r"(old's own input seed|seed old already declares)")
+                self.assertIn("stale declared seed", low)
+                self.assertIn("authorized process", low)
 
     def test_continuation_guidance_reads_utf8_under_ascii_locale(self):
         from unittest import mock

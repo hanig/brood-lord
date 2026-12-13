@@ -341,12 +341,18 @@ python3 scripts/unit.py bind  <unit_dir> --job-id 12345
 python3 scripts/unit.py check <unit_dir> [--json]
 ```
 
-`swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE [--head-ref REF] [--repoint-dependents] [--tickets DRAFT] [--write]`
+`swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE [--head-ref REF | --fresh] [--repoint-dependents] [--tickets DRAFT] [--write]`
 copies OLD with a new id, prompt, description, author history and seed from
-coordinator state and live Git. Preview leaves `plan.json` and coordinator
+coordinator state and live Git. `--fresh` (mutually exclusive with `--head-ref`) is a clean-slate
+restart: it omits `seed` so the successor starts from `target_branch`, keeps
+author history, never requires pushing OLD's own failed output and never mutates OLD's
+branch or recovery refs. Full-plan validation still checks every seed already
+declared, OLD's own input seed included: a stale declared seed refuses the
+write with no change until an authorized process restores its reachability. Preview leaves `plan.json` and coordinator
 state unchanged, though Git may still update fetch metadata such as
-`FETCH_HEAD` when resolving remote refs; `--write` appends
-atomically. Omit either flag when its update is not needed. Use
+`FETCH_HEAD` and create and delete a private temporary ref when resolving
+remote refs; `--write` appends
+atomically. Omit either flag when its update is not needed (`--repoint-dependents` or `--tickets`). Use
 `swarm.py continue --repoint-dependents --tickets DRAFT` with the required
 arguments above to prepare both updates: repointing replaces OLD with NEW in
 dependent `needs` and refuses any dependent with recorded attempts, and the
