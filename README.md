@@ -341,9 +341,11 @@ python3 scripts/unit.py bind  <unit_dir> --job-id 12345
 python3 scripts/unit.py check <unit_dir> [--json]
 ```
 
-`swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE [--head-ref REF] [--repoint-dependents] [--tickets DRAFT] [--write]`
+`swarm.py continue PLAN --state-dir DIR --unit OLD --new-id NEW --prompt-file FILE [--head-ref REF | --fresh] [--repoint-dependents] [--tickets DRAFT] [--write]`
 copies OLD with a new id, prompt, description, author history and seed from
-coordinator state and live Git. Preview leaves `plan.json` and coordinator
+coordinator state and live Git. `--fresh` (mutually exclusive with `--head-ref`) is a clean-slate
+restart: it omits `seed` so the successor starts from `target_branch`, keeps
+author history, and neither reads OLD's branch on origin nor touches any ref. Preview leaves `plan.json` and coordinator
 state unchanged, though Git may still update fetch metadata such as
 `FETCH_HEAD` when resolving remote refs; `--write` appends
 atomically. Omit either flag when its update is not needed. Use

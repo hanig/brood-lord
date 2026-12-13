@@ -21,6 +21,14 @@ For both optional updates, use `swarm.py continue PLAN --state-dir DIR --unit OL
 
 A continuation names its recovery ref and completed evidence, while a retry receives a fresh attempt and repeats the unit. <!-- declaration: delegation.continuation, retry.boundary -->
 
+## Patch forward or restart cleanly
+
+Patch forward from the recovery ref when the defect is localized and the architecture is sound. <!-- declaration: delegation.continuation -->
+Restart with `swarm.py continue --fresh` when the branch has structural drift, a tangled multi-round diff, or a broken premise; the successor carries no `seed`, starts at `target_branch`, and leaves the old ref untouched. <!-- declaration: delegation.continuation -->
+The restart prompt distills why the prior attempt failed, the verified invariants to keep, and the new approach from `target_branch`, not a replay of abandoned commits. <!-- declaration: delegation.continuation -->
+An L2 premise stop is a reason to weigh this choice, not an automatic restart. <!-- declaration: review.premise-check -->
+A restart stays in the same lineage: the 3-round cap, `PLAN.md` round ledger, `author_history`, `--plan-name NAME --unit UNIT` and `--dispositions FILE` all carry over, and a moved merge-base never resets the budget. <!-- declaration: delegation.continuation, review.premise-check -->
+
 ## Phase-audit evidence in delegated prompts
 
 Promoted phase-run prompts name the committed driver and `contract.py init --promoted --phase-id PHASE`. <!-- declaration: phase.spec-audit -->

@@ -330,7 +330,7 @@ class ContinueCommandTests(unittest.TestCase):
     def test_crash_recovery_and_fsync(self):
         self.crash_recovery()
 
-    def crash_recovery(self, advance_refs=False):
+    def crash_recovery(self, advance_refs=False, fresh=False):
         sys.path.insert(0, str(SWARM.parent))
         import swarm_continue as SC
         self.dependents()
@@ -346,6 +346,8 @@ class ContinueCommandTests(unittest.TestCase):
             head_ref="refs/heads/swarm-a1" if advance_refs else None,
             write=True, repoint_dependents=True,
             tickets=str(self.draft_file))
+        if fresh:
+            args.fresh = True
         original = SC._append
         writes, events = [], []
         real_sync, real_replace = SC.os.fsync, SC.os.replace
@@ -387,6 +389,12 @@ class ContinueCommandTests(unittest.TestCase):
             append.assert_not_called()
         self.assertEqual(events, ["fsync", "rename", "fsync", "rename"])
         self.assertEqual(before_plan, self.plan_path.read_bytes())
+        if fresh:
+            published = self.plan_now()["units"][-1]
+            self.assertEqual(published["id"], "new")
+            self.assertNotIn("seed", published)
+            self.assertEqual(json.loads(self.draft_file.read_text())["issues"][-1][
+                "continuation_of"], "old")
 
     def test_exact_draft_copy(self):
         d = self.mapped_draft()
@@ -428,6 +436,175 @@ class ContinueCommandTests(unittest.TestCase):
             self.assert_refusal("cannot continue", "--tickets", str(self.draft_file))
             r = self.continuation("--write", "--tickets", str(self.draft_file))
             self.assertNotIn("Traceback", r.stderr)
+
+
+    # --- swarm.py continue --fresh: clean-slate restart from target_branch ---
+
+    def import_continue(self):
+        sys.path.insert(0, str(SWARM.parent))
+        import swarm_authors as SA
+        import swarm_continue as SC
+        return SA, SC
+
+    def fresh_expected(self, unit):
+        SA, _ = self.import_continue()
+        expected = {k: v for k, v in self.unit.items() if k != "seed"}
+        expected.update(id="new", prompt=unit["prompt"],
+                        description="Clean-slate restart of old",
+                        author_history=SA.collect_author_history(self.unit, self.us))
+        return expected
+
+    def test_fresh_and_head_ref_are_mutually_exclusive(self):
+        self.assert_refusal("--fresh and --head-ref are mutually exclusive",
+                            "--fresh", "--head-ref", "refs/heads/override")
+        _, SC = self.import_continue()
+        args = SimpleNamespace(plan=str(self.plan_path), state_dir=str(self.state_dir),
+                               unit="old", new_id="new", prompt_file=str(self.prompt),
+                               head_ref="refs/heads/override", fresh=True, write=True)
+        before = self.snapshot()
+        self.assertEqual(SC.continue_plan(args, lambda p: None), 1)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_keeps_control_plane_refusals(self):
+        del self.us["attempt_dir"]
+        self.save()
+        self.assert_refusal("no recorded attempt", "--fresh")
+        self.us["attempt_dir"] = str(self.attempt)
+        self.unit["kind"] = "slurm"
+        self.save()
+        self.assert_refusal("continue requires a code unit", "--fresh")
+        self.unit["kind"] = "code"
+        self.us["attempt_launch_intents"] = {}
+        self.save()
+        self.assert_refusal("cannot continue", "--fresh")
+        self.us["attempt_launch_intents"] = {"a1": self.intent}
+        self.unit["target_branch"] = "missing-target"
+        self.save()
+        self.assert_refusal("cannot continue", "--fresh")
+
+    def test_fresh_omits_seed_even_from_seeded_old_and_validates(self):
+        before = self.snapshot()
+        unit = self.result_unit(self.continuation("--fresh"))
+        self.assertNotIn("seed", unit)
+        self.assertEqual(unit, self.fresh_expected(unit))
+        self.assertEqual(unit["prompt"].encode("utf-8"), self.prompt.read_bytes())
+        self.assertEqual(self.snapshot(), before)
+        # OLD is itself a seeded continuation: the restart must inherit none.
+        self.unit["seed"] = {"ref": "refs/heads/swarm-a1", "base": self.base,
+                             "head": self.head, "evidence": "../prior/evidence.md"}
+        self.save()
+        unit = self.result_unit(self.continuation("--fresh", "--write"))
+        self.assertNotIn("seed", unit)
+        self.assertEqual(unit, self.fresh_expected(unit))
+        self.assertEqual(unit["author_history"],
+                         [{"unit": "old", "attempt": "a1", "identity": None}])
+        self.assertEqual(self.plan_now()["units"], [self.unit, unit])
+        result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fresh_works_on_unpushed_attempt_and_touches_no_refs(self):
+        self.git("push", "-q", "origin", ":refs/heads/swarm-a1")
+        self.git("update-ref", "refs/recovery/old-a1", self.tip)
+        self.us["attempt_produced_heads"] = {}
+        self.save()
+        # The seeded path needs the drifted head on origin; --fresh does not.
+        self.assert_refusal("does not resolve")
+        local = self.git("rev-parse", "refs/heads/swarm-a1", "refs/recovery/old-a1")
+        remote = self.git("ls-remote", str(self.origin))
+        before = self.snapshot()
+        unit = self.result_unit(self.continuation("--fresh", "--write"))
+        self.assertNotIn("seed", unit)
+        self.assertEqual(self.git("rev-parse", "refs/heads/swarm-a1",
+                                  "refs/recovery/old-a1"), local)
+        self.assertEqual(self.git("ls-remote", str(self.origin)), remote)
+        self.assertNotIn("swarm-a1", remote)
+        after = self.snapshot()
+        # Only plan.json changed; every Git ref, index, HEAD and worktree is identical.
+        self.assertEqual(after[1:], before[1:])
+
+    def test_fresh_repoints_and_maps_tickets_idempotently(self):
+        self.dependents()
+        d = self.mapped_draft()
+        flags = ("--write", "--fresh", "--repoint-dependents",
+                 "--tickets", str(self.draft_file))
+        unit = self.result_unit(self.continuation(*flags))
+        self.assertNotIn("seed", unit)
+        p = self.plan_now()
+        self.assertEqual([u.get("needs") for u in p["units"][:3]],
+                         [None, ["new"], ["new", "d1"]])
+        self.assertEqual(json.loads(self.draft_file.read_text()), dict(d, issues=d["issues"] + [
+            dict(d["issues"][0], unit="new", continuation_of="old")]))
+        before = self.published()
+        self.assertEqual(self.result_unit(self.continuation(*flags)), unit)
+        self.assertEqual(before, self.published())
+        # A rerun whose derived unit differs from the published one refuses.
+        self.prompt.write_text("a different prompt\n")
+        self.assert_refusal("already exists and differs", "--fresh",
+                            "--repoint-dependents", "--tickets", str(self.draft_file))
+
+    def test_fresh_crash_recovery(self):
+        self.crash_recovery(fresh=True)
+
+    def test_cross_mode_published_reruns_refuse(self):
+        self.mapped_draft()
+        tickets = ("--tickets", str(self.draft_file))
+        seeded = self.result_unit(self.continuation("--write", *tickets))
+        self.assertIn("seed", seeded)
+        self.assert_refusal("created as a seeded continuation; cannot rerun with --fresh",
+                            "--fresh", *tickets)
+        self.assert_refusal("created as a seeded continuation; cannot rerun with --fresh",
+                            "--fresh", "--repoint-dependents")
+        self.plan["units"] = [self.unit]
+        self.mapped_draft()
+        self.save()
+        fresh = self.result_unit(self.continuation("--write", "--fresh", *tickets))
+        self.assertNotIn("seed", fresh)
+        self.assert_refusal("created as a clean-slate restart (--fresh); "
+                            "cannot rerun as a seeded continuation", *tickets)
+        self.assert_refusal("created as a clean-slate restart (--fresh); "
+                            "cannot rerun as a seeded continuation", "--repoint-dependents")
+
+    def test_fresh_dispatch_allocates_worktree_at_target_tip(self):
+        _, SC = self.import_continue()
+        import swarm as S
+        import swarm_preflight as SP
+        from tests.test_attempt_worktrees import FakePaseo
+        from tests.scheduler_fixture import codex_environment
+        # OLD carries a seed too, so a leak would reach the worker prompt.
+        self.unit["seed"] = {"ref": "refs/heads/swarm-a1", "base": self.base,
+                             "head": self.head}
+        args = SimpleNamespace(unit="old", new_id="new", state_dir=str(self.state_dir),
+                               head_ref=None, prompt_file=str(self.prompt), fresh=True)
+        new = SC._continuation(self.plan, self.state, args)
+        self.assertNotIn("seed", new)
+        attempt = self.tmp / "runs/new/attempt-1"
+        attempt.mkdir(parents=True)
+        state = {"units": {}}
+        fake = FakePaseo(self, self.tmp / "managed", S.U.run)
+        env = dict(self.env, **codex_environment(self.tmp / "codex-fixture"))
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(S.U, "run", fake), \
+                mock.patch.object(SP, "_installed_skill_snapshot",
+                                  return_value={"skills": [], "errors": []}):
+            job, error = S._submit(new, str(attempt), False, state, str(self.state_dir))
+        self.assertIsNone(error)
+        self.assertTrue(job)
+        record = state["units"]["new"]
+        intent = record["attempt_launch_intents"][attempt.name]
+        self.assertNotIn("seed", intent)
+        self.assertEqual(intent["base_commit"], self.target)
+        facts = record["attempt_launch_facts"][attempt.name]
+        workspace = facts["execution_workspace"]
+        self.assertEqual(self.git("-C", workspace, "rev-parse", "HEAD"), self.target)
+        for drifted in (self.head, self.tip):
+            self.assertNotEqual(self.target, drifted)
+            ancestor = subprocess.run(
+                ["git", "-C", workspace, "merge-base", "--is-ancestor", drifted, "HEAD"],
+                env=self.env, capture_output=True)
+            self.assertNotEqual(ancestor.returncode, 0)
+        self.assertEqual(intent["author_history"],
+                         [{"unit": "old", "attempt": "a1", "identity": None}])
+        self.assertNotIn("CARRY FORWARD", fake.launches[0][-1])
 
 
 if __name__ == "__main__":
