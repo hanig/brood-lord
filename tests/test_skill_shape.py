@@ -1208,6 +1208,10 @@ class TestAuthoredSkillShape(unittest.TestCase):
             for term in terms:
                 with self.subTest(reference_term=term):
                     self.assertIn(term.lower(), reference.lower())
+        # The exemption covers routine work only, as the declaration says; an
+        # unqualified "bugfixes" would exempt a nonroutine UI repair.
+        self.assertIn("routine bugfixes", interview.lower())
+        self.assertNotRegex(interview.lower(), r"(?<!routine )\bbugfix")
         self.assertNotIn("touches any existing ref", registry("brood-swarm")["code.default-agent"])
 
     def test_mockup_exemption_requires_every_relevant_decision_locked(self):

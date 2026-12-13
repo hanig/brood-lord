@@ -93,7 +93,7 @@ Build one mockup per unlocked deliverable and bring it into the existing intervi
 An interactive report, dashboard or web tool gets a clickable HTML mockup with stub data, iterated before real pipelines are wired. <!-- declaration: plan.output-mockup -->
 A scientific or ML project gets an example `findings.json` or metric-table schema, a figure layout with a legend skeleton, or a 1-batch end-to-end smoke output. <!-- declaration: plan.output-mockup -->
 Stubs, examples and smoke outputs are marked illustrative and non-promotable; the phase audit still judges actual results. <!-- declaration: plan.output-mockup -->
-Bugfixes, refactors, mechanical migrations and deliverables whose relevant decisions are all locked skip the mockup entirely. <!-- declaration: plan.output-mockup -->
+Routine bugfixes, refactors and mechanical migrations, and deliverables whose relevant decisions are all locked, skip the mockup entirely; a nonroutine repair whose UI or comparison is still unlocked previews only that open aspect. <!-- declaration: plan.output-mockup -->
 A partial lock is not an exemption: a fixed metric schema under an open dashboard interaction gets a mockup of the interaction only, and a fixed UI over an open schema gets one of the schema only. <!-- declaration: plan.output-mockup -->
 
 ## Reporting cadence and escalation
