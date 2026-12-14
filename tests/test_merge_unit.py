@@ -3,6 +3,7 @@
 import ast
 import contextlib
 from datetime import datetime
+import functools
 import json
 import hashlib
 import io
@@ -17,6 +18,7 @@ import unittest
 from unittest import mock
 
 from tests.scheduler_fixture import state_environment
+from tests.watchdog_guard import guarded_main
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/brood-swarm/scripts"
@@ -320,8 +322,8 @@ class TestMergeUnit(unittest.TestCase):
         # test_000/test_001 keep the CLI route. Here one genuine report from
         # the real scope transport is replayed, one field changed per case,
         # through the operator's real main(); any other command is the forge.
-        sys.path.insert(0, str(OPERATOR.parent))
-        import merge_unit as MU
+        with mock.patch.object(sys, "path", [str(OPERATOR.parent), *sys.path]):
+            import merge_unit as MU
         real_run, genuine = MU.run, []
         epoch = self.state_dir / S.STATE_EPOCH_FILE
         initial = epoch.read_bytes() if epoch.exists() else None
@@ -348,12 +350,14 @@ class TestMergeUnit(unittest.TestCase):
                     mock.patch.dict(os.environ, self.env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(stderr):
-                code = MU.main([str(self.plan_path), "--state-dir", str(self.state_dir),
-                                "--unit", "u", "--pr", "7", "--approver", "Operator"])
+                code = guarded_main(functools.partial(MU.main, [
+                    str(self.plan_path), "--state-dir", str(self.state_dir),
+                    "--unit", "u", "--pr", "7", "--approver", "Operator"]))
             return code, stderr.getvalue()
 
-        with self.assertRaises(ForgeReached):
+        with self.assertRaises(ForgeReached) as reached:
             operate({})
+        self.assertEqual(reached.exception.args[0][:4], ["gh", "pr", "view", "7"])
         observed = epoch.read_bytes()
         for key, value in (("base", "f" * 40), ("repository", self.remote + "/other"),
                            ("repository", self.remote + "/"), ("target", "other"),
