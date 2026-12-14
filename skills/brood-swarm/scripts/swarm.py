@@ -2397,13 +2397,6 @@ SCHEMA_FIELDS = [
      "skipping empty commits. No whole-file checkout. The coordinator does "
      "not replay commits; judging, closure and scope-check are unchanged. "
      "Relative evidence paths use the source repository directory"),
-    ("continues", "code", "optional",
-     '{"unit": OLD, "attempt": ID}, written by `continue` when OLD declares '
-     "write_scopes. Orders this unit's writes after OLD's pinned attempt "
-     "without needing OLD DONE: same repo, target and write_scopes, linear "
-     "chains only. Dispatch, retry, recovery and resume refuse unless that "
-     "attempt is still OLD's latest, judged, quiescent READY_FOR_PR, DONE "
-     "or SUPERSEDED; OLD is never relaunched"),
     ("mode", "code", "required",
      "no default on purpose. Absent or empty means default permissions, so "
      "the agent stalls at its first write"),

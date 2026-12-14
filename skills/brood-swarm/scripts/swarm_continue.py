@@ -321,8 +321,7 @@ def continue_plan(args, validate):
                 plan["units"].append(new)
             if repoint:
                 _repoint(plan, state, args.unit, args.new_id)
-            # The plan only ratifies the edge; the pinned attempts must also
-            # be quiescent now. Dispatch re-checks this under the lease.
+            # Ratification is not permission: check live state (again at launch).
             problem = SCN.launch_problem(
                 {u.get("id"): u for u in plan["units"]}, state, args.new_id)
             if problem:

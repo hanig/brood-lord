@@ -375,8 +375,7 @@ def _validate_ids_and_dag(units, kinds=None):
     continues = SCN.continuation_edges(by_id)
 
     def before(uid):
-        # Units that must be quiescent before uid writes: `needs` (DONE) and
-        # a scoped continuation's predecessor (admitted only when inactive).
+        # needs (DONE) plus a continued predecessor (admitted only quiescent).
         return [*(by_id[uid].get("needs") or []),
                 *([continues[uid]] if uid in continues else [])]
     state = {}
@@ -424,18 +423,10 @@ def _validate_ids_and_dag(units, kinds=None):
                             f"have an exclusive write root, which is what makes "
                             f"the done-predicate conclusive. Give them disjoint "
                             f"scopes, or order them with 'needs'."
-                            + _continued_need_hint(by_id, continues, a, b))
+                            + (" A dependent still needing a continued unit "
+                               "must be repointed (continue "
+                               "--repoint-dependents)." if continues else ""))
     return by_id
-
-
-def _continued_need_hint(by_id, continues, a, b):
-    """Name the repoint remedy when a dependent still needs a continued unit."""
-    for x, y in ((a, b), (b, a)):
-        if any(continues.get(y) == dep for dep in (by_id[x].get("needs") or [])):
-            return (f" {x!r} still needs {continues[y]!r}, which {y!r} "
-                    f"continues; repoint it to {y!r} (swarm.py continue "
-                    f"--repoint-dependents) to order it after the successor.")
-    return ""
 
 
 def _validate_outputs_and_findings(units, new_attempts=True, findings_file=None):

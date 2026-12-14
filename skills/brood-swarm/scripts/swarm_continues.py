@@ -1,19 +1,6 @@
-"""Live admission for plan-ratified scoped continuation edges.
-
-Static validation (`continuation_edges`) only proves the
-plan's shape; it cannot read attempts. Before any dispatch, retry, recovery
-submit or resume, the coordinator calls `launch_problem` under its lease:
-
-- a unit that another unit continues is never relaunched, so the successor's
-  write ordering cannot be undone from the predecessor's side;
-- a continuation is admitted only while every ancestor's pinned attempt is
-  still its latest one, has a valid coordinator launch intent and judged
-  head, is READY_FOR_PR, DONE or SUPERSEDED, and holds no live, retained or
-  unresolved resources;
-- an existing attempt resumes or is recovered only under the edge it was
-  launched with.
-
-Missing, stale or reset state fails closed. Nothing here mutates state.
+"""Scoped continuation edges: static shape, and live admission before any
+dispatch, retry, recovery or resume (`launch_problem`, under the lease).
+Missing, stale or reset state fails closed; nothing here mutates state.
 """
 
 from pathlib import Path
@@ -30,12 +17,7 @@ RECOVERY = ("For recovery, ratify a plan change that removes or re-points "
 
 
 def declared_continues(u):
-    """Validate an optional scoped-continuation edge {unit, attempt}.
-
-    The edge orders overlapping writers only. It is not a completion
-    dependency: `needs` keeps meaning DONE, and launch admission re-checks the
-    pinned predecessor attempt against live coordinator state.
-    """
+    """Shape of optional {unit, attempt}; orders writers, never completion."""
     if "continues" not in u:
         return None
     edge = u["continues"]
@@ -52,17 +34,14 @@ def declared_continues(u):
         raise PlanError(prefix + " is supported only for kind=code")
     scopes = u.get("write_scopes")
     if not isinstance(scopes, list) or not scopes:
-        raise PlanError(prefix + " requires non-empty write_scopes; an "
-                        "unscoped continuation needs no write ordering")
+        raise PlanError(prefix + " requires non-empty write_scopes")
     return edge
 
 
 def continuation_edges(by_id):
-    """Relational checks for `continues`; returns {successor: predecessor}.
+    """Linear same-line code chains; returns {successor: predecessor}.
 
-    Chains must be linear (one successor per predecessor) between code peers
-    declaring the same repository, target and exact write_scopes. Cycles,
-    including ones mixed with `needs`, are refused by the DAG check.
+    Mixed needs/continues cycles are refused by the DAG check.
     """
     edges, successor = {}, {}
     for uid, u in by_id.items():
@@ -83,9 +62,7 @@ def continuation_edges(by_id):
                                 "a continuation must be the same code line")
         if pred in successor:
             raise PlanError(f"units {successor[pred]!r} and {uid!r} both "
-                            f"continue {pred!r}; continuation chains must be "
-                            "linear, so sibling writers still need disjoint "
-                            "scopes or 'needs'")
+                            f"continue {pred!r}; chains must be linear")
         successor[pred] = uid
         edges[uid] = pred
     return edges
@@ -104,11 +81,9 @@ def ancestor_problem(state, pred, pu, attempt):
     attempt_dir = us.get("attempt_dir")
     latest = Path(attempt_dir).name if attempt_dir else None
     if latest != attempt:
-        return (f"predecessor {pred!r} latest attempt is {latest!r}, but the "
-                f"continuation pins {attempt!r}")
+        return f"predecessor {pred!r} latest attempt {latest!r} != pins {attempt!r}"
     if us.get("state") not in QUIESCENT:
-        return (f"predecessor {pred!r} attempt {attempt!r} is "
-                f"{us.get('state')!r}, not one of {', '.join(QUIESCENT)}")
+        return f"predecessor {pred!r} is {us.get('state')!r}, not quiescent"
     problem = SCL._code_launch_intent_problem(
         (us.get("attempt_launch_intents") or {}).get(attempt), pu, attempt)
     if problem:
@@ -119,16 +94,12 @@ def ancestor_problem(state, pred, pu, attempt):
             or us.get("bind_pending") or us.get("launch_recovery_pending")
             or us.get("launch_recovery_problem")
             or us.get("host_judgment")):
-        return (f"predecessor {pred!r} attempt {attempt!r} still holds live, "
-                f"retained or unresolved resources")
+        return f"predecessor {pred!r} has live, retained or unresolved resources"
     return None
 
 
 def launch_problem(units, state, uid):
-    """Why the coordinator must not submit work for `uid` now, or None.
-
-    `units` maps every plan unit id to its declaration.
-    """
+    """Why no work may be submitted for `uid` now (units: id -> unit)."""
     u = units.get(uid)
     heirs = sorted(x for x, v in units.items()
                    if (_edge(v) or {}).get("unit") == uid)
@@ -139,8 +110,7 @@ def launch_problem(units, state, uid):
     us = (state.get("units") or {}).get(uid) or {}
     attempt_dir = us.get("attempt_dir")
     if attempt_dir:
-        # Also when the plan dropped the edge: an existing attempt resumes
-        # only under the edge it was admitted with.
+        # Even if the plan dropped the edge: resume only under the pinned one.
         intent = (us.get("attempt_launch_intents") or {}).get(
             Path(attempt_dir).name)
         pinned = intent.get("continues") if isinstance(intent, dict) else None

@@ -492,10 +492,7 @@ def _admit_code_closure(uid, u, us, state, state_dir, report):
 
 
 def _resume_refused(units, uid, u, state, report):
-    """Apply the continuation launch guard before resuming inside an attempt.
-
-    Without the plan's units an edge cannot be checked, so it fails closed.
-    """
+    """Continuation launch guard before an in-attempt resume; no units fails closed."""
     problem = SCN.launch_problem(
         units if units is not None else {uid: u}, state, uid)
     if problem:
