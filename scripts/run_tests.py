@@ -33,6 +33,19 @@ listed, it runs whole, so an import error is still reported.
 least SLOW_SECONDS when last measured) and runs everything else; modules whose
 tests are all slow are skipped. It is for an agent's inner loop. Only the full
 run, without --fast, is evidence that the suite passes.
+SHARED pairs the supervised test_review module with the one test_project
+collection guard that consumes the same review report. Run in one process,
+they share tests/review_sandbox_worker.py's in-process cache, so the worker
+executes the whole review suite once instead of once per process. The pair
+runs as `python3 -B -m unittest test_review <guard id>`, the guard is left out
+of test_project's own chunks, and the pair passes only if it ran exactly the
+listed delegate tests plus the guard, so an empty test_review cannot hide
+behind a passing guard. Every other mode keeps the old one-process-per-module
+behavior: --no-split, --update-durations (per-module times), --timeout
+(per-module limit), a repeated module, either module unselected or
+unlistable, the guard absent from test_project's listing, or any of the pair
+left out by --fast.
+
 --update-durations records per-test times with unittest's --durations, which
 needs Python 3.12 or later; on older Pythons it updates module times only.
 
@@ -72,6 +85,9 @@ SPLIT = {
     "test_arc683_merge_precondition": 2,
     "test_fixture_processes": 2,
 }
+# (delegated module, collection guard id) run in one process; see above.
+SHARED = ("test_review", "test_project.TestNoTestGoesUncollectedAnywhere."
+          "test_every_declared_test_method_is_actually_collected")
 LIST_TESTS = (
     "import sys, unittest\n"
     "def walk(s):\n"
@@ -191,18 +207,52 @@ def list_tests(module, root=None, python=sys.executable):
     return ids if proc.returncode == 0 and ids else None
 
 
-def plan_jobs(modules, durations, split=None, root=None, exclude=()):
-    """(label, module, test ids or None, weight) per process, slowest first,
-    and how many listed tests `exclude` removed."""
+def shared_pair(modules, shared, root=None, exclude=()):
+    """(delegate, guard, delegate ids, guard module ids) when `shared` can run
+    as one process (see the module docstring), else None."""
+    if not shared:
+        return None
+    delegate, guard = shared
+    host = guard.split(".")[0]
+    if (delegate not in modules or host not in modules or delegate == host
+            or any(t == guard or t.startswith(delegate + ".") for t in exclude)):
+        return None
+    delegated = list_tests(delegate, root=root)
+    hosted = list_tests(host, root=root)
+    if not delegated or not hosted or guard not in hosted:
+        return None
+    return delegate, guard, delegated, hosted
+
+
+def plan_jobs(modules, durations, split=None, root=None, exclude=(), shared=None):
+    """(label, module, test ids or None, weight, expected tests or None) per
+    process, slowest first, and how many listed tests `exclude` removed."""
     split = SPLIT if split is None else split
     exclude = frozenset(exclude)
     slowest = max(durations.values(), default=0.0) + 1
     jobs, removed = [], 0
+    pair = shared_pair(modules, shared, root=root, exclude=exclude)
+    if pair:
+        delegate, guard, delegated, hosted = pair
+        host = guard.split(".")[0]
+        weight = (durations.get(delegate, slowest)
+                  + durations.get(host, slowest) / len(hosted))
+        jobs.append((delegate + "+guard", delegate, [delegate, guard], weight,
+                     len(delegated) + 1))
     for module in schedule(modules, durations):
         weight = durations.get(module, slowest)
         parts = split.get(module, 1)
         excluding = any(t.startswith(module + ".") for t in exclude)
-        ids = list_tests(module, root=root) if parts > 1 or excluding else None
+        held = bool(pair) and module in (delegate, host)
+        if held and module == delegate:
+            continue
+        if held:
+            ids = [t for t in hosted if t != guard]
+            weight *= len(ids) / len(hosted)
+            if not ids:
+                continue
+        else:
+            ids = list_tests(module, root=root) if parts > 1 or excluding else None
         if ids and excluding:
             kept = [t for t in ids if t not in exclude]
             removed += len(ids) - len(kept)
@@ -211,19 +261,20 @@ def plan_jobs(modules, durations, split=None, root=None, exclude=()):
             weight *= len(kept) / len(ids)
             ids = kept
         chunks = chunk(ids, parts) if ids else []
-        if not chunks or (len(chunks) == 1 and not excluding):
-            jobs.append((module, module, None, weight))
+        if not chunks or (len(chunks) == 1 and not excluding and not held):
+            jobs.append((module, module, None, weight, None))
             continue
         for i, part in enumerate(chunks):
             label = module if len(chunks) == 1 else "%s[%d/%d]" % (module, i + 1, len(chunks))
-            jobs.append((label, module, part, weight * len(part) / len(ids)))
+            jobs.append((label, module, part, weight * len(part) / len(ids), None))
     return sorted(jobs, key=lambda j: (-j[3], j[0])), removed
 
 
 def run_module(module, timeout=None, root=None, python=sys.executable, ids=None,
-               label=None, timings=False):
+               label=None, timings=False, expected=None):
     """Run one module, or the given test ids from it, in its own clean
-    environment; returns a result dict."""
+    environment; returns a result dict. With `expected`, the run passes only
+    if it ran exactly that many tests."""
     root = ROOT if root is None else Path(root)
     # Keep the leaf prefix short so TMPDIR adds minimal overhead toward macOS
     # 104-byte AF_UNIX socket-path limits, without resolving a short TMPDIR symlink.
@@ -248,7 +299,12 @@ def run_module(module, timeout=None, root=None, python=sys.executable, ids=None,
         shutil.rmtree(scratch, ignore_errors=True)
     ran, skipped, status = parse_result(output)
     ok = module_ok(code, ran)
+    if expected is not None and ran != expected:
+        ok = False
+        status = "%s; ran %d tests, expected %d" % (status or "no unittest summary",
+                                                     ran, expected)
     return {"label": label or module, "module": module, "ok": ok, "code": code,
+            "modules": sorted({i.split(".")[0] for i in ids or [module]}),
             "ran": ran,
             "skipped": skipped, "status": status or "no unittest summary",
             "seconds": round(time.monotonic() - started, 1), "output": output,
@@ -293,8 +349,10 @@ def main(argv=None):
         parser.error("not a tests/test*.py module: %s" % ", ".join(unknown))
     durations = load_durations()
     slow = load_durations(SLOW)
+    shared = None if (args.no_split or args.update_durations or args.timeout is not None
+                      or len(set(modules)) != len(modules)) else SHARED
     plan, removed = plan_jobs(modules, durations, split={} if args.no_split else None,
-                              root=ROOT, exclude=slow if args.fast else ())
+                              root=ROOT, exclude=slow if args.fast else (), shared=shared)
     if not plan:
         print("run_tests: nothing to run")
         return 1
@@ -308,8 +366,9 @@ def main(argv=None):
     started = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         futures = [pool.submit(run_module, module, args.timeout, ROOT, ids=ids,
-                               label=label, timings=args.update_durations)
-                   for label, module, ids, _ in plan]
+                               label=label, timings=args.update_durations,
+                               expected=expected)
+                   for label, module, ids, _, expected in plan]
         for future in concurrent.futures.as_completed(futures):
             result = future.result()
             with lock:
@@ -327,7 +386,7 @@ def main(argv=None):
         print(r["output"].rstrip())
     ran = sum(r["ran"] for r in results)
     skipped = sum(r["skipped"] for r in results)
-    failed_modules = sorted({r["module"] for r in failed})
+    failed_modules = sorted({m for r in failed for m in r["modules"]})
     print("\nRan %d tests in %d modules (%d processes) in %.1fs with %d workers: %s" % (
         ran, len(modules), len(results), wall, jobs,
         "OK" if not failed else "FAILED (%d modules: %s)" % (

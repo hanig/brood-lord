@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.watchdog_guard import guarded_main
+
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("run_tests", ROOT / "scripts" / "run_tests.py")
 RT = importlib.util.module_from_spec(_spec)
@@ -333,9 +335,11 @@ class TestMain(unittest.TestCase):
                     mock.patch.dict(os.environ, {"COLUMNS": str(width)}):
                 self.test_help_explains_default()
 
-    def run_main(self, root, argv, split=None):
-        saved = (RT.ROOT, RT.TESTS, RT.DURATIONS, RT.SPLIT, RT.SLOW, RT.SLOW_SECONDS)
+    def run_main(self, root, argv, split=None, shared=None):
+        saved = (RT.ROOT, RT.TESTS, RT.DURATIONS, RT.SPLIT, RT.SLOW, RT.SLOW_SECONDS,
+                 RT.SHARED)
         RT.SPLIT = split or {}
+        RT.SHARED = shared
         RT.SLOW = root / "tests" / "slow_tests.json"
         RT.SLOW_SECONDS = 0.5
         RT.ROOT, RT.TESTS = root, root / "tests"
@@ -343,9 +347,10 @@ class TestMain(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                code = RT.main(argv)
+                code = guarded_main(lambda: RT.main(argv))
         finally:
-            RT.ROOT, RT.TESTS, RT.DURATIONS, RT.SPLIT, RT.SLOW, RT.SLOW_SECONDS = saved
+            (RT.ROOT, RT.TESTS, RT.DURATIONS, RT.SPLIT, RT.SLOW, RT.SLOW_SECONDS,
+             RT.SHARED) = saved
         return code, out.getvalue()
 
     def test_exit_status_and_durations(self):
@@ -476,7 +481,7 @@ class TestMain(unittest.TestCase):
             jobs, removed = RT.plan_jobs(modules, {}, split={names[0]: 2}, root=root)
             self.assertEqual(removed, 0)
             planned = []
-            for _label, module, ids, _weight in jobs:
+            for _label, module, ids, _weight, _expected in jobs:
                 planned.extend(ids if ids is not None else RT.list_tests(module, root=root))
             self.assertEqual(sorted(planned), discovered)
 
@@ -484,6 +489,188 @@ class TestMain(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "release-validation.yml").read_text(encoding="utf-8")
         self.assertIn('python3 -B -u scripts/run_tests.py -j "$runner_jobs"', workflow)
         self.assertNotIn("unittest discover -s tests", workflow)
+
+
+# A synthetic copy of the test_review / collection-guard arrangement. The
+# shared library caches one expensive "worker" run per process and logs every
+# launch; each test body logs its own execution. A MODE file in the tree root
+# injects failures: "parent", "guard", "empty-run" (the delegate collects
+# nothing when run, but lists normally) or "empty" (collects nothing at all).
+SHARED_LIB = '''
+    from pathlib import Path
+    import sys
+    ROOT = Path(__file__).resolve().parents[1]
+    _RUN = None
+    def mode():
+        p = ROOT / "MODE"
+        return p.read_text().strip() if p.exists() else ""
+    def log(name, line):
+        with open(str(ROOT / name), "a") as f:
+            f.write(line + "\\n")
+    def report():
+        global _RUN
+        if _RUN is None:
+            log("launches.log", "launch")
+            _RUN = {"collected": ["a", "b"]}
+        return _RUN
+'''
+SHARED_DELEGATE = '''
+    import sys, unittest
+    import shared_lib
+    class Delegated(unittest.TestCase):
+        def runTest(self):
+            shared_lib.log("bodies.log", "parent")
+            self.assertIs(shared_lib.report(), shared_lib.report())
+            self.assertNotEqual(shared_lib.mode(), "parent", "parent boom")
+    def load_tests(loader, tests, pattern):
+        m = shared_lib.mode()
+        if m == "empty" or (m == "empty-run" and sys.argv[0] != "-c"):
+            return unittest.TestSuite()
+        return unittest.TestSuite([Delegated()])
+'''
+SHARED_HOST = '''
+    import unittest
+    import shared_lib
+    class Guard(unittest.TestCase):
+        def test_guard(self):
+            shared_lib.log("bodies.log", "guard")
+            self.assertTrue(shared_lib.report()["collected"])
+            self.assertNotEqual(shared_lib.mode(), "guard", "guard boom")
+    class Other(unittest.TestCase):
+        def test_a(self):
+            shared_lib.log("bodies.log", "host_a")
+        def test_b(self):
+            shared_lib.log("bodies.log", "host_b")
+        def test_c(self):
+            shared_lib.log("bodies.log", "host_c")
+'''
+SHARED_IDS = ("test_deleg", "test_host.Guard.test_guard")
+
+
+class TestSharedReviewWorker(unittest.TestCase):
+    """One supervised worker per run when the delegate and its guard are both
+    selected; the guard and the delegated parent each run exactly once."""
+
+    run_main = TestMain.run_main
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        write_tree(self.root / "tests", {
+            "shared_lib.py": SHARED_LIB, "test_deleg.py": SHARED_DELEGATE,
+            "test_host.py": SHARED_HOST, "test_iso.py": ISOLATED})
+
+    def go(self, argv, mode="", split=None, slow=None):
+        for name in ("launches.log", "bodies.log"):
+            (self.root / name).unlink() if (self.root / name).exists() else None
+        (self.root / "MODE").write_text(mode)
+        if slow is not None:
+            (self.root / "tests" / "slow_tests.json").write_text(json.dumps(slow))
+        code, out = self.run_main(self.root, argv, split={"test_host": 2} if split is None
+                                  else split, shared=SHARED_IDS)
+        logs = []
+        for name in ("launches.log", "bodies.log"):
+            path = self.root / name
+            logs.append(sorted(path.read_text().split()) if path.exists() else [])
+        return code, out, logs[0], logs[1]
+
+    ALL = ["guard", "host_a", "host_b", "host_c", "parent"]
+
+    def test_default_run_launches_one_worker_and_runs_guard_and_parent_once(self):
+        for argv, split in (([], None), (["test_deleg", "test_host"], None),
+                            (["-j", "1", "test_host", "test_deleg"], None), ([], {})):
+            with self.subTest(argv=argv, split=split):
+                code, out, launches, bodies = self.go(argv, split=split)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(launches, ["launch"], out)
+                self.assertEqual(bodies, self.ALL, out)
+                self.assertIn("test_deleg+guard", out)
+                self.assertIn("Ran %d tests" % (6 if not argv else 5), out)
+
+    def test_pair_holds_only_the_delegate_and_guard(self):
+        jobs, removed = RT.plan_jobs(["test_deleg", "test_host", "test_iso"], {},
+                                     split={"test_host": 2}, root=self.root,
+                                     shared=SHARED_IDS)
+        self.assertEqual(removed, 0)
+        by_label = {j[0]: j for j in jobs}
+        self.assertEqual(by_label["test_deleg+guard"][2], list(SHARED_IDS))
+        self.assertEqual(by_label["test_deleg+guard"][4], 2)
+        self.assertIsNone(by_label["test_iso"][2])
+        self.assertIsNone(by_label["test_iso"][4])
+        hosted = [t for j in jobs if j[1] == "test_host" for t in j[2]]
+        self.assertEqual(sorted(hosted), ["test_host.Other.test_a", "test_host.Other.test_b",
+                                          "test_host.Other.test_c"])
+        self.assertNotIn("test_deleg", [j[1] for j in jobs if j[0] != "test_deleg+guard"])
+
+    def test_failures_propagate_in_both_directions(self):
+        for mode in ("parent", "guard"):
+            with self.subTest(mode=mode):
+                code, out, launches, bodies = self.go([], mode=mode)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(launches, ["launch"], out)
+                self.assertEqual(bodies, self.ALL, out)
+                self.assertIn("%s boom" % mode, out)
+                self.assertIn("FAILED (2 modules: test_deleg, test_host)", out)
+
+    def test_a_delegate_collecting_nothing_fails_even_beside_a_passing_guard(self):
+        code, out, launches, bodies = self.go([], mode="empty-run")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(bodies, ["guard", "host_a", "host_b", "host_c"], out)
+        self.assertIn("ran 1 tests, expected 2", out)
+        self.assertIn("test_deleg+guard", out)
+        # Unlistable as well: the old separate jobs, and the empty module fails.
+        code, out, launches, bodies = self.go([], mode="empty")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("test_deleg+guard", out)
+        self.assertIn("FAILED (1 modules: test_deleg)", out)
+        self.assertEqual(launches, ["launch"], out)
+
+    def test_subsets_run_only_what_was_selected(self):
+        for argv, bodies_expected in ((["test_deleg"], ["parent"]),
+                                      (["test_host"], ["guard", "host_a", "host_b", "host_c"]),
+                                      (["test_iso"], [])):
+            with self.subTest(argv=argv):
+                code, out, launches, bodies = self.go(argv)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(bodies, bodies_expected, out)
+                self.assertEqual(launches, ["launch"] if bodies_expected else [], out)
+                self.assertNotIn("+guard", out)
+
+    def test_exceptional_modes_keep_separate_processes(self):
+        # (argv, slow tests, bodies run, worker launches: one per process)
+        cases = ((["--no-split"], {}, self.ALL, 2),
+                 (["--timeout", "120"], {}, self.ALL, 2),
+                 (["--update-durations"], {}, self.ALL, 2),
+                 (["test_deleg", "test_host", "test_deleg"], {},
+                  sorted(self.ALL + ["parent"]), 3),
+                 (["--fast"], {"test_host.Guard.test_guard": 9.0},
+                  ["host_a", "host_b", "host_c", "parent"], 1))
+        for argv, slow, expected, launched in cases:
+            with self.subTest(argv=argv):
+                code, out, launches, bodies = self.go(argv, slow=slow)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("+guard", out)
+                self.assertEqual(bodies, expected, out)
+                self.assertEqual(len(launches), launched, out)
+
+    def test_fast_exclusion_still_shares_when_the_guard_is_kept(self):
+        code, out, launches, bodies = self.go(["--fast"], slow={"test_host.Other.test_a": 9.0})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(launches, ["launch"], out)
+        self.assertEqual(bodies, ["guard", "host_b", "host_c", "parent"], out)
+        self.assertIn("[--fast: 1 slow tests not run]", out)
+
+    def test_real_pair_names_existing_modules_and_guard(self):
+        delegate, guard = RT.SHARED
+        self.assertIn(delegate, RT.discover_modules())
+        module, cls, method = guard.split(".")
+        source = (ROOT / "tests" / (module + ".py")).read_text()
+        tree = ast.parse(source)
+        found = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == cls
+                 and any(isinstance(f, ast.FunctionDef) and f.name == method for f in n.body)]
+        self.assertEqual(len(found), 1)
+        self.assertIn("review_report()", ast.get_source_segment(source, found[0]))
 
 
 if __name__ == "__main__":
