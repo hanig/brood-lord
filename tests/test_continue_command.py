@@ -892,6 +892,9 @@ class ScopedContinuationTests(unittest.TestCase):
         # Reverse direction: a continued unit is never relaunched.
         self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
         self.assertIn("continued by 'last'", SCN.launch_problem(units, state, "new"))
+        # A ratified edit that drops the edge cannot resume the pinned attempt.
+        del units["last"], units["new"]["continues"]
+        self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
 
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV

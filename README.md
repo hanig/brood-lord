@@ -358,6 +358,18 @@ arguments above to prepare both updates: repointing replaces OLD with NEW in
 dependent `needs` and refuses any dependent with recorded attempts, and the
 existing DRAFT gets a copied entry without filing tracker issues.
 
+When OLD declares `write_scopes`, both modes also write
+`continues: {"unit": OLD, "attempt": ID}`, pinning OLD's latest attempt. The
+edge orders the overlapping writers without making NEW need OLD DONE; `needs`
+is unchanged. `validate` accepts only linear code chains with the same repo,
+target and `write_scopes`, and refuses siblings, cycles and unrelated overlaps;
+a same-scope dependent still needing OLD must be repointed. `continue` and
+every later dispatch, retry, recovery or resume refuse unless each pinned
+ancestor attempt is still its unit's latest, judged and quiescent
+(`READY_FOR_PR`, `DONE` or `SUPERSEDED`, with no live, retained or unresolved
+resources). A continued unit is never relaunched. To recover, ratify a plan
+change that removes or repoints the edge, or abandon the successor.
+
 `converge.py check` answers whether a training run converged or merely
 stopped; a unit that spent its budget without meeting its criterion becomes
 `NEEDS_HUMAN`, closing no ticket and releasing no dependent. Unit exit codes:

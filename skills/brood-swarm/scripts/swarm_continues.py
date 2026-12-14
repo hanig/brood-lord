@@ -136,18 +136,20 @@ def launch_problem(units, state, uid):
         return (f"{uid!r} is continued by {', '.join(map(repr, heirs))}; a "
                 f"continued predecessor is never relaunched. " + RECOVERY)
     edge = _edge(u)
-    if edge is None:
-        return None
     us = (state.get("units") or {}).get(uid) or {}
     attempt_dir = us.get("attempt_dir")
     if attempt_dir:
+        # Also when the plan dropped the edge: an existing attempt resumes
+        # only under the edge it was admitted with.
         intent = (us.get("attempt_launch_intents") or {}).get(
             Path(attempt_dir).name)
         pinned = intent.get("continues") if isinstance(intent, dict) else None
-        if pinned != edge:
+        if pinned != (u or {}).get("continues"):
             return (f"{uid!r} attempt {Path(attempt_dir).name!r} was launched "
                     f"with continuation {pinned!r}, but the plan now declares "
-                    f"{edge!r}. " + RECOVERY)
+                    f"{(u or {}).get('continues')!r}. " + RECOVERY)
+    if edge is None:
+        return None
     seen = {uid}
     while edge is not None:
         pred = edge.get("unit")
