@@ -667,10 +667,18 @@ class TestSharedReviewWorker(unittest.TestCase):
         module, cls, method = guard.split(".")
         source = (ROOT / "tests" / (module + ".py")).read_text()
         tree = ast.parse(source)
-        found = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == cls
-                 and any(isinstance(f, ast.FunctionDef) and f.name == method for f in n.body)]
+        found = [f for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == cls
+                 for f in n.body if isinstance(f, ast.FunctionDef) and f.name == method]
         self.assertEqual(len(found), 1)
-        self.assertIn("review_report()", ast.get_source_segment(source, found[0]))
+        # The guard method itself must call the shared worker's review_report,
+        # directly, through an import alias, or as a module attribute.
+        names = {"review_report"} | {
+            a.asname for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+            for a in n.names if a.name == "review_report" and a.asname}
+        calls = [c for c in ast.walk(found[0]) if isinstance(c, ast.Call) and (
+            isinstance(c.func, ast.Name) and c.func.id in names
+            or isinstance(c.func, ast.Attribute) and c.func.attr == "review_report")]
+        self.assertTrue(calls, guard + " no longer calls review_report")
 
 
 if __name__ == "__main__":
