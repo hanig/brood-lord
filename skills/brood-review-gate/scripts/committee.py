@@ -130,23 +130,39 @@ def bind_authors(session, declared):
     return None
 
 
+def orchestrator(args):
+    """The live Lor orchestrator's model, looked up once per CLI invocation
+    (cached on its args only); a failed lookup refuses before any mutation."""
+    if not hasattr(args, "orchestrator"):
+        model, why = R._lor.lor_orchestrator_model()
+        if model is not None and not R.valid_identity(model):
+            why = "lor session get returned an invalid canonical model id"
+        if why:
+            die(f"cannot identify the active Lor orchestrator for seating: {why}. "
+                "Nothing was asked or saved.")
+        args.orchestrator = model
+    return args.orchestrator
+
+
 def conflict_text(excluded):
     return "; ".join(f"{r['name']} refused: {r['reason']}" for r in excluded)
 
 
-def session_author_conflict(session):
+def session_author_conflict(session, model=None):
     # Check saved model identities as well as today's routes. A roster change
-    # cannot erase a member's authorship from an already persisted session.
+    # cannot erase a member's authorship, or the live orchestrator's model,
+    # from an already persisted session; members are never moved to a substitute.
     members = [dict(voter, name=name) for name, rec in session["members"].items()
                for voter in [rec] + rec.get("voters", [])]
     roster = R.load_reviewers()
     members += [r for r in roster if r["name"] in session["members"]]
     authors = author_models(session.get("author"), roster + members)
-    _, excluded = R.exclude_authors(members, authors)
+    orch = R._panels.orchestrator_identities(model, roster + members)
+    _, excluded = R.exclude_authors(members, authors, orch)
     return conflict_text(excluded) or None
 
 
-def pick_members(explicit, authors=(), profile="committee", *, audit=None):
+def pick_members(explicit, authors=(), profile="committee", *, audit=None, model=None):
     """Two or three members from contrasting providers.
 
     Contrast is the point, so this refuses a panel that shares one provider
@@ -165,30 +181,46 @@ def pick_members(explicit, authors=(), profile="committee", *, audit=None):
         if missing:
             die(f"no reviewer named {', '.join(missing)}. Available: "
                 f"{', '.join(sorted(r['name'] for r in revs))}.")
+        own = [r["name"] for r in chosen if R._panels.runs_as(r, model)]
+        if own:
+            die(f"--member {', '.join(own)} runs as the active Lor orchestrator's model; "
+                f"name independent members.")
     else:
         chosen = [r for r in revs if R.in_profile(r, profile)]
         if not chosen:
             die(f"no enabled members in profile {profile!r}; name members "
                 f"with --member, or fix the profile in reviewers.json.")
     author_ids = author_models(authors, roster)
-    kept, excluded = R.exclude_authors(chosen, author_ids)
+    orch = R._panels.orchestrator_identities(model, roster)
+    chosen, swapped, _ = R._panels.orchestrator_substitutions(
+        chosen, roster, model, author_ids | orch)
+    kept, excluded = R.exclude_authors(chosen, author_ids, orch)
+    rejected, subs = [], [r for r in kept if "_orchestrator_replaced" in r]
+    if swapped and audit is not None:
+        audit.update(R._panels.panel_selection(profile, swapped, subs, kept))
     if excluded:
         result = None
         if not explicit and MIN_MEMBERS <= len(chosen) <= MAX_MEMBERS:
             occupied = {r["name"] for r in kept}
+            reserves, moved, _ = R._panels.orchestrator_substitutions(
+                R._panels.reserve_seats(roster, profile), roster, model,
+                author_ids | orch, seated=kept)
+            swapped += moved
             reserves = R._lor.resolve_lor_substitutions(
-                R._panels.reserve_seats(roster, profile), roster,
+                reserves, roster,
                 excluded_check=lambda r: r["name"] in occupied
-                or R._panels.seat_identity(r) in author_ids | {None})
-            reserves, rejected = R.exclude_authors(reserves, author_ids)
+                or R._panels.seat_identity(r) in author_ids | orch | {None})
+            reserves, rejected = R.exclude_authors(reserves, author_ids, orch)
             result = R._panels.reserve_panel(kept, reserves, len(chosen), lambda panel:
                                      len(R._panels.panel_makers(panel)) >= 2
                                      and len(transports(panel)) >= 2)
         if result is None:
             die(conflict_text(excluded) + ". Name independent members with --member.")
         kept, added = result
+        swapped = R._panels.settle_swaps(swapped, kept)
         if audit is not None:
-            audit.update(R._panels.panel_selection(profile, excluded + rejected, added, kept))
+            audit.update(R._panels.panel_selection(profile, swapped + excluded + rejected,
+                                                   subs + added, kept))
     chosen = kept
     if not MIN_MEMBERS <= len(chosen) <= MAX_MEMBERS:
         die(f"a committee is {MIN_MEMBERS} or {MAX_MEMBERS} members; got "
@@ -446,7 +478,8 @@ def show_results(results, quiet=False):
 
 def cmd_open(args):
     selection = {}
-    members = pick_members(args.member, args.author, args.profile, audit=selection)
+    members = pick_members(args.member, args.author, args.profile, audit=selection,
+                           model=orchestrator(args))
     problem = Path(args.problem_file).read_text() if args.problem_file \
         else args.problem
     if not problem or not problem.strip():
@@ -517,7 +550,7 @@ def peer_prompts(session, prompt):
 def cmd_ask(args):
     session = load_session(args.name)
     error = (bind_authors(session, args.author)
-             or session_author_conflict(session))
+             or session_author_conflict(session, orchestrator(args)))
     if error:
         return finish_decision(args, session, {"kind": "ask"}, "OWNER", error)
     members = [r for r in R.load_reviewers()
@@ -547,7 +580,7 @@ def cmd_review(args):
     """Phase 3: the diff goes back to the SAME members, against THEIR plan."""
     session = load_session(args.name)
     error = (bind_authors(session, args.author)
-             or session_author_conflict(session))
+             or session_author_conflict(session, orchestrator(args)))
     if error:
         return finish_decision(args, session, {"kind": "review"}, "OWNER", error)
     members = [r for r in R.load_reviewers() if r["name"] in session["members"]]
@@ -621,7 +654,7 @@ def decision_inputs(args, session):
         return None, error
     if not session["author"]:
         return None, "author unknown; declare --author before resolving a split"
-    conflict = session_author_conflict(session)
+    conflict = session_author_conflict(session, orchestrator(args))
     if conflict:
         return None, conflict
     if session.get("stop_and_ask"):
@@ -698,21 +731,30 @@ def tiebreak(args, session, inputs):
     primary, error = tiebreaker()
     if error:
         return finish_decision(args, session, record, "OWNER", error)
+    model = orchestrator(args)
     roster = R.load_reviewers()
     authors = author_models(inputs["author"], roster)
+    orch = R._panels.orchestrator_identities(model, roster)
     voters = {R._panels.seat_identity(voter) for rec in session["members"].values()
               for voter in rec.get("voters", [rec])}
     maker = R._panels.panel_makers([primary])
-    excluded = []
-    for member in [primary] + R._panels.reserve_seats(roster, "tiebreak"):
+    # Astra-led Lor run: its configured substitute rules first if independent.
+    seats, excluded, _ = R._panels.orchestrator_substitutions(
+        [primary], roster, model, authors | orch | voters)
+    reserves, moved, _ = R._panels.orchestrator_substitutions(
+        R._panels.reserve_seats(roster, "tiebreak"), roster, model,
+        authors | orch | voters, seated=seats)
+    excluded += moved
+    seats += [r for r in reserves if r["name"] != seats[0]["name"]]
+    for member in seats:
         reserve = member is not primary
         if reserve:
             member, = R._lor.resolve_lor_substitutions(
                 [member], roster, excluded_check=lambda r:
                 r["name"] == primary["name"] or None in voters
-                or R._panels.seat_identity(r) in authors | voters | {None}
+                or R._panels.seat_identity(r) in authors | orch | voters | {None}
                 or not maker or maker == R._panels.panel_makers([r]))
-        kept, rejected = R.exclude_authors([member], authors)
+        kept, rejected = R.exclude_authors([member], authors, orch)
         if rejected:
             excluded += rejected
         elif None in voters or R._panels.seat_identity(member) in voters:
@@ -722,14 +764,15 @@ def tiebreak(args, session, inputs):
         else:
             if excluded:
                 record["tiebreak_selection"] = R._panels.panel_selection(
-                    "tiebreak", excluded, kept, kept)
+                    "tiebreak", R._panels.settle_swaps(excluded, kept), kept, kept)
                 session["tiebreak_selection"] = record["tiebreak_selection"]
                 save_session(args.name, session)
             break
     else:
         details = "; ".join(
             f"{r['model']} authored the disputed work and cannot judge itself"
-            if r["reason"] == "authored this change" else r["reason"] for r in excluded)
+            if r["reason"] == "authored this change" else r["reason"]
+            for r in R._panels.settle_swaps(excluded, []))
         return finish_decision(args, session, record, "OWNER", "tie-break refused: " + details)
     prompt = (
         'Rule on this split. Return {"status":"RULING", "adopts":"member name", '
@@ -885,6 +928,8 @@ def main():
     s.set_defaults(fn=cmd_show)
 
     args = ap.parse_args()
+    if args.fn is not cmd_show:  # offline: show never looks up the orchestrator
+        orchestrator(args)
     sys.exit(args.fn(args))
 
 
