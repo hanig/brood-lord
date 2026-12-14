@@ -711,5 +711,264 @@ class ContinueCommandTests(unittest.TestCase):
         self.assertNotIn("CARRY FORWARD", fake.launches[0][-1])
 
 
+
+EDGE = {"unit": "old", "attempt": "a1"}
+
+
+class ScopedContinuationTests(unittest.TestCase):
+    """write_scopes continuations: ratified `continues` edge plus live guard.
+
+    Borrows ContinueCommandTests' fixture helpers (below) without rerunning
+    its tests.
+    """
+
+    def setUp(self):
+        ContinueCommandTests.setUp(self)
+        sys.path.insert(0, str(SWARM.parent))
+        self.unit["write_scopes"] = ["src"]
+        self.intent["launch_host"] = os.uname().nodename
+        self.us.update(state="READY_FOR_PR", attempts=[str(self.attempt)],
+                       job_id="fixture-agent", gpu_hours=0, attempt_launch_facts={"a1": {
+                           "unit_id": "old", "attempt_id": "a1", "repo": str(self.repo),
+                           "base_commit": self.base, "base_tree": self.intent["base_tree"],
+                           "execution_workspace": str(self.repo),
+                           "workspace_identity": {"realpath": str(self.repo)},
+                           "branch": "swarm-a1", "clean_at_launch": True,
+                           "repository_remote": str(self.origin)}})
+        self.save()
+
+    def advance(self, plan):
+        import swarm as S
+        import swarm_state as SS
+        state_dir = str(self.state_dir)
+        self.assertTrue(SS.acquire_lease(state_dir)[0])
+        self.addCleanup(SS.release_lease, state_dir)
+        state, calls = SS.load_state(state_dir), []
+
+        def submit(u, *_args, **_kwargs):
+            calls.append(u["id"])
+            return "engine-" + u["id"], None
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(S, "_submit", side_effect=submit):
+            report, _, _ = S.advance(plan, state, state_dir, str(self.tmp / "runs"),
+                                     False, accept_plan_change=True)
+        return state, calls, "\n".join(report)
+
+    def test_seeded_and_fresh_write_validate_and_dispatch_before_old_is_done(self):
+        import swarm_code_launch as SCL
+        for mode in ((), ("--fresh",)):
+            with self.subTest(mode=mode):
+                self.plan["units"] = [self.unit]
+                self.state["units"] = {"old": self.us}
+                self.dependents()
+                self.mapped_draft()
+                # A same-scope dependent left on OLD stays unordered with NEW.
+                self.assert_refusal("--repoint-dependents", *mode)
+                flags = ("--repoint-dependents", "--tickets", str(self.draft_file), *mode)
+                preview = self.result_unit(self.continuation(*flags))
+                self.assertEqual(preview["continues"], EDGE)
+                self.assertEqual("seed" in preview, not mode)
+                self.assertEqual(self.result_unit(self.continuation("--write", *flags)), preview)
+                before = self.published()
+                self.assertEqual(self.result_unit(self.continuation("--write", *flags)), preview)
+                self.assertEqual(self.published(), before)
+                result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                plan = self.plan_now()
+                self.assertEqual([u.get("needs") for u in plan["units"][1:3]],
+                                 [["new"], ["new", "d1"]])
+                state, calls, report = self.advance(plan)
+                self.assertEqual(calls, ["new"], report)
+                self.assertEqual(state["units"]["old"]["state"], "READY_FOR_PR")
+                self.assertEqual(state["units"]["new"]["state"], "SUBMITTED")
+                error, anchor = SCL._capture_code_launch(
+                    self.tmp / ("n" + str(len(mode))), preview,
+                    dispatch_source=dict(self.intent, target_commit=self.base))
+                self.assertIsNone(error)
+                self.assertEqual(anchor["intent"]["continues"], EDGE)
+
+    def test_live_predecessor_refuses_creation_without_mutation(self):
+        for change in ({"state": "RUNNING"}, {"state": "FAILED"},
+                       {"attempt_produced_heads": {}}, {"bind_pending": True}):
+            for mode in ((), ("--fresh",)):
+                with self.subTest(change=change, mode=mode):
+                    self.state["units"]["old"] = dict(self.us, **change)
+                    self.save()
+                    self.assert_refusal("predecessor 'old'", *mode)
+
+    def units(self, **extra):
+        base = {"kind": "code", "repo": "/r", "target_branch": "main",
+                "write_scopes": ["src"], "outputs": ["e"]}
+        units = {"old": dict(base, id="old"),
+                 "new": dict(base, id="new", continues=dict(EDGE))}
+        for uid, fields in extra.items():
+            units[uid] = dict(base, id=uid, **fields)
+        return units
+
+    def test_static_ordering_table(self):
+        import swarm as S
+        last = {"continues": {"unit": "new", "attempt": "b1"}}
+        ok = [{}, {"last": last, "d": {"needs": ["last"]}},
+              {"x": {"write_scopes": ["other"]}},
+              {"y": {"write_scopes": ["src/a"], "needs": ["new"]}}]
+        refused = [
+            ({"new": {}}, "overlap"),
+            ({"x": {}}, "overlap"),
+            ({"d": {"needs": ["old"]}}, "--repoint-dependents"),
+            ({"sib": {"continues": dict(EDGE)}}, "linear"),
+            ({"old": {"continues": {"unit": "new", "attempt": "n1"}}}, "cycle"),
+            ({"old": {"needs": ["new"]}}, "cycle"),
+            ({"new": {"continues": EDGE, "write_scopes": ["src/a"]}}, "write_scopes"),
+            ({"new": {"continues": EDGE, "target_branch": "dev"}}, "target_branch"),
+            ({"new": {"continues": EDGE, "repo": "/other"}}, "repo"),
+            ({"new": {"continues": {"unit": "old"}}}, "exactly unit and attempt"),
+            ({"new": {"continues": {"unit": "old", "attempt": "../a1"}}}, "attempt id"),
+            ({"new": {"continues": EDGE, "write_scopes": []}}, "non-empty write_scopes"),
+            ({"new": {"continues": EDGE, "kind": "slurm"}}, "kind=code"),
+            ({"new": {"continues": {"unit": "gone", "attempt": "a1"}}}, "not in the plan"),
+        ]
+        for extra in ok:
+            with self.subTest(ok=extra):
+                units = list(self.units(**extra).values())
+                S.SV._validate_unit_fields(units)
+                S.SV._validate_ids_and_dag(units)
+        for extra, message in refused:
+            with self.subTest(refused=extra):
+                units = list(self.units(**extra).values())
+                with self.assertRaisesRegex(S.PlanError, message):
+                    S.SV._validate_unit_fields(units)
+                    S.SV._validate_ids_and_dag(units)
+
+    def guard_state(self):
+        return {"units": {"old": copy.deepcopy(self.us), "new": {
+            "state": None, "attempt_dir": None, "attempts": [], "gpu_hours": 0}}}
+
+    def test_live_guard_table(self):
+        import swarm_continues as SCN
+        units = self.units()
+        units["old"] = self.unit
+        cases = [
+            (lambda s: None, None),
+            (lambda s: s["units"]["old"].update(state="DONE"), None),
+            (lambda s: s["units"]["old"].update(state="SUPERSEDED"), None),
+            (lambda s: s["units"].pop("old"), "no coordinator state"),
+            (lambda s: s["units"]["old"].update(attempt_dir=None, state=None), "pins"),
+            (lambda s: s["units"]["old"].update(attempt_dir=str(self.tmp / "a2")), "pins"),
+            (lambda s: s["units"]["old"].update(state="RUNNING"), "RUNNING"),
+            (lambda s: s["units"]["old"].update(state="FAILED"), "FAILED"),
+            (lambda s: s["units"]["old"].update(attempt_launch_intents={}), "launch intent"),
+            (lambda s: s["units"]["old"].update(attempt_produced_heads={}), "judged head"),
+            (lambda s: s["units"]["old"].update(launch_recovery_problem="x"), "unresolved"),
+            (lambda s: s["units"]["old"].update(host_judgment="UNJUDGEABLE_HERE"), "unresolved"),
+            (lambda s: s["units"]["old"].update(attempt_provider_stops={
+                "a1": {"phase": "retained"}}), "unresolved"),
+            (lambda s: s["units"]["old"].update(state="SUPERSEDED", terminal_decision={
+                "retains_live_resources": True}), "unresolved"),
+            (lambda s: s["units"]["new"].update(
+                attempt_dir=str(self.tmp / "n1"), attempt_launch_intents={"n1": {}}),
+             "was launched with continuation None"),
+        ]
+        for mutate, message in cases:
+            state = self.guard_state()
+            mutate(state)
+            with self.subTest(message=message):
+                problem = SCN.launch_problem(units, state, "new")
+                if message is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIn(message, problem)
+        # Multi-hop: a stale ancestor two hops up still refuses the tail.
+        units["last"] = dict(units["new"], id="last",
+                             continues={"unit": "new", "attempt": "n1"})
+        state = self.guard_state()
+        state["units"]["new"] = dict(copy.deepcopy(self.us), attempt_dir=str(self.tmp / "n1"),
+                                     attempt_launch_intents={"n1": dict(
+                                         self.intent, unit_id="new", attempt_id="n1",
+                                         continues=EDGE)},
+                                     attempt_produced_heads={"n1": self.head})
+        self.assertIsNone(SCN.launch_problem(units, state, "last"))
+        state["units"]["old"]["state"] = "RUNNING"
+        self.assertIn("'old'", SCN.launch_problem(units, state, "last"))
+        # Reverse direction: a continued unit is never relaunched.
+        self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
+        self.assertIn("continued by 'last'", SCN.launch_problem(units, state, "new"))
+
+    def test_no_launch_path_submits_while_guard_refuses(self):
+        import swarm_advance as SADV
+        import swarm_state as SS
+        import unit as U
+        units = self.units()
+        units["old"], units["new"]["provider_resume"] = self.unit, {"max": 1}
+        units["new"]["continuation"] = {"max": 1}
+        attempt = str(self.tmp / "runs/new/n1")
+
+        def running(state):
+            state["units"]["new"].update(
+                state="ALLOCATED", attempt_dir=attempt, attempts=[attempt], job_id=None,
+                incomplete_since=0, attempt_launch_intents={"n1": dict(
+                    self.intent, unit_id="new", attempt_id="n1", continues=EDGE)})
+
+        def dispatch(state, calls, report):
+            SADV._dispatch_ready_units(
+                {}, units, state, str(self.state_dir), str(self.tmp / "runs"), True,
+                None, None, {}, None, report,
+                lambda u, *a, **k: (calls.append(u["id"]) or "engine-x", None))
+
+        def recover(state, calls, report):
+            running(state)
+            with mock.patch.object(SADV.SW, "reconcile_orphan", return_value=(None, "gone")), \
+                    mock.patch.object(SADV.SP, "_git", return_value=(0, "", "")):
+                SADV._recover_unbound_attempts(
+                    units, state, str(self.state_dir), False, {}, None, report,
+                    lambda u, *a, **k: (calls.append(u["id"]) or "engine-x", None))
+
+        def resume(state, calls, report):
+            running(state)
+            with mock.patch.object(SADV.SPRS, "maybe_resume",
+                                   side_effect=lambda *a: calls.append("new") or True):
+                SADV._handle_post_check_deadline_and_resume(
+                    "new", units["new"], state["units"]["new"], state, str(self.state_dir),
+                    SADV.FAILED, None, "FAILED", "RUNNING", False, (), report, units=units)
+
+        def nudge(state, calls, report):
+            running(state)
+            with mock.patch.object(SADV.SE, "_receipt_reason",
+                                   return_value=U.REASON_NO_OUTPUTS):
+                SADV._settle_incomplete_attempt(
+                    "new", units["new"], state["units"]["new"], state, str(self.state_dir),
+                    SADV.INCOMPLETE, None, 0, lambda *a: calls.append("new") or True,
+                    report, units=units)
+
+        live = lambda s: s["units"]["old"].update(state="RUNNING")
+        reset = lambda s: s["units"]["old"].update(state=None, attempt_dir=None)
+        with mock.patch.object(SS, "save_state"), \
+                mock.patch.object(SADV.SP, "_dispatch_target_for_advance",
+                                  return_value=({}, None)), \
+                mock.patch.object(SADV.SP, "_dispatch_source_identity",
+                                  return_value=({}, None)):
+            for path in (dispatch, recover, resume, nudge):
+                for mutate, expected in ((lambda s: None, ["new"]), (live, []), (reset, [])):
+                    with self.subTest(path=path.__name__, expected=expected):
+                        state, calls, report = self.guard_state(), [], []
+                        mutate(state)
+                        path(state, calls, report)
+                        self.assertEqual(calls, expected, report)
+            # A reset predecessor is suppressed in the reverse direction too.
+            state, calls, report = self.guard_state(), [], []
+            reset(state)
+            state["units"]["new"]["state"] = "READY_FOR_PR"
+            state["units"]["new"]["attempt_dir"] = attempt
+            dispatch(state, calls, report)
+            self.assertEqual(calls, [], report)
+            self.assertIn("continued by 'new'", "\n".join(report))
+
+
+
+for _name in ("git", "commit", "save", "run_cli", "continuation", "result_unit",
+              "snapshot", "assert_refusal", "plan_now", "mapped_draft",
+              "dependents", "published"):
+    setattr(ScopedContinuationTests, _name, ContinueCommandTests.__dict__[_name])
+
+
 if __name__ == "__main__":
     unittest.main()

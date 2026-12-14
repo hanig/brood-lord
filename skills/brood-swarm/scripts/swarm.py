@@ -1019,7 +1019,7 @@ def advance(plan, state, state_dir, root, dry_run, max_new=None,
         if SADV._handle_post_check_deadline_and_resume(
                 uid, u, us, state, state_dir, rc, protocol_problem,
                 checked_state, previous, dry_run, WORKTREE_CLEANUP_STATES,
-                report):
+                report, units=units):
             continue
 
         SADV._apply_convergence_gate(
@@ -1029,7 +1029,7 @@ def advance(plan, state, state_dir, root, dry_run, max_new=None,
 
         if SADV._settle_incomplete_attempt(
                 uid, u, us, state, state_dir, rc, protocol_problem,
-                SETTLE_S, maybe_continue, report):
+                SETTLE_S, maybe_continue, report, units=units):
             continue
         SADV._apply_retry_and_teardown(
             uid, u, us, state, state_dir, attempt, rc, previous,
@@ -2397,6 +2397,13 @@ SCHEMA_FIELDS = [
      "skipping empty commits. No whole-file checkout. The coordinator does "
      "not replay commits; judging, closure and scope-check are unchanged. "
      "Relative evidence paths use the source repository directory"),
+    ("continues", "code", "optional",
+     '{"unit": OLD, "attempt": ID}, written by `continue` when OLD declares '
+     "write_scopes. Orders this unit's writes after OLD's pinned attempt "
+     "without needing OLD DONE: same repo, target and write_scopes, linear "
+     "chains only. Dispatch, retry, recovery and resume refuse unless that "
+     "attempt is still OLD's latest, judged, quiescent READY_FOR_PR, DONE "
+     "or SUPERSEDED; OLD is never relaunched"),
     ("mode", "code", "required",
      "no default on purpose. Absent or empty means default permissions, so "
      "the agent stalls at its first write"),

@@ -151,6 +151,10 @@ def _capture_code_launch(unit_dir, u, dispatch_source=None, unit_state=None,
         intent.update(_frozen_agent_fields(agent))
     if seed is not None:
         intent["seed"] = dict(seed)
+    if "continues" in u:
+        # The edge this attempt was admitted under; resume and recovery of
+        # this attempt require the plan to still declare exactly this edge.
+        intent["continues"] = dict(u["continues"])
     return None, {"base": head, "intent": intent}
 
 
