@@ -214,12 +214,12 @@ def shared_pair(modules, shared, root=None, exclude=()):
         return None
     delegate, guard = shared
     host = guard.split(".")[0]
-    if (delegate not in modules or host not in modules or delegate == host
-            or any(t == guard or t.startswith(delegate + ".") for t in exclude)):
+    if delegate not in modules or host not in modules or delegate == host:
         return None
     delegated = list_tests(delegate, root=root)
     hosted = list_tests(host, root=root)
-    if not delegated or not hosted or guard not in hosted:
+    if (not delegated or not hosted or guard not in hosted
+            or guard in exclude or any(t in exclude for t in delegated)):
         return None
     return delegate, guard, delegated, hosted
 
@@ -304,7 +304,8 @@ def run_module(module, timeout=None, root=None, python=sys.executable, ids=None,
         status = "%s; ran %d tests, expected %d" % (status or "no unittest summary",
                                                      ran, expected)
     return {"label": label or module, "module": module, "ok": ok, "code": code,
-            "modules": sorted({i.split(".")[0] for i in ids or [module]}),
+            "modules": [module] if expected is None else sorted(
+                {i.split(".")[0] for i in ids or [module]}),
             "ran": ran,
             "skipped": skipped, "status": status or "no unittest summary",
             "seconds": round(time.monotonic() - started, 1), "output": output,

@@ -661,6 +661,43 @@ class TestSharedReviewWorker(unittest.TestCase):
         self.assertEqual(bodies, ["guard", "host_b", "host_c", "parent"], out)
         self.assertIn("[--fast: 1 slow tests not run]", out)
 
+    def test_fast_stale_delegate_id_keeps_sharing_but_a_real_one_does_not(self):
+        code, out, launches, bodies = self.go(
+            ["--fast"], slow={"test_deleg.RemovedCase.test_old": 9.0})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(launches, ["launch"], out)
+        self.assertEqual(bodies, self.ALL, out)
+        self.assertIn("test_deleg+guard", out)
+        code, out, launches, bodies = self.go(
+            ["--fast"], slow={"test_deleg.Delegated.runTest": 9.0})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("+guard", out)
+        self.assertEqual(bodies, ["guard", "host_a", "host_b", "host_c"], out)
+
+    def test_split_failure_names_the_selected_module_not_an_imported_case(self):
+        write_tree(self.root / "tests", {
+            "helper_cases.py": '''
+                import unittest
+                class Cases(unittest.TestCase):
+                    def test_fail(self):
+                        self.fail("imported boom")
+                    def test_ok(self):
+                        pass
+            ''',
+            "test_imports.py": "from helper_cases import Cases\n"})
+        code, out, _launches, _bodies = self.go(["test_imports"],
+                                                split={"test_imports": 2})
+        self.assertEqual(code, 1, out)
+        self.assertIn("imported boom", out)
+        self.assertIn("FAILED (1 modules: test_imports)", out)
+
+    def test_an_expected_zero_count_never_passes_an_empty_run(self):
+        (self.root / "MODE").write_text("empty")
+        result = RT.run_module("test_deleg", root=self.root, ids=list(SHARED_IDS),
+                               label="test_deleg+guard", expected=0)
+        self.assertFalse(result["ok"], result["output"])
+        self.assertEqual(result["modules"], ["test_deleg", "test_host"])
+
     def test_real_pair_names_existing_modules_and_guard(self):
         delegate, guard = RT.SHARED
         self.assertIn(delegate, RT.discover_modules())
