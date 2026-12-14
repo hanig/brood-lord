@@ -491,10 +491,9 @@ def _admit_code_closure(uid, u, us, state, state_dir, report):
             report.append(f"{uid}: READY_FOR_PR. {refusal}")
 
 
-def _resume_refused(units, uid, u, state, report):
-    """Continuation launch guard before an in-attempt resume; no units fails closed."""
-    problem = SCN.launch_problem(
-        units if units is not None else {uid: u}, state, uid)
+def _resume_refused(units, uid, state, report):
+    """Continuation launch guard before an in-attempt resume (all plan units)."""
+    problem = SCN.launch_problem(units, state, uid)
     if problem:
         report.append(f"{uid}: REFUSING resume -- {problem}")
     return bool(problem)
@@ -502,7 +501,7 @@ def _resume_refused(units, uid, u, state, report):
 
 def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
                                protocol_problem, settle_s, continue_fn, report,
-                               units=None):
+                               *, units):
     """Manage continuation liveness, accounting outage, and INCOMPLETE settle window.
 
     Returns True when a continuation was sent and the caller should skip further
@@ -544,7 +543,7 @@ def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
                 waited = int(time.time() - float(first))
                 reason = SE._receipt_reason(state, uid, us["attempt_dir"])
                 if (reason == U.REASON_NO_OUTPUTS
-                        and not _resume_refused(units, uid, u, state, report)
+                        and not _resume_refused(units, uid, state, report)
                         and continue_fn(state_dir, uid, u, us, report,
                                         state)):
                     SS.save_state(state_dir, state)
@@ -592,7 +591,7 @@ def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
 
 def _handle_post_check_deadline_and_resume(
         uid, u, us, state, state_dir, rc, protocol_problem, checked_state,
-        previous, dry_run, worktree_cleanup_states, report, units=None):
+        previous, dry_run, worktree_cleanup_states, report, *, units):
     """Apply provider resume, post-check deadline escalation, and checked state.
 
     Returns True when unit handling should stop for this pass (resumed or
@@ -603,7 +602,7 @@ def _handle_post_check_deadline_and_resume(
             and previous not in worktree_cleanup_states
             and not protocol_problem
             and rc == FAILED
-            and not _resume_refused(units, uid, u, state, report)
+            and not _resume_refused(units, uid, state, report)
             and SPRS.maybe_resume(state_dir, uid, u, us, report, state)):
         return True
 

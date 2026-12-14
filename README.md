@@ -363,7 +363,15 @@ When OLD declares `write_scopes`, both modes add `continues: {"unit": OLD,
 without `needs`. Creation and every launch refuse unless each pinned ancestor
 attempt is latest, judged, in the plan's repo, launched with its current edge
 and quiescent (`READY_FOR_PR`, `DONE`, `SUPERSEDED`); a continued unit is never
-relaunched, and an attempted edge cannot be dropped or re-pointed.
+relaunched, and an attempted edge cannot be dropped or re-pointed. Recorded
+launch pins, not the current plan, decide this: a later plan edit cannot
+release a continued unit or let another successor take an unresolved one's
+place. `validate` compares `repo`, `execution_workspace` and `target_branch`
+exactly as spelled, so a continuation copies them (`write_scopes` may be
+reordered); launch then resolves the pinned repo, so subpath aliases of the
+same checkout match. Recovery from a refusal: re-point or remove only a
+never-attempted edge; once attempted, restore the recorded binding, let the
+live work resolve, or use `abandon`/`supersede`, never edit pins.
 
 `converge.py check` answers whether a training run converged or merely
 stopped; a unit that spent its budget without meeting its criterion becomes

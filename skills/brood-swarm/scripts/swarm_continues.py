@@ -15,8 +15,13 @@ import worktree as W
 from swarm_types import PlanError
 
 QUIESCENT = ("READY_FOR_PR", "DONE", "SUPERSEDED")
-RECOVERY = ("For recovery, ratify a plan change that removes or re-points "
-            "the continuation, or abandon the successor.")
+RESOLVED = ("DONE", "SUPERSEDED", "ABANDONED", "FAILED", "FAILED_EVIDENCE")
+UNATTEMPTED = ("For recovery, ratify a plan change that removes or re-points "
+               "the never-attempted continuation, or abandon the successor.")
+ATTEMPTED = ("The continuation has launched: restore its recorded continues "
+             "binding in the plan, let its live work resolve, or use the "
+             "operator process (swarm.py abandon or supersede); never edit "
+             "recorded pins.")
 
 
 def declared_continues(u):
@@ -60,9 +65,14 @@ def continuation_edges(by_id):
         old = by_id[pred]
         for field in ("kind", "repo", "execution_workspace", "target_branch",
                       "write_scopes"):
-            if old.get(field) != u.get(field):
+            a, b = old.get(field), u.get(field)
+            if field == "write_scopes" and isinstance(a, list) and isinstance(b, list):
+                # The same roots in any order; spellings and repeats still count.
+                a, b = sorted(a, key=repr), sorted(b, key=repr)
+            if a != b:
                 raise PlanError(prefix + f" but declares a different {field}; "
-                                "a continuation must be the same code line")
+                                "a continuation must copy the predecessor's "
+                                "declaration spelling exactly")
         if pred in successor:
             raise PlanError(f"units {successor[pred]!r} and {uid!r} both "
                             f"continue {pred!r}; chains must be linear")
@@ -114,43 +124,75 @@ def ancestor_problem(state, pred, pu, attempt):
     return None
 
 
+def _recorded_pins(state):
+    """(unit, pin) for every recorded launch intent carrying an edge; an
+    unreadable pin is (unit, None). Recorded pins outlive plan edits."""
+    out = []
+    for sid, sus in (state.get("units") or {}).items():
+        intents = sus.get("attempt_launch_intents") if isinstance(sus, dict) else None
+        if intents is not None and not isinstance(intents, dict):
+            out.append((sid, None))
+            continue
+        for intent in (intents or {}).values():
+            if not isinstance(intent, dict) or "continues" not in intent:
+                continue
+            pin = intent["continues"]
+            ok = isinstance(pin, dict) and isinstance(pin.get("unit"), str)
+            out.append((sid, pin["unit"] if ok else None))
+    return out
+
+
 def launch_problem(units, state, uid):
     """Why no work may be submitted for `uid` now (units: id -> unit)."""
     u = units.get(uid) or {}
-    # Only scoped code units can be continued; others skip the O(n) scan.
-    heirs = sorted(x for x, v in units.items()
-                   if (_edge(v) or {}).get("unit") == uid
-                   ) if u.get("kind") == "code" and u.get("write_scopes") else []
+    sus = state.get("units") or {}
+    pins = _recorded_pins(state)
+    pinned = sorted({s for s, p in pins if s != uid and p in (uid, None)})
+    heirs = sorted({x for x, v in units.items()
+                    if (_edge(v) or {}).get("unit") == uid} | set(pinned))
     if heirs:
         return (f"{uid!r} is continued by {', '.join(map(repr, heirs))}; a "
-                f"continued predecessor is never relaunched. " + RECOVERY)
+                f"continued predecessor is never relaunched. "
+                + (ATTEMPTED if pinned else UNATTEMPTED))
     edge = _edge(u)
-    us = (state.get("units") or {}).get(uid) or {}
+    us = sus.get(uid) or {}
     attempt_dir = us.get("attempt_dir")
     intents = us.get("attempt_launch_intents") or {}
     # Every recorded attempt, even after a retry cleared attempt_dir: an
     # attempted edge cannot be dropped or re-pointed by a later ratification.
-    pins = [(a, i.get("continues") if isinstance(i, dict) else None)
-            for a, i in intents.items()]
+    own = [(a, i.get("continues") if isinstance(i, dict) else None)
+           for a, i in intents.items()]
     if attempt_dir and Path(attempt_dir).name not in intents:
-        pins.append((Path(attempt_dir).name, None))
-    for attempt, pinned in pins:
-        if pinned != u.get("continues"):
+        own.append((Path(attempt_dir).name, None))
+    for attempt, pin in own:
+        if pin != u.get("continues"):
             return (f"{uid!r} attempt {attempt!r} was launched "
-                    f"with continuation {pinned!r}, but the plan now declares "
-                    f"{u.get('continues')!r}. " + RECOVERY)
+                    f"with continuation {pin!r}, but the plan now declares "
+                    f"{u.get('continues')!r}. " + ATTEMPTED)
     if edge is None:
         return None
+    recovery = ATTEMPTED if own else UNATTEMPTED
+    # A recorded successor of the same predecessor keeps its place until
+    # its work resolves, whatever the plan now says.
+    rivals = sorted({s for s, p in pins if s != uid and p == edge.get("unit")
+                     and (not isinstance(sus.get(s), dict)
+                          or sus[s].get("state") not in RESOLVED
+                          or SS._occupies_live_resources(units.get(s) or {}, sus[s])
+                          or SPS.retained(sus[s], sus[s].get("attempt_dir")))})
+    if rivals:
+        return (f"{uid!r} cannot continue {edge.get('unit')!r}: recorded "
+                f"successor {', '.join(map(repr, rivals))} is unresolved. "
+                + recovery)
     seen = {uid}
     while edge is not None:
         pred = edge.get("unit")
         if pred in seen:
-            return f"continuation cycle through {pred!r}. " + RECOVERY
+            return f"continuation cycle through {pred!r}. " + recovery
         seen.add(pred)
         problem = ancestor_problem(state, pred, units.get(pred),
                                    edge.get("attempt"))
         if problem:
             return (f"{uid!r} continuation is not admissible: {problem}. "
-                    + RECOVERY)
+                    + recovery)
         edge = _edge(units.get(pred))
     return None

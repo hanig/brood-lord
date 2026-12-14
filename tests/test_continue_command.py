@@ -792,6 +792,9 @@ class ScopedContinuationTests(unittest.TestCase):
                 ({"old": {"continues": {"unit": "new", "attempt": "n1"}}}, "cycle"),
                 ({"old": {"needs": ["new"]}}, "cycle"),
                 ({"new": edge(write_scopes=["src/a"])}, "different write_scopes"),
+                ({"old": {"write_scopes": ["src", "d"]}, "new": edge(write_scopes=["d", "src"])},
+                 None), ({"new": edge(write_scopes=["src", "src"])}, "different write_scopes"),
+                ({"new": edge(repo=str(self.repo) + "/")}, "declaration spelling exactly"),
                 ({"new": edge(target_branch="dev")}, "different target_branch"),
                 ({"new": edge(repo="/other")}, "different repo"),
                 ({"new": {"continues": {"unit": "old"}}}, "exactly unit and attempt"),
@@ -837,6 +840,7 @@ class ScopedContinuationTests(unittest.TestCase):
                 problem = self.guard(**old)[0]
                 self.assertTrue(problem is None if message is None else message in (problem or ""),
                                 problem)
+                self.assertNotIn("restore its recorded", problem or "")  # new never launched
         (self.repo / "src").mkdir()  # a subpath resolves to the same repository
         self.assertIsNone(SCN.launch_problem(dict(self.units(), old=dict(
             self.unit, repo=str(self.repo / "src"))), self.guard()[1], "new"))
@@ -860,14 +864,28 @@ class ScopedContinuationTests(unittest.TestCase):
         del units["last"], units["new"]["continues"]  # ratified edit drops the edge
         self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
         state["units"]["new"]["attempt_dir"] = None  # a retry cleared it; the pin stays
-        self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
+        self.assertIn("restore its recorded", SCN.launch_problem(units, state, "new"))
+        # The recorded pin, not the plan, keeps OLD suppressed and NEW's place.
+        state["units"]["old"]["state"] = "READY_FOR_PR"
+        units["nxt"] = dict(units["old"], id="nxt", continues=dict(EDGE))
+        for edit in ({"needs": ["old"]}, None):
+            units.pop("new") if edit is None else units["new"].update(edit)
+            for run_state in ("RUNNING", "ABANDONED"):
+                state["units"]["new"]["state"] = run_state
+                with self.subTest(edit=edit, new=run_state):
+                    self.assertRegex(SCN.launch_problem(units, state, "old"),
+                                     "continued by 'new', 'nxt'.*restore its recorded")
+                    self.assertEqual("recorded successor 'new'" in (
+                        SCN.launch_problem(units, state, "nxt") or ""), run_state == "RUNNING")
+        state["units"]["new"]["attempt_launch_intents"]["n1"]["continues"] = "?"
+        self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
 
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV
         import unit as U
         units = dict(self.units(), old=dict(self.unit))
         for x in ("old", "new"):
-            units[x].update(provider_resume={"max": 1}, continuation={"max": 1})
+            units[x].update(provider_resume={"max": 1}, continuation={"max": 1}, max_attempts=2)
         attempt, d = str(self.tmp / "runs/new/n1"), str(self.state_dir)
         fake = lambda u, *a, **k: (self.calls.append(u["id"]) or "engine-x", None)
         paths = {
@@ -880,7 +898,14 @@ class ScopedContinuationTests(unittest.TestCase):
                 "RUNNING", False, (), r, units=units),
             "nudge": lambda st, r, x="new": SADV._settle_incomplete_attempt(
                 x, units[x], st["units"][x], st, d, SADV.INCOMPLETE, None, 0,
-                lambda *a: self.calls.append(x), r, units=units)}
+                lambda *a: self.calls.append(x), r, units=units),
+            # A retry only clears attempt_dir; the guarded dispatch resubmits.
+            "retry": lambda st, r, x="new": (SADV._apply_retry_and_teardown(
+                x, units[x], st["units"][x], st, d, st["units"][x]["attempt_dir"],
+                "PREEMPTED", "ALLOCATED", None, None, False, ("PREEMPTED",), 1, (),
+                None, r), paths["dispatch"](st, r))}
+        with self.assertRaises(TypeError):  # every resume caller passes the plan units
+            SADV._settle_incomplete_attempt("new", {}, {}, {}, d, 0, None, 0, None, [])
         with mock.patch.object(SADV.SS, "save_state"), \
                 mock.patch.object(SADV.SW, "reconcile_orphan", return_value=(None, "gone")), \
                 mock.patch.object(SADV.SP, "_git", side_effect=lambda r, *a, _git=SADV.SP._git,
@@ -903,18 +928,29 @@ class ScopedContinuationTests(unittest.TestCase):
                         self.calls, report = [], []
                         run(state, report)
                         self.assertEqual(self.calls, expected, report)
-                # Reverse direction: a continued predecessor is never relaunched.
-                with self.subTest(path=name, reverse=True):
-                    _, state = self.guard(state=None, attempt_dir=None)
-                    state["units"]["new"].update(state="READY_FOR_PR", attempt_dir=attempt)
-                    if name != "dispatch":
-                        state["units"]["old"].update(state="ALLOCATED", incomplete_since=0,
-                                                     job_id=None, attempt_dir=str(self.attempt))
-                    self.calls, report = [], []
-                    run(state, report) if name in ("dispatch", "recover") else run(
-                        state, report, "old")
-                    self.assertEqual(self.calls, [])
-                    self.assertIn("continued by 'new'", "\n".join(report))
+                # Reverse direction: a continued predecessor is never relaunched,
+                # even once a ratified edit replaced a RUNNING successor's edge.
+                for edited in (False, True):
+                    with self.subTest(path=name, reverse=True, edited=edited):
+                        _, state = self.guard(state=None, attempt_dir=None)
+                        state["units"]["new"].update(state="READY_FOR_PR", attempt_dir=attempt)
+                        if edited:
+                            units["new"] = dict(units["new"], needs=["old"])
+                            del units["new"]["continues"]
+                            state["units"]["new"].update(state="RUNNING", attempt_launch_intents={
+                                "n1": dict(self.intent, unit_id="new", attempt_id="n1",
+                                           continues=EDGE)})
+                        if name != "dispatch":
+                            state["units"]["old"].update(
+                                state="ALLOCATED", incomplete_since=0, job_id=None,
+                                attempt_dir=str(self.attempt))
+                        self.calls, report = [], []
+                        run(state, report) if name in ("dispatch", "recover") else run(
+                            state, report, "old")
+                        units["new"] = dict(units["new"], continues=dict(EDGE))
+                        units["new"].pop("needs", None)
+                        self.assertEqual(self.calls, [])
+                        self.assertIn("continued by 'new'", "\n".join(report))
 
 
 for _name in ("git", "commit", "save", "run_cli", "continuation", "result_unit",
