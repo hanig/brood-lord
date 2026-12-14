@@ -729,7 +729,7 @@ class ScopedContinuationTests(unittest.TestCase):
         self.us.update(state="READY_FOR_PR", attempts=[str(self.attempt)], gpu_hours=0,
                        job_id="fixture-agent", attempt_launch_facts={"a1": facts})
         self.save()
-        base = {"kind": "code", "repo": "/r", "target_branch": "main",
+        base = {"kind": "code", "repo": str(self.repo), "target_branch": "main",
                 "write_scopes": ["src"], "outputs": ["e"]}
         self.units = lambda **extra: {uid: dict(base, id=uid, **f) for uid, f in {
             "old": {}, "new": {"continues": dict(EDGE)}, **extra}.items()}
@@ -805,6 +805,9 @@ class ScopedContinuationTests(unittest.TestCase):
                       else contextlib.nullcontext()):
                     S.SV._validate_unit_fields(units)
                     S.SV._validate_ids_and_dag(units)
+        plain = {"units": [dict(self.units()["old"], repo="repo")]}  # no edge: legacy digest
+        self.assertEqual(S.SPR.plan_digest(plain), "269cac772d69fcf4f9c8db0a2c64abdf"
+                         "3e2914ba7951bd2be9b3ea8922c9c8e4")
 
     def guard(self, **old):
         import swarm_continues as SCN
@@ -821,6 +824,10 @@ class ScopedContinuationTests(unittest.TestCase):
                 ({"state": "RUNNING"}, "RUNNING"),
                 ({"attempt_launch_intents": {}}, "launch intent"),
                 ({"attempt_produced_heads": {}}, "judged head"),
+                ({"attempt_produced_heads": {"a1": "bad"}}, "valid object id"),
+                ({"attempt_launch_intents": {"a1": dict(self.intent, repo="/x")}}, "in repo"),
+                ({"attempt_launch_intents": {"a1": dict(self.intent, continues={
+                    "unit": "root", "attempt": "r1"})}}, "plan now declares None"),
                 ({"launch_recovery_problem": "x"}, "unresolved"),
                 ({"host_judgment": "UNJUDGEABLE_HERE"}, "unresolved"),
                 ({"attempt_provider_stops": {"a1": {"phase": "retained"}}}, "unresolved"),
@@ -828,13 +835,20 @@ class ScopedContinuationTests(unittest.TestCase):
                     "retains_live_resources": True}}, "unresolved")]:
             with self.subTest(old=old):
                 problem = self.guard(**old)[0]
-                self.assertTrue(problem is None if message is None else message in problem)
+                self.assertTrue(problem is None if message is None else message in (problem or ""),
+                                problem)
+        (self.repo / "src").mkdir()  # a subpath resolves to the same repository
+        self.assertIsNone(SCN.launch_problem(dict(self.units(), old=dict(
+            self.unit, repo=str(self.repo / "src"))), self.guard()[1], "new"))
         units, state = dict(self.units(), old=self.unit), {"units": {}}
         self.assertIn("no coordinator state", SCN.launch_problem(units, state, "new"))
         state = self.guard()[1]
         units["last"] = dict(units["new"], id="last", continues={"unit": "new", "attempt": "n1"})
         state["units"]["new"] = dict(copy.deepcopy(self.us), attempt_dir=str(self.tmp / "n1"),
                                      attempt_produced_heads={"n1": self.head},
+                                     attempt_launch_facts={"n1": dict(
+                                         self.us["attempt_launch_facts"]["a1"],
+                                         unit_id="new", attempt_id="n1")},
                                      attempt_launch_intents={"n1": dict(
                                          self.intent, unit_id="new", attempt_id="n1",
                                          continues=EDGE)})
@@ -845,30 +859,34 @@ class ScopedContinuationTests(unittest.TestCase):
         self.assertIn("'old'", SCN.launch_problem(units, state, "last"))
         del units["last"], units["new"]["continues"]  # ratified edit drops the edge
         self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
+        state["units"]["new"]["attempt_dir"] = None  # a retry cleared it; the pin stays
+        self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
 
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV
         import unit as U
-        units = dict(self.units(), old=self.unit)
-        units["new"].update(provider_resume={"max": 1}, continuation={"max": 1})
-        attempt, u, d = str(self.tmp / "runs/new/n1"), units["new"], str(self.state_dir)
+        units = dict(self.units(), old=dict(self.unit))
+        for x in ("old", "new"):
+            units[x].update(provider_resume={"max": 1}, continuation={"max": 1})
+        attempt, d = str(self.tmp / "runs/new/n1"), str(self.state_dir)
         fake = lambda u, *a, **k: (self.calls.append(u["id"]) or "engine-x", None)
         paths = {
             "dispatch": lambda st, r: SADV._dispatch_ready_units(
                 {}, units, st, d, str(self.tmp / "runs"), True, None, None, {}, None, r, fake),
             "recover": lambda st, r: SADV._recover_unbound_attempts(
                 units, st, d, False, {}, None, r, fake),
-            "resume": lambda st, r: SADV._handle_post_check_deadline_and_resume(
-                "new", u, st["units"]["new"], st, d, SADV.FAILED, None, "FAILED",
+            "resume": lambda st, r, x="new": SADV._handle_post_check_deadline_and_resume(
+                x, units[x], st["units"][x], st, d, SADV.FAILED, None, "FAILED",
                 "RUNNING", False, (), r, units=units),
-            "nudge": lambda st, r: SADV._settle_incomplete_attempt(
-                "new", u, st["units"]["new"], st, d, SADV.INCOMPLETE, None, 0,
-                lambda *a: self.calls.append("new"), r, units=units)}
+            "nudge": lambda st, r, x="new": SADV._settle_incomplete_attempt(
+                x, units[x], st["units"][x], st, d, SADV.INCOMPLETE, None, 0,
+                lambda *a: self.calls.append(x), r, units=units)}
         with mock.patch.object(SADV.SS, "save_state"), \
                 mock.patch.object(SADV.SW, "reconcile_orphan", return_value=(None, "gone")), \
-                mock.patch.object(SADV.SP, "_git", return_value=(0, "", "")), \
+                mock.patch.object(SADV.SP, "_git", side_effect=lambda r, *a, _git=SADV.SP._git,
+                                  **k: (0, "", "") if "show-ref" in a else _git(r, *a, **k)), \
                 mock.patch.object(SADV.SPRS, "maybe_resume",
-                                  side_effect=lambda *a: self.calls.append("new")), \
+                                  side_effect=lambda *a: self.calls.append(a[1])), \
                 mock.patch.object(SADV.SE, "_receipt_reason", return_value=U.REASON_NO_OUTPUTS), \
                 mock.patch.object(SADV.SP, "_dispatch_target_for_advance", return_value=({}, None)), \
                 mock.patch.object(SADV.SP, "_dispatch_source_identity", return_value=({}, None)):
@@ -885,13 +903,18 @@ class ScopedContinuationTests(unittest.TestCase):
                         self.calls, report = [], []
                         run(state, report)
                         self.assertEqual(self.calls, expected, report)
-            # Reverse direction: a reset continued predecessor is not redispatched.
-            _, state = self.guard(state=None, attempt_dir=None)
-            state["units"]["new"].update(state="READY_FOR_PR", attempt_dir=attempt)
-            self.calls, report = [], []
-            paths["dispatch"](state, report)
-            self.assertEqual(self.calls, [])
-            self.assertIn("continued by 'new'", "\n".join(report))
+                # Reverse direction: a continued predecessor is never relaunched.
+                with self.subTest(path=name, reverse=True):
+                    _, state = self.guard(state=None, attempt_dir=None)
+                    state["units"]["new"].update(state="READY_FOR_PR", attempt_dir=attempt)
+                    if name != "dispatch":
+                        state["units"]["old"].update(state="ALLOCATED", incomplete_since=0,
+                                                     job_id=None, attempt_dir=str(self.attempt))
+                    self.calls, report = [], []
+                    run(state, report) if name in ("dispatch", "recover") else run(
+                        state, report, "old")
+                    self.assertEqual(self.calls, [])
+                    self.assertIn("continued by 'new'", "\n".join(report))
 
 
 for _name in ("git", "commit", "save", "run_cli", "continuation", "result_unit",

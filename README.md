@@ -361,8 +361,9 @@ existing DRAFT gets a copied entry without filing tracker issues.
 When OLD declares `write_scopes`, both modes add `continues: {"unit": OLD,
 "attempt": ID}`: linear same-repo/target/scope chains order overlapping writes
 without `needs`. Creation and every launch refuse unless each pinned ancestor
-attempt is latest, judged and quiescent (`READY_FOR_PR`, `DONE`,
-`SUPERSEDED`); a continued unit is never relaunched.
+attempt is latest, judged, in the plan's repo, launched with its current edge
+and quiescent (`READY_FOR_PR`, `DONE`, `SUPERSEDED`); a continued unit is never
+relaunched, and an attempted edge cannot be dropped or re-pointed.
 
 `converge.py check` answers whether a training run converged or merely
 stopped; a unit that spent its budget without meeting its criterion becomes

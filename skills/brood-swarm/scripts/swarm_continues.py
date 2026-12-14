@@ -7,8 +7,11 @@ from pathlib import Path
 
 import swarm_code_launch as SCL
 import swarm_evidence as SE
+import swarm_preflight as SP
 import swarm_provider_stops as SPS
 import swarm_state as SS
+import unit as U
+import worktree as W
 from swarm_types import PlanError
 
 QUIESCENT = ("READY_FOR_PR", "DONE", "SUPERSEDED")
@@ -84,12 +87,25 @@ def ancestor_problem(state, pred, pu, attempt):
         return f"predecessor {pred!r} latest attempt {latest!r} != pins {attempt!r}"
     if us.get("state") not in QUIESCENT:
         return f"predecessor {pred!r} is {us.get('state')!r}, not quiescent"
-    problem = SCL._code_launch_intent_problem(
-        (us.get("attempt_launch_intents") or {}).get(attempt), pu, attempt)
+    intent = (us.get("attempt_launch_intents") or {}).get(attempt)
+    problem = SCL._code_launch_intent_problem(intent, pu, attempt)
     if problem:
         return problem
-    if not SE.trusted_produced_head(state, pred, attempt_dir):
+    if intent.get("continues") != pu.get("continues"):
+        return (f"predecessor {pred!r} was launched with continuation "
+                f"{intent.get('continues')!r}, but the plan now declares "
+                f"{pu.get('continues')!r}")
+    facts = SS.trusted_launch_facts(state, pred, attempt)
+    repo, err = SP._plan_workspace(pu)
+    if err or {intent["repo"], (facts or {}).get("repo", repo)} != {repo}:
+        return (f"predecessor {pred!r} attempt {attempt!r} was launched in "
+                f"repo {intent['repo']!r}, not the plan's {repo or err!r}")
+    head = SE.trusted_produced_head(state, pred, attempt_dir)
+    if not head:
         return f"predecessor {pred!r} attempt {attempt!r} has no judged head"
+    problem = W.validate_pinned_head(U.run, facts, head)
+    if problem:
+        return f"predecessor {pred!r} judged head: {problem}"
     if (SS._occupies_live_resources(pu, us) or SPS.retained(us, attempt_dir)
             or us.get("bind_pending") or us.get("launch_recovery_pending")
             or us.get("launch_recovery_problem")
@@ -100,24 +116,29 @@ def ancestor_problem(state, pred, pu, attempt):
 
 def launch_problem(units, state, uid):
     """Why no work may be submitted for `uid` now (units: id -> unit)."""
-    u = units.get(uid)
+    u = units.get(uid) or {}
+    # Only scoped code units can be continued; others skip the O(n) scan.
     heirs = sorted(x for x, v in units.items()
-                   if (_edge(v) or {}).get("unit") == uid)
+                   if (_edge(v) or {}).get("unit") == uid
+                   ) if u.get("kind") == "code" and u.get("write_scopes") else []
     if heirs:
         return (f"{uid!r} is continued by {', '.join(map(repr, heirs))}; a "
                 f"continued predecessor is never relaunched. " + RECOVERY)
     edge = _edge(u)
     us = (state.get("units") or {}).get(uid) or {}
     attempt_dir = us.get("attempt_dir")
-    if attempt_dir:
-        # Even if the plan dropped the edge: resume only under the pinned one.
-        intent = (us.get("attempt_launch_intents") or {}).get(
-            Path(attempt_dir).name)
-        pinned = intent.get("continues") if isinstance(intent, dict) else None
-        if pinned != (u or {}).get("continues"):
-            return (f"{uid!r} attempt {Path(attempt_dir).name!r} was launched "
+    intents = us.get("attempt_launch_intents") or {}
+    # Every recorded attempt, even after a retry cleared attempt_dir: an
+    # attempted edge cannot be dropped or re-pointed by a later ratification.
+    pins = [(a, i.get("continues") if isinstance(i, dict) else None)
+            for a, i in intents.items()]
+    if attempt_dir and Path(attempt_dir).name not in intents:
+        pins.append((Path(attempt_dir).name, None))
+    for attempt, pinned in pins:
+        if pinned != u.get("continues"):
+            return (f"{uid!r} attempt {attempt!r} was launched "
                     f"with continuation {pinned!r}, but the plan now declares "
-                    f"{(u or {}).get('continues')!r}. " + RECOVERY)
+                    f"{u.get('continues')!r}. " + RECOVERY)
     if edge is None:
         return None
     seen = {uid}
