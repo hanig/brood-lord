@@ -1,9 +1,12 @@
 """Merge/recovery CLI with real coordinator/Git and forge on a replaced PATH."""
 
 import ast
+import contextlib
 from datetime import datetime
+import functools
 import json
 import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +18,7 @@ import unittest
 from unittest import mock
 
 from tests.scheduler_fixture import state_environment
+from tests.watchdog_guard import guarded_main
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/brood-swarm/scripts"
@@ -310,46 +314,67 @@ class TestMergeUnit(unittest.TestCase):
         self.assert_refused(result)
         self.assertEqual(self.calls(), [], result.stdout + result.stderr)
 
-    def test_scope_repository_mismatch_refuses_before_forge(self):
-        self.intercept_scope_binding({"repository": self.remote + "/other"})
-        result = self.invoke()
-        self.assert_refused(result)
-        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
-
-    def test_scope_target_mismatch_refuses_before_forge(self):
-        self.intercept_scope_binding({"target": "other"})
-        result = self.invoke()
-        self.assert_refused(result)
-        self.assertEqual(self.calls(), [], result.stdout + result.stderr)
-
     def assert_binding_refused(self, result):
         self.assert_refused(result)
         self.assertEqual(self.calls(), [], result.stdout + result.stderr)
 
-    def test_scope_attempt_mismatch_refuses_before_forge(self):
-        self.intercept_scope_binding({"attempt": "older"})
-        self.assert_binding_refused(self.invoke())
+    def test_scope_binding_fields_refuse_before_forge(self):
+        # test_000/test_001 keep the CLI route. Here one genuine report from
+        # the real scope transport is replayed, one field changed per case,
+        # through the operator's real main(); any other command is the forge.
+        with mock.patch.object(sys, "path", [str(OPERATOR.parent), *sys.path]):
+            import merge_unit as MU
+        real_run, genuine = MU.run, []
+        epoch = self.state_dir / S.STATE_EPOCH_FILE
+        initial = epoch.read_bytes() if epoch.exists() else None
 
-    def test_scope_unit_mismatch_refuses_before_forge(self):
-        self.intercept_scope_binding({"unit": "other"})
-        self.assert_binding_refused(self.invoke())
+        class ForgeReached(Exception):
+            pass
 
-    def test_scope_head_mismatch_refuses_before_forge(self):
-        self.intercept_scope_binding({"head": "f" * 40})
-        self.assert_binding_refused(self.invoke())
+        def operate(change):
+            def transport(command, allowed=(0,), *, state_dir):
+                if command[:3] != [sys.executable, MU.SWARM, "scope-check"]:
+                    raise ForgeReached(command)
+                if not genuine:
+                    genuine.append(real_run(command, allowed, state_dir=state_dir))
+                report = dict(json.loads(genuine[0].stdout), **change)
+                return subprocess.CompletedProcess(
+                    command, genuine[0].returncode, json.dumps(report), "")
+            # Every case starts from the epoch the genuine report observed.
+            if initial is None:
+                epoch.unlink(missing_ok=True)
+            else:
+                epoch.write_bytes(initial)
+            stderr = io.StringIO()
+            with mock.patch.object(MU, "run", transport), \
+                    mock.patch.dict(os.environ, self.env, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(stderr):
+                code = guarded_main(functools.partial(MU.main, [
+                    str(self.plan_path), "--state-dir", str(self.state_dir),
+                    "--unit", "u", "--pr", "7", "--approver", "Operator"]))
+            return code, stderr.getvalue()
 
-    def test_scope_missing_epoch_refuses_before_forge(self):
-        self.intercept_scope_binding({"state_epoch": None})
-        self.assert_binding_refused(self.invoke())
-
-    def test_scope_boolean_epoch_refuses_before_forge(self):
-        # The first lease increments the absent legacy epoch from 0 to 1.
-        self.intercept_scope_binding({"state_epoch": True})
-        self.assert_binding_refused(self.invoke())
-
-    def test_scope_repository_normalization_cannot_hide_mismatch(self):
-        self.intercept_scope_binding({"repository": self.remote + "/"})
-        self.assert_binding_refused(self.invoke())
+        with self.assertRaises(ForgeReached) as reached:
+            operate({})
+        self.assertEqual(reached.exception.args[0][:4], ["gh", "pr", "view", "7"])
+        observed = epoch.read_bytes()
+        for key, value in (("base", "f" * 40), ("repository", self.remote + "/other"),
+                           ("repository", self.remote + "/"), ("target", "other"),
+                           ("attempt", "older"), ("unit", "other"), ("head", "f" * 40),
+                           # True == 1, the epoch after a legacy state's first lease.
+                           ("state_epoch", None), ("state_epoch", True)):
+            with self.subTest(key=key, value=value):
+                code, stderr = operate({key: value})
+                self.assertEqual(code, 1, stderr)
+                self.assertIn("REFUSED: scope-check returned an invalid state epoch"
+                              if value is True else "REFUSED: scope-check binding "
+                              "differs from coordinator state: " + key, stderr)
+                self.assertEqual(epoch.read_bytes(), observed)
+        self.assertEqual(len(genuine), 1)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.receipts(), [])
+        self.assertEqual(list(self.state_dir.glob("merge-unit-*.json")), [])
 
     def test_launch_facts_previous_attempt_refuses_before_forge(self):
         self.us["attempt_launch_facts"]["a1"]["attempt_id"] = "older"
