@@ -66,6 +66,10 @@ ALLOWED = {
         "every value that decides the seed comes from the plan, coordinator "
         "state, or a live Git read; never evidence.md, receipts or any "
         "agent-writable file",
+    ("swarm_continues.py", "ancestor_problem"):
+        "compares the coordinator-state launch intent and trusted launch "
+        "facts repo with the plan's resolved workspace; refuses on mismatch "
+        "and never reads an attempt file",
     ("merge_unit.py", "authority"):
         "reads repo and repository_remote from coordinator-state launch "
         "anchors to build the receipt binding, never from worker files",

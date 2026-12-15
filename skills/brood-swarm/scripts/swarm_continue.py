@@ -14,6 +14,7 @@ from pathlib import Path
 import coordinator_paths as CP
 import swarm_authors as SA
 import swarm_code_launch as SCL
+import swarm_continues as SCN
 import swarm_evidence as SE
 import swarm_plan_rules as SPR
 import swarm_preflight as SP
@@ -114,7 +115,7 @@ def _continuation(plan, state, args, published=None):
         new.update(id=args.new_id, description="Clean-slate restart of " + args.unit,
                    author_history=SA.collect_author_history(old, us),
                    prompt=prompt)
-        return new
+        return _pin(new, old, attempt)
     ref = (args.head_ref if args.head_ref is not None
            else "refs/heads/" + intent["branch"])
     judged = SE.trusted_produced_head(state, args.unit, attempt_dir)
@@ -149,6 +150,14 @@ def _continuation(plan, state, args, published=None):
                author_history=SA.collect_author_history(old, us),
                # Byte decoding preserves CRLF in UTF-8 prompts.
                prompt=Path(args.prompt_file).read_bytes().decode("utf-8"))
+    return _pin(new, old, attempt)
+
+
+def _pin(new, old, attempt):
+    """Recompute the scoped edge for this hop; never inherit OLD's own edge."""
+    new.pop("continues", None)
+    if old.get("write_scopes"):
+        new["continues"] = {"unit": old["id"], "attempt": attempt}
     return new
 
 
@@ -312,6 +321,11 @@ def continue_plan(args, validate):
                 plan["units"].append(new)
             if repoint:
                 _repoint(plan, state, args.unit, args.new_id)
+            # Ratification is not permission: check live state (again at launch).
+            problem = SCN.launch_problem(
+                {u.get("id"): u for u in plan["units"]}, state, args.new_id)
+            if problem:
+                raise PlanError(problem)
             with redirect_stdout(io.StringIO()):
                 validate(plan)
             if args.write:

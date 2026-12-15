@@ -358,6 +358,35 @@ arguments above to prepare both updates: repointing replaces OLD with NEW in
 dependent `needs` and refuses any dependent with recorded attempts, and the
 existing DRAFT gets a copied entry without filing tracker issues.
 
+When OLD declares `write_scopes`, both modes add `continues: {"unit": OLD,
+"attempt": ID}`: linear same-repo/target/scope chains order overlapping writes
+without `needs`. Creation and every launch refuse unless each pinned ancestor
+attempt is latest, judged, in the plan's repo, launched with its current edge
+and quiescent (`READY_FOR_PR`, `DONE`, `SUPERSEDED`); a continued unit is never
+relaunched, and an attempted edge cannot be dropped or re-pointed. Recorded
+launch pins, not the current plan, decide this: a later plan edit cannot
+release a continued unit or let another successor write while any recorded
+descendant of its ancestors, even behind resolved links, is unresolved.
+Each scoped code launch also freezes its `write_scopes` into the coordinator
+launch intent before submit; any later scoped launch, retry, resume or
+recovery refuses while a recorded attempt with overlapping frozen roots may
+still write, planned or not. Roots are held and released per attempt: the
+current one (named by `attempt_dir`, roots frozen, no pending recovery) until
+its unit resolves and holds nothing, any older one while its provider stop is
+retained, and, when the current one is unidentified, every recorded attempt
+while the unit is live. Itself is exempt, and a quiescent chain ancestor for
+its pinned attempt only. A nudge or provider resume of an identified attempt
+demands its frozen roots; any other launch adds the plan's. Roots overlap
+plan-globally, across repos, as in `validate`. Intents recorded before this,
+or unscoped, carry no roots and nothing is inferred for them. A hand-ratified
+edge onto a live unit (`continue` refuses one) stops that unit's resume and
+retry until the never-attempted edge is removed. `validate` compares `repo`, `execution_workspace` and `target_branch`
+exactly as spelled, so a continuation copies them (`write_scopes` may be
+reordered); launch then resolves the pinned repo, so subpath aliases of the
+same checkout match. Recovery from a refusal: re-point or remove only a
+never-attempted edge; once attempted, restore the recorded binding, let the
+live work resolve, or use `abandon`/`supersede`, never edit pins.
+
 `converge.py check` answers whether a training run converged or merely
 stopped; a unit that spent its budget without meeting its criterion becomes
 `NEEDS_HUMAN`, closing no ticket and releasing no dependent. Unit exit codes:

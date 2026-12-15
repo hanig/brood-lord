@@ -11,6 +11,7 @@ import shutil
 import unit as U
 import swarm_authors as SA
 import swarm_code_protocol as SCP
+import swarm_continues as SCN
 import swarm_outbox as SO
 import swarm_plan_rules as SPR
 import swarm_preflight as SP
@@ -44,6 +45,7 @@ def _validate_unit_fields(units):
         if not isinstance(u, dict):
             continue
         SPR.declared_seed(u)
+        SCN.declared_continues(u)
         SPR.declared_scope(u)
         SA.declared_author_history(u)
         if "tracker" in u and not SO._nonblank_text(u["tracker"]):
@@ -370,6 +372,12 @@ def _validate_ids_and_dag(units, kinds=None):
                                 f"the plan")
             if dep == uid:
                 raise PlanError(f"unit {uid!r} depends on itself")
+    continues = SCN.continuation_edges(by_id)
+
+    def before(uid):
+        # needs (DONE) plus a continued predecessor (admitted only quiescent).
+        return [*(by_id[uid].get("needs") or []),
+                *([continues[uid]] if uid in continues else [])]
     state = {}
 
     def visit(uid, path):
@@ -380,7 +388,7 @@ def _validate_ids_and_dag(units, kinds=None):
             raise PlanError("unit dependency cycle: "
                             + " -> ".join([*path[cut:], uid]))
         state[uid] = "open"
-        for dep in (by_id[uid].get("needs") or []):
+        for dep in before(uid):
             visit(dep, [*path, uid])
         state[uid] = "done"
 
@@ -397,8 +405,7 @@ def _validate_ids_and_dag(units, kinds=None):
             if x in seen_:
                 return False
             seen_.add(x)
-            return any(reaches(d, target)
-                       for d in (by_id[x].get("needs") or []))
+            return any(reaches(d, target) for d in before(x))
         return reaches(a, b) or reaches(b, a)
 
     ids = sorted(by_id)
@@ -415,7 +422,10 @@ def _validate_ids_and_dag(units, kinds=None):
                             f"units that can write the same place cannot both "
                             f"have an exclusive write root, which is what makes "
                             f"the done-predicate conclusive. Give them disjoint "
-                            f"scopes, or order them with 'needs'.")
+                            f"scopes, or order them with 'needs'."
+                            + (" A dependent still needing a continued unit "
+                               "must be repointed (continue "
+                               "--repoint-dependents)." if continues else ""))
     return by_id
 
 

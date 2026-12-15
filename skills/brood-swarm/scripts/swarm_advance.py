@@ -14,6 +14,7 @@ import verify as V
 import worktree as W
 import swarm_dispatch as SD
 import swarm_evidence as SE
+import swarm_continues as SCN
 import swarm_outbox as SO
 import swarm_preflight as SP
 import swarm_provider_resume as SPRS
@@ -303,6 +304,8 @@ def _recover_unbound_attempts(units, state, state_dir, dry_run,
                             source, problem = SP._dispatch_source_identity(
                                 u, target)
                         if not problem:
+                            problem = SCN.launch_problem(units, state, uid)
+                        if not problem:
                             recovered_job, problem = submit_fn(
                                 u, us["attempt_dir"], False, state, state_dir,
                                 dispatch_source=source, plan_path=plan_path)
@@ -488,8 +491,18 @@ def _admit_code_closure(uid, u, us, state, state_dir, report):
             report.append(f"{uid}: READY_FOR_PR. {refusal}")
 
 
+def _resume_refused(units, uid, state, report):
+    """Continuation launch guard before an in-attempt resume (all plan units),
+    judged on the resumed attempt's frozen roots."""
+    problem = SCN.launch_problem(units, state, uid, bound=True)
+    if problem:
+        report.append(f"{uid}: REFUSING resume -- {problem}")
+    return bool(problem)
+
+
 def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
-                               protocol_problem, settle_s, continue_fn, report):
+                               protocol_problem, settle_s, continue_fn, report,
+                               *, units):
     """Manage continuation liveness, accounting outage, and INCOMPLETE settle window.
 
     Returns True when a continuation was sent and the caller should skip further
@@ -531,6 +544,7 @@ def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
                 waited = int(time.time() - float(first))
                 reason = SE._receipt_reason(state, uid, us["attempt_dir"])
                 if (reason == U.REASON_NO_OUTPUTS
+                        and not _resume_refused(units, uid, state, report)
                         and continue_fn(state_dir, uid, u, us, report,
                                         state)):
                     SS.save_state(state_dir, state)
@@ -578,7 +592,7 @@ def _settle_incomplete_attempt(uid, u, us, state, state_dir, rc,
 
 def _handle_post_check_deadline_and_resume(
         uid, u, us, state, state_dir, rc, protocol_problem, checked_state,
-        previous, dry_run, worktree_cleanup_states, report):
+        previous, dry_run, worktree_cleanup_states, report, *, units):
     """Apply provider resume, post-check deadline escalation, and checked state.
 
     Returns True when unit handling should stop for this pass (resumed or
@@ -589,6 +603,7 @@ def _handle_post_check_deadline_and_resume(
             and previous not in worktree_cleanup_states
             and not protocol_problem
             and rc == FAILED
+            and not _resume_refused(units, uid, state, report)
             and SPRS.maybe_resume(state_dir, uid, u, us, report, state)):
         return True
 
@@ -768,6 +783,11 @@ def _dispatch_ready_units(plan, units, state, state_dir, root, dry_run,
         if unmet:
             if plan.get("canary") in unmet:
                 report.append(f"{uid}: waiting on canary {plan['canary']}")
+            continue
+        problem = SCN.launch_problem(units, state, uid)
+        if problem:
+            report.append(f"{uid}: REFUSING dispatch -- {problem}")
+            dispatch_refusal = str(problem)
             continue
         want = float(u.get("gpu_hours") or 0)
         if budget is not None and spent + want > float(budget):

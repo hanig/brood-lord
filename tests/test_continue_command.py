@@ -1,4 +1,5 @@
 """Exercise continuation seed authority and atomic plan publication via the CLI."""
+import contextlib
 import copy
 import json
 import os
@@ -709,6 +710,535 @@ class ContinueCommandTests(unittest.TestCase):
         self.assertEqual(intent["author_history"],
                          [{"unit": "old", "attempt": "a1", "identity": None}])
         self.assertNotIn("CARRY FORWARD", fake.launches[0][-1])
+
+
+
+
+EDGE = {"unit": "old", "attempt": "a1"}
+
+
+class ScopedContinuationTests(unittest.TestCase):
+
+    def setUp(self):
+        ContinueCommandTests.setUp(self)
+        sys.path.insert(0, str(SWARM.parent))
+        self.unit["write_scopes"] = ["src"]
+        self.intent["launch_host"] = os.uname().nodename
+        facts = dict(self.intent, execution_workspace=str(self.repo), clean_at_launch=True,
+                     workspace_identity={"realpath": str(self.repo)})
+        self.us.update(state="READY_FOR_PR", attempts=[str(self.attempt)], gpu_hours=0,
+                       job_id="fixture-agent", attempt_launch_facts={"a1": facts})
+        self.save()
+        base = {"kind": "code", "repo": str(self.repo), "target_branch": "main",
+                "write_scopes": ["src"], "outputs": ["e"]}
+        self.units = lambda **extra: {uid: dict(base, id=uid, **f) for uid, f in {
+            "old": {}, "new": {"continues": dict(EDGE)}, **extra}.items()}
+
+    def test_seeded_and_fresh_write_validate_and_dispatch_before_old_is_done(self):
+        import swarm as S
+        import swarm_code_launch as SCL
+        import swarm_state as SS
+        state_dir = str(self.state_dir)
+        for mode in ((), ("--fresh",)):
+            with self.subTest(mode=mode):
+                self.plan["units"], self.state["units"] = [self.unit], {"old": self.us}
+                self.dependents()
+                self.mapped_draft()
+                self.assert_refusal("--repoint-dependents", *mode)
+                flags = ("--repoint-dependents", "--tickets", str(self.draft_file), *mode)
+                preview = self.result_unit(self.continuation(*flags))
+                self.assertEqual((preview["continues"], "seed" in preview), (EDGE, not mode))
+                self.assertEqual(self.result_unit(self.continuation("--write", *flags)), preview)
+                before = self.published()
+                self.assertEqual(self.result_unit(self.continuation("--write", *flags)), preview)
+                self.assertEqual(self.published(), before)
+                result = self.run_cli("validate", str(self.plan_path), "--check-seeds")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(SS.acquire_lease(state_dir)[0])
+                self.addCleanup(SS.release_lease, state_dir)
+                state, calls = SS.load_state(state_dir), []
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                        mock.patch.object(S, "_submit", side_effect=lambda u, *a, **k: (
+                            calls.append(u["id"]) or "engine-" + u["id"], None)):
+                    S.advance(self.plan_now(), state, state_dir, str(self.tmp / "runs"),
+                              False, accept_plan_change=True)
+                self.assertEqual(calls, ["new"])
+                self.assertEqual([state["units"][u]["state"] for u in ("old", "new")],
+                                 ["READY_FOR_PR", "SUBMITTED"])
+                error, anchor = SCL._capture_code_launch(
+                    self.tmp / ("n" + str(len(mode))), preview,
+                    dispatch_source=dict(self.intent, target_commit=self.base))
+                self.assertEqual((error, anchor["intent"]["continues"]), (None, EDGE))
+                # Exact frozen copy of the roots, in the intent persisted before submit.
+                frozen = anchor["intent"]["write_scopes"]
+                self.assertEqual(frozen, preview["write_scopes"])
+                preview["write_scopes"].append("elsewhere")
+                self.assertEqual(frozen, ["src"])
+                error, anchor = SCL._capture_code_launch(
+                    self.tmp / ("u" + str(len(mode))), dict(preview, write_scopes=[]),
+                    dispatch_source=dict(self.intent, target_commit=self.base))
+                self.assertNotIn("write_scopes", anchor["intent"])  # unscoped: nothing frozen
+
+    def test_inadmissible_predecessor_refuses_creation_without_mutation(self):
+        for change in ({"state": "FAILED"}, {"attempt_produced_heads": {}}):
+            for mode in ((), ("--fresh",)):
+                with self.subTest(change=change, mode=mode):
+                    self.state["units"]["old"] = dict(self.us, **change)
+                    self.save()
+                    self.assert_refusal("predecessor 'old'", *mode)
+
+    def test_static_ordering_table(self):
+        import swarm as S
+        edge = lambda **f: {"continues": dict(EDGE), **f}
+        for extra, message in [
+                ({}, None), ({"x": {"write_scopes": ["other"]}}, None),
+                ({"last": {"continues": {"unit": "new", "attempt": "b1"}},
+                  "d": {"needs": ["last"]}}, None),
+                ({"y": {"write_scopes": ["src/a"], "needs": ["new"]}}, None),
+                ({"new": {}}, "overlap"), ({"x": {}}, "overlap"),
+                ({"d": {"needs": ["old"]}}, "--repoint-dependents"),
+                ({"sib": edge()}, "linear"),
+                ({"old": {"continues": {"unit": "new", "attempt": "n1"}}}, "cycle"),
+                ({"old": {"needs": ["new"]}}, "cycle"),
+                ({"new": edge(write_scopes=["src/a"])}, "different write_scopes"),
+                ({"old": {"write_scopes": ["src", "d"]}, "new": edge(write_scopes=["d", "src"])},
+                 None), ({"new": edge(write_scopes=["src", "src"])}, "different write_scopes"),
+                ({"new": edge(repo=str(self.repo) + "/")}, "declaration spelling exactly"),
+                ({"new": edge(target_branch="dev")}, "different target_branch"),
+                ({"new": edge(repo="/other")}, "different repo"),
+                ({"new": {"continues": {"unit": "old"}}}, "exactly unit and attempt"),
+                ({"new": {"continues": {"unit": "old", "attempt": "../a1"}}}, "attempt id"),
+                ({"new": edge(write_scopes=[])}, "non-empty write_scopes"),
+                ({"new": edge(kind="slurm")}, "kind=code"),
+                ({"new": {"continues": {"unit": "gone", "attempt": "a1"}}}, "not in the plan")]:
+            with self.subTest(extra=extra):
+                units = list(self.units(**extra).values())
+                with (self.assertRaisesRegex(S.PlanError, message) if message
+                      else contextlib.nullcontext()):
+                    S.SV._validate_unit_fields(units)
+                    S.SV._validate_ids_and_dag(units)
+        plain = {"units": [dict(self.units()["old"], repo="repo")]}  # no edge: legacy digest
+        self.assertEqual(S.SPR.plan_digest(plain), "269cac772d69fcf4f9c8db0a2c64abdf"
+                         "3e2914ba7951bd2be9b3ea8922c9c8e4")
+
+    def guard(self, **old):
+        import swarm_continues as SCN
+        state = {"units": {"old": dict(copy.deepcopy(self.us), **old), "new": {
+            "state": None, "attempt_dir": None, "attempts": [], "gpu_hours": 0}}}
+        return SCN.launch_problem(dict(self.units(), old=self.unit), state, "new"), state
+
+    def test_live_guard_table(self):
+        import swarm_continues as SCN
+        for old, message in [
+                ({}, None), ({"state": "DONE"}, None), ({"state": "SUPERSEDED"}, None),
+                ({"attempt_dir": None, "state": None}, "pins"),
+                ({"attempt_dir": str(self.tmp / "a2")}, "pins"),
+                ({"state": "RUNNING"}, "RUNNING"),
+                ({"attempt_launch_intents": {}}, "launch intent"),
+                ({"attempt_produced_heads": {}}, "judged head"),
+                ({"attempt_produced_heads": {"a1": "bad"}}, "valid object id"),
+                ({"attempt_launch_intents": {"a1": dict(self.intent, repo="/x")}}, "in repo"),
+                ({"attempt_launch_intents": {"a1": dict(self.intent, continues={
+                    "unit": "root", "attempt": "r1"})}}, "plan now declares None"),
+                ({"launch_recovery_problem": "x"}, "unresolved"),
+                ({"host_judgment": "UNJUDGEABLE_HERE"}, "unresolved"),
+                ({"attempt_provider_stops": {"a1": {"phase": "retained"}}}, "unresolved"),
+                ({"state": "SUPERSEDED", "terminal_decision": {
+                    "retains_live_resources": True}}, "unresolved")]:
+            with self.subTest(old=old):
+                problem = self.guard(**old)[0]
+                self.assertTrue(problem is None if message is None else message in (problem or ""),
+                                problem)
+                self.assertNotIn("restore its recorded", problem or "")  # new never launched
+        (self.repo / "src").mkdir()  # a subpath resolves to the same repository
+        self.assertIsNone(SCN.launch_problem(dict(self.units(), old=dict(
+            self.unit, repo=str(self.repo / "src"))), self.guard()[1], "new"))
+        units, state = dict(self.units(), old=self.unit), {"units": {}}
+        self.assertIn("no coordinator state", SCN.launch_problem(units, state, "new"))
+        state = self.guard()[1]
+        units["last"] = dict(units["new"], id="last", continues={"unit": "new", "attempt": "n1"})
+        state["units"]["new"] = dict(copy.deepcopy(self.us), attempt_dir=str(self.tmp / "n1"),
+                                     attempt_produced_heads={"n1": self.head},
+                                     attempt_launch_facts={"n1": dict(
+                                         self.us["attempt_launch_facts"]["a1"],
+                                         unit_id="new", attempt_id="n1")},
+                                     attempt_launch_intents={"n1": dict(
+                                         self.intent, unit_id="new", attempt_id="n1",
+                                         continues=EDGE)})
+        self.assertIsNone(SCN.launch_problem(units, state, "last"))
+        self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
+        self.assertIn("continued by 'last'", SCN.launch_problem(units, state, "new"))
+        state["units"]["old"]["state"] = "RUNNING"  # stale ancestor two hops up
+        self.assertIn("'old'", SCN.launch_problem(units, state, "last"))
+        del units["last"], units["new"]["continues"]  # ratified edit drops the edge
+        self.assertIn("plan now declares None", SCN.launch_problem(units, state, "new"))
+        state["units"]["new"]["attempt_dir"] = None  # a retry cleared it; the pin stays
+        self.assertIn("restore its recorded", SCN.launch_problem(units, state, "new"))
+        # The recorded pin, not the plan, keeps OLD suppressed and NEW's place.
+        state["units"]["old"]["state"] = "READY_FOR_PR"
+        units["nxt"] = dict(units["old"], id="nxt", continues=dict(EDGE))
+        for edit in ({"needs": ["old"]}, None):
+            units.pop("new") if edit is None else units["new"].update(edit)
+            for run_state in ("RUNNING", "ABANDONED"):
+                state["units"]["new"]["state"] = run_state
+                with self.subTest(edit=edit, new=run_state):
+                    self.assertRegex(SCN.launch_problem(units, state, "old"),
+                                     "continued by 'new', 'nxt'.*restore its recorded")
+                    self.assertEqual("recorded successor 'new'" in (
+                        SCN.launch_problem(units, state, "nxt") or ""), run_state == "RUNNING")
+        state["units"]["new"]["attempt_launch_intents"]["n1"]["continues"] = "?"
+        self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
+
+    def test_recorded_descendant_rival_table(self):
+        import swarm_continues as SCN
+        held = {"terminal_decision": {"retains_live_resources": True}}
+        # Recorded writers {unit: (state, pinned units, extra)}, never in the plan.
+        for chain, rec, blocked in [
+                (False, {}, None), (True, {}, None),  # READY_FOR_PR ancestors admit
+                (False, {"b": ("DONE", "old"), "c": ("RUNNING", "b")}, "'c'"),
+                (False, {"b": ("RUNNING", "old"), "c": ("DONE", "b")}, "'b'"),
+                (False, {"b": ("DONE", "old"), "c": ("DONE", "b")}, None),
+                (False, {"b": ("DONE", "old"), "c": ("FAILED", "b"),
+                         "e": ("RUNNING", "c")}, "'e'"),
+                (False, {"b": ("DONE", "old"), "c": ("ABANDONED", "b", held)}, "'c'"),
+                (False, {"b": ("DONE", "old", {"launch_recovery_problem": "x"})}, "'b'"),
+                (False, {"b": ("DONE", "old", {"attempt_provider_stops": {
+                    "b0": {"phase": "retained"}}})}, "'b'"),
+                (False, {"b": ("DONE", "old", "c"), "c": ("DONE", "b")}, None),  # cycle
+                (False, {"p": ("DONE", "q"), "q": ("RUNNING", "p")}, None),  # unrelated
+                (False, {"d": ("ALLOCATED", "old")}, None),  # the writer's own recovery
+                (True, {"x": ("RUNNING", "old")}, "'x'"),  # fork above the parent
+                (True, {"x": ("DONE", "old"), "y": ("RUNNING", "x")}, "'y'"),
+                (True, {"x": ("DONE", "old"), "y": ("DONE", "x")}, None)]:
+            with self.subTest(chain=chain, rec=rec):
+                units = {"old": self.unit, "u": dict(self.unit, id="u", write_scopes=["z"])}
+                state = self.guard()[1]
+                parent = "old"
+                if chain:  # old -> mid (READY_FOR_PR, launched) -> d
+                    parent, units["mid"] = "mid", dict(self.units()["new"], id="mid")
+                    state["units"]["mid"] = dict(
+                        copy.deepcopy(self.us), attempt_dir=str(self.tmp / "m1"),
+                        attempt_produced_heads={"m1": self.head},
+                        attempt_launch_facts={"m1": dict(self.us["attempt_launch_facts"]["a1"],
+                                                         unit_id="mid", attempt_id="m1")},
+                        attempt_launch_intents={"m1": dict(self.intent, unit_id="mid",
+                                                           attempt_id="m1", continues=EDGE)})
+                pin = {"unit": parent, "attempt": "m1" if chain else "a1"}
+                units["d"] = dict(units["old"], id="d", continues=pin)
+                for uid, (st, *pins) in rec.items():
+                    extra = pins.pop() if isinstance(pins[-1], dict) else {}
+                    intents = {f"{uid}{i}": dict(self.intent, unit_id=uid, continues=(
+                        pin if p == parent else {"unit": p, "attempt": "?"}))
+                        for i, p in enumerate(pins)}
+                    state["units"][uid] = dict(state=st, attempt_dir=str(self.tmp / (uid + "0")),
+                                               attempt_launch_intents=intents, **extra)
+                before = copy.deepcopy(state)
+                problem = SCN.launch_problem(units, state, "d")
+                self.assertEqual(state, before)
+                self.assertIsNone(SCN.launch_problem(units, state, "u"))
+                if blocked is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertRegex(problem or "", "recorded successor " + blocked + " is")
+
+    def test_frozen_scope_writer_table(self):
+        import swarm_continues as SCN
+        held = {"terminal_decision": {"retains_live_resources": True}}
+        stop = {"attempt_provider_stops": {"l0": {"phase": "retained"}}}
+        # R3: old DONE; mid DONE needs old; left (RUNNING, continues old,
+        # needs mid) omitted by a ratified edit; right continues mid.
+        for left, right, blocked in [
+                ({}, {}, "'left'"),
+                ({"state": "DONE"}, {}, None),
+                ({"state": "FAILED"}, {}, None),
+                ({"scopes": ["docs"]}, {}, None),  # disjoint
+                ({"scopes": ["src/deep"]}, {}, "'left'"),  # nested
+                ({"scopes": None}, {}, None),  # pre-feature: nothing synthesized
+                ({"scopes": "src"}, {}, "'left'"),  # unreadable fails closed
+                ({"state": "ABANDONED", **held}, {}, "'left'"),
+                ({"state": "FAILED", **stop}, {}, "'left'"),
+                ({"state": "WEIRD"}, {}, "'left'"),
+                ({"state": None}, {}, "'left'"),
+                # The attempted writer keeps its own frozen roots.
+                ({}, {"plan": ["docs"], "frozen": ["src"]}, "'left'"),
+                ({}, {"plan": None, "frozen": ["src"]}, "'left'"),
+                ({"state": "DONE"}, {"plan": ["docs"], "frozen": ["src"]}, None),
+                ({}, {"plan": ["docs"], "frozen": ["docs"]}, None),
+                ({}, {"plan": ["docs"], "frozen": "src"}, "unreadable"),
+                ({"state": "DONE"}, {"frozen": ["src"], "state": "ALLOCATED"}, None)]:
+            with self.subTest(left=left, right=right):
+                state = self.guard(state="DONE")[1]
+                del state["units"]["new"]
+                units = {"old": self.unit,
+                         "mid": dict(self.unit, id="mid", needs=["old"]),
+                         "right": dict(self.unit, id="right",
+                                       continues={"unit": "mid", "attempt": "m1"}),
+                         "plain": dict(self.unit, id="plain", write_scopes=["src/x"]),
+                         "far": dict(self.unit, id="far", write_scopes=["z"]),
+                         "bare": {k: v for k, v in self.unit.items() if k != "write_scopes"}}
+                state["units"]["mid"] = dict(
+                    copy.deepcopy(self.us), state="DONE", attempt_dir=str(self.tmp / "m1"),
+                    attempt_produced_heads={"m1": self.head},
+                    attempt_launch_facts={"m1": dict(self.us["attempt_launch_facts"]["a1"],
+                                                     unit_id="mid", attempt_id="m1")},
+                    attempt_launch_intents={"m1": dict(self.intent, unit_id="mid",
+                                                       attempt_id="m1", write_scopes=["src"])})
+                left = dict(left)
+                intent = dict(self.intent, unit_id="left", attempt_id="l0", continues=EDGE)
+                scopes = left.pop("scopes", ["src"])
+                if scopes is not None:
+                    intent["write_scopes"] = scopes
+                state["units"]["left"] = dict({"state": "RUNNING", **left},
+                                              attempt_dir=str(self.tmp / "l0"),
+                                              attempt_launch_intents={"l0": intent})
+                if "plan" in right:
+                    units["right"].pop("write_scopes")
+                    if right["plan"] is not None:
+                        units["right"]["write_scopes"] = right["plan"]
+                if "frozen" in right:
+                    state["units"]["right"] = {
+                        "state": right.get("state", "FAILED"), "attempt_dir": None,
+                        "attempt_launch_intents": {"r0": dict(
+                            self.intent, unit_id="right", attempt_id="r0",
+                            continues={"unit": "mid", "attempt": "m1"},
+                            write_scopes=right["frozen"])}}
+                before = copy.deepcopy(state)
+                problem = SCN.launch_problem(units, state, "right")
+                self.assertEqual(state, before)
+                if blocked is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIn(blocked, problem or "")
+                if not right and scopes == ["src"]:  # a plain overlapping writer too
+                    self.assertEqual(SCN.launch_problem(units, state, "plain") is None,
+                                     problem is None)
+                for free in ("far", "bare"):  # disjoint and unscoped writers unaffected
+                    self.assertEqual(SCN.launch_problem(units, state, free) is None,
+                                     free == "bare" or scopes != "src")  # unreadable: all
+                # mid (DONE ancestor) and left's own retry are never self-blocked.
+                state["units"]["mid"]["state"] = "READY_FOR_PR"
+                if blocked is None:
+                    self.assertIsNone(SCN.launch_problem(units, state, "right"))
+
+    def test_live_attempt_roots_not_historical_union(self):
+        import swarm as S
+        import swarm_continues as SCN
+        stop = {"attempt_provider_stops": {"x1": {"phase": "retained"}}}
+        # X's x1 (src) is torn down and its retry x2 (docs) runs, after a
+        # ratified roots edit; only the identified live attempt's roots count.
+        for x, src, docs in [
+                ({}, None, "'X'"),
+                ({"order": ("x2", "x1")}, None, "'X'"),  # never dict order
+                ({"cur": "x1"}, "'X'", None),
+                ({"cur": None}, "'X'", "'X'"), ({"cur": "x3"}, "'X'", "'X'"),
+                ({"launch_recovery_pending": True}, "'X'", "'X'"),
+                ({"bind_pending": True}, "'X'", "'X'"),
+                ({"legacy": True}, "'X'", None),  # x2 froze no roots: union kept
+                (stop, "'X'", "'X'"),
+                ({"attempt_provider_stops": []}, "'X'", "'X'"),  # unreadable: all
+                ({"state": "FAILED", "cur": None}, None, None)]:
+            with self.subTest(x=x):
+                x = dict(x)
+                cur, order = x.pop("cur", "x2"), x.pop("order", ("x1", "x2"))
+                legacy = x.pop("legacy", False)
+                state = self.guard(state="DONE")[1]
+                del state["units"]["new"]
+                roots = {"x1": ["src"], "x2": ["docs"]}
+                state["units"]["X"] = dict({"state": "RUNNING", **x}, attempt_dir=(
+                    str(self.tmp / cur) if cur else None), attempt_launch_intents={
+                    a: dict(self.intent, unit_id="X", attempt_id=a, write_scopes=roots[a])
+                    for a in order})
+                if legacy:
+                    del state["units"]["X"]["attempt_launch_intents"]["x2"]["write_scopes"]
+                units = {"old": self.unit,
+                         "X": dict(self.unit, id="X", needs=["old"], write_scopes=["docs"]),
+                         "Y": dict(self.unit, id="Y", continues={"unit": "old", "attempt": "a1"}),
+                         "Ys": dict(self.unit, id="Ys", repo="/other-repo"),
+                         "Yd": dict(self.unit, id="Yd", write_scopes=["docs/a"])}
+                before = copy.deepcopy(state)
+                for y, blocked in (("Y", src), ("Ys", src), ("Yd", docs)):
+                    problem = SCN.launch_problem(units, state, y)
+                    self.assertEqual(problem is None, blocked is None, (y, problem))
+                    self.assertIn(blocked or "", problem or "")
+                self.assertEqual(state, before)
+        # X's own resume: its live docs roots, not x1's, meet a running src
+        # writer; its frozen docs roots still count when the plan says src.
+        state["units"]["W"] = {"state": "RUNNING", "attempt_dir": str(self.tmp / "w0"),
+                               "attempt_launch_intents": {"w0": dict(
+                                   self.intent, unit_id="W", write_scopes=["src"])}}
+        state["units"]["X"].update(state="RUNNING", attempt_dir=str(self.tmp / "x2"))
+        state["units"]["X"].pop("attempt_provider_stops", None)
+        self.assertIsNone(SCN.launch_problem(units, state, "X"))
+        state["units"]["W"]["attempt_launch_intents"]["w0"]["write_scopes"] = ["docs"]
+        units["X"]["write_scopes"] = ["src"]
+        self.assertIn("'W'", SCN.launch_problem(units, state, "X"))
+        # Boundary: write_scopes are plan-global, like validate, across repos.
+        with self.assertRaisesRegex(S.PlanError, "overlap"):
+            S.SV._validate_ids_and_dag([dict(self.unit), dict(self.unit, id="o", repo="/r")])
+
+    def test_roots_are_demanded_and_released_per_attempt(self):
+        import swarm_advance as SADV
+        import swarm_continues as SCN
+        import unit as U
+        keep = {"x1": {"phase": "retained"}}
+        mk = lambda u, a, r: dict(self.intent, unit_id=u, attempt_id=a, write_scopes=r)
+        base = self.guard(state="DONE")[1]
+        del base["units"]["new"]
+        units = {"old": self.unit, "X": dict(self.unit, id="X", write_scopes=["src"]),
+                 "Y": dict(self.unit, id="Y", continues={"unit": "old", "attempt": "a1"}),
+                 "Ys": dict(self.unit, id="Ys"), "Yd": dict(self.unit, id="Yd",
+                                                            write_scopes=["docs"])}
+        # Rival release: X's x2 (docs) is DONE; only x1's retained stop keeps src.
+        for x, src, docs in [({"attempt_provider_stops": keep}, "'X'", None),
+                             ({"attempt_provider_stops": {"x1": {"phase": "released"}}},
+                              None, None),
+                             ({}, None, None),
+                             ({"attempt_provider_stops": {"x1": "?"}}, "'X'", None),
+                             ({"attempt_provider_stops": ["x1"]}, "'X'", "'X'"),
+                             ({"state": "RUNNING"}, None, "'X'")]:
+            with self.subTest(x=x):
+                state = copy.deepcopy(base)
+                state["units"]["X"] = dict({"state": "DONE", **x},
+                                           attempt_dir=str(self.tmp / "x2"),
+                                           attempt_launch_intents={"x1": mk("X", "x1", ["src"]),
+                                                                   "x2": mk("X", "x2", ["docs"])})
+                for y, blocked in (("Y", src), ("Ys", src), ("Yd", docs)):
+                    problem = SCN.launch_problem(units, state, y)
+                    self.assertEqual(problem is None, blocked is None, (y, problem))
+        # A validated ancestor is exempt for its pinned attempt only.
+        for stops, blocked in (({}, False), ({"a0": {"phase": "retained"}}, True)):
+            state = copy.deepcopy(base)
+            state["units"]["old"]["attempt_launch_intents"]["a0"] = mk("old", "a0", ["src"])
+            state["units"]["old"]["attempt_provider_stops"] = stops
+            self.assertEqual(SCN.launch_problem(units, state, "Y") is not None, blocked)
+        state["units"]["X"] = {"attempt_launch_intents": ["x1"]}
+        self.assertIn("unreadable recorded launch intents", SCN.launch_problem(units, state, "X"))
+        # Demand, at the real call sites: a bound nudge of identified x2 uses
+        # its frozen docs; a new allocation adds the plan's src.
+        calls, retry = [], {"state": "PREEMPTED", "attempt_dir": None}  # a retry's x3
+        nudge = lambda st, r: SADV._settle_incomplete_attempt(
+            "X", units["X"], st["units"]["X"], st, str(self.state_dir), SADV.INCOMPLETE,
+            None, 0, lambda *a: calls.append("nudge") or True, r, units=units)
+        dispatch = lambda st, r: SADV._dispatch_ready_units(
+            {}, {"old": self.unit, "X": units["X"]}, st, str(self.state_dir),
+            str(self.tmp / "runs"), True, None, None,
+            {}, None, r, lambda u, *a, **k: (calls.append("dispatch") or "engine-x", None))
+        for run, x, w, ok in [(nudge, {}, ["src"], True), (nudge, {}, ["docs"], False),
+                              (nudge, {}, ["z"], True),
+                              (nudge, {"bind_pending": True}, ["src"], False),
+                              (dispatch, retry, ["src"], False), (dispatch, retry, ["z"], True)]:
+            with self.subTest(run=run is nudge, x=x, w=w):
+                state = copy.deepcopy(base)
+                state["units"]["X"] = dict(
+                    {"state": "RUNNING", "attempt_dir": str(self.tmp / "x2"),
+                     "incomplete_since": 0, "attempts": [], "gpu_hours": 0}, **x,
+                    attempt_launch_intents={"x1": mk("X", "x1", ["archive"]),
+                                            "x2": mk("X", "x2", ["docs"])})
+                state["units"]["W"] = {"state": "RUNNING", "attempt_dir": str(self.tmp / "w0"),
+                                       "attempt_launch_intents": {"w0": mk("W", "w0", w)}}
+                calls.clear()
+                with mock.patch.object(SADV.SS, "save_state"), \
+                        mock.patch.object(SADV.SE, "_receipt_reason",
+                                          return_value=U.REASON_NO_OUTPUTS):
+                    run(state, [])
+                self.assertEqual(bool(calls), ok, calls)
+
+    def test_plan_only_edge_onto_live_unit_fails_closed_until_removed(self):
+        import swarm_continues as SCN
+        # Unsupported: a hand-ratified edge onto a RUNNING unit (`continue`
+        # refuses it). The live unit is never relaunched while the edge stands;
+        # removing the never-attempted declaration restores it.
+        state = self.guard()[1]
+        state["units"]["new"] = dict(copy.deepcopy(self.us), state="RUNNING",
+                                     attempt_dir=str(self.tmp / "n1"),
+                                     attempt_launch_intents={"n1": dict(
+                                         self.intent, unit_id="new", attempt_id="n1",
+                                         continues=EDGE, write_scopes=["src"])})
+        units = dict(self.units(), old=self.unit)
+        units["c"] = dict(units["new"], id="c", continues={"unit": "new", "attempt": "n1"})
+        self.assertRegex(SCN.launch_problem(units, state, "new"),
+                         "continued by 'c'.*removes or re-points the never-attempted")
+        self.assertIn("'RUNNING', not quiescent", SCN.launch_problem(units, state, "c"))
+        del units["c"]
+        self.assertIsNone(SCN.launch_problem(units, state, "new"))
+
+    def test_no_launch_path_submits_while_guard_refuses(self):
+        import swarm_advance as SADV
+        import unit as U
+        units = dict(self.units(), old=dict(self.unit))
+        for x in ("old", "new"):
+            units[x].update(provider_resume={"max": 1}, continuation={"max": 1}, max_attempts=2)
+        attempt, d = str(self.tmp / "runs/new/n1"), str(self.state_dir)
+        fake = lambda u, *a, **k: (self.calls.append(u["id"]) or "engine-x", None)
+        paths = {
+            "dispatch": lambda st, r: SADV._dispatch_ready_units(
+                {}, units, st, d, str(self.tmp / "runs"), True, None, None, {}, None, r, fake),
+            "recover": lambda st, r: SADV._recover_unbound_attempts(
+                units, st, d, False, {}, None, r, fake),
+            "resume": lambda st, r, x="new": SADV._handle_post_check_deadline_and_resume(
+                x, units[x], st["units"][x], st, d, SADV.FAILED, None, "FAILED",
+                "RUNNING", False, (), r, units=units),
+            "nudge": lambda st, r, x="new": SADV._settle_incomplete_attempt(
+                x, units[x], st["units"][x], st, d, SADV.INCOMPLETE, None, 0,
+                lambda *a: self.calls.append(x), r, units=units),
+            # A retry only clears attempt_dir; the guarded dispatch resubmits.
+            "retry": lambda st, r, x="new": (SADV._apply_retry_and_teardown(
+                x, units[x], st["units"][x], st, d, st["units"][x]["attempt_dir"],
+                "PREEMPTED", "ALLOCATED", None, None, False, ("PREEMPTED",), 1, (),
+                None, r), paths["dispatch"](st, r))}
+        with self.assertRaises(TypeError):  # every resume caller passes the plan units
+            SADV._settle_incomplete_attempt("new", {}, {}, {}, d, 0, None, 0, None, [])
+        with mock.patch.object(SADV.SS, "save_state"), \
+                mock.patch.object(SADV.SW, "reconcile_orphan", return_value=(None, "gone")), \
+                mock.patch.object(SADV.SP, "_git", side_effect=lambda r, *a, _git=SADV.SP._git,
+                                  **k: (0, "", "") if "show-ref" in a else _git(r, *a, **k)), \
+                mock.patch.object(SADV.SPRS, "maybe_resume",
+                                  side_effect=lambda *a: self.calls.append(a[1])), \
+                mock.patch.object(SADV.SE, "_receipt_reason", return_value=U.REASON_NO_OUTPUTS), \
+                mock.patch.object(SADV.SP, "_dispatch_target_for_advance", return_value=({}, None)), \
+                mock.patch.object(SADV.SP, "_dispatch_source_identity", return_value=({}, None)):
+            for name, run in paths.items():
+                for old, expected in (({}, ["new"]), ({"state": "RUNNING"}, []),
+                                      ({"state": None, "attempt_dir": None}, [])):
+                    with self.subTest(path=name, old=old):
+                        _, state = self.guard(**old)
+                        if name != "dispatch":
+                            state["units"]["new"].update(
+                                state="ALLOCATED", attempt_dir=attempt, incomplete_since=0,
+                                attempt_launch_intents={"n1": dict(
+                                    self.intent, unit_id="new", attempt_id="n1", continues=EDGE)})
+                        self.calls, report = [], []
+                        run(state, report)
+                        self.assertEqual(self.calls, expected, report)
+                # Reverse direction: a continued predecessor is never relaunched,
+                # even once a ratified edit replaced a RUNNING successor's edge.
+                for edited in (False, True):
+                    with self.subTest(path=name, reverse=True, edited=edited):
+                        _, state = self.guard(state=None, attempt_dir=None)
+                        state["units"]["new"].update(state="READY_FOR_PR", attempt_dir=attempt)
+                        if edited:
+                            units["new"] = dict(units["new"], needs=["old"])
+                            del units["new"]["continues"]
+                            state["units"]["new"].update(state="RUNNING", attempt_launch_intents={
+                                "n1": dict(self.intent, unit_id="new", attempt_id="n1",
+                                           continues=EDGE)})
+                        if name != "dispatch":
+                            state["units"]["old"].update(
+                                state="ALLOCATED", incomplete_since=0, job_id=None,
+                                attempt_dir=str(self.attempt))
+                        self.calls, report = [], []
+                        run(state, report) if name in ("dispatch", "recover") else run(
+                            state, report, "old")
+                        units["new"] = dict(units["new"], continues=dict(EDGE))
+                        units["new"].pop("needs", None)
+                        self.assertEqual(self.calls, [])
+                        self.assertIn("continued by 'new'", "\n".join(report))
+
+
+for _name in ("git", "commit", "save", "run_cli", "continuation", "result_unit",
+              "snapshot", "assert_refusal", "plan_now", "mapped_draft",
+              "dependents", "published"):
+    setattr(ScopedContinuationTests, _name, ContinueCommandTests.__dict__[_name])
 
 
 if __name__ == "__main__":

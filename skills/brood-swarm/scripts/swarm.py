@@ -1019,7 +1019,7 @@ def advance(plan, state, state_dir, root, dry_run, max_new=None,
         if SADV._handle_post_check_deadline_and_resume(
                 uid, u, us, state, state_dir, rc, protocol_problem,
                 checked_state, previous, dry_run, WORKTREE_CLEANUP_STATES,
-                report):
+                report, units=units):
             continue
 
         SADV._apply_convergence_gate(
@@ -1029,7 +1029,7 @@ def advance(plan, state, state_dir, root, dry_run, max_new=None,
 
         if SADV._settle_incomplete_attempt(
                 uid, u, us, state, state_dir, rc, protocol_problem,
-                SETTLE_S, maybe_continue, report):
+                SETTLE_S, maybe_continue, report, units=units):
             continue
         SADV._apply_retry_and_teardown(
             uid, u, us, state, state_dir, attempt, rc, previous,
