@@ -605,7 +605,7 @@ def snapshot_problems(board, fields):
 
 def choose_challenges(snap, files, board_id, manifest_sha):
     """One hidden line per populated stratum (digest only); never the predictable generated
-    phase-manifest.json."""
+    phase-manifest.json. A long line is asked as a bounded code-point slice (audit.py)."""
     out = []
     for stratum in STRATA:
         pool = [dict(f, in_scope=True) for f in files if f["stratum"] == stratum
@@ -880,8 +880,9 @@ def packet_values(board, meta):
     return {"snapshot": str(Path(board) / "snapshot"),
             "manifest": str(Path(board) / "snapshot" / "provenance_index.json"),
             "phase_id": fields["phase_id"], "commit": fields["commit"],
-            "challenges": "\n".join("- `%(stratum)s`: file `%(path)s`, line %(line)d" % c
-                                    for c in fields["read_challenges"])}
+            "challenges": "\n".join("- `%s`: file `%s`, line %d: %s" % (
+                c["stratum"], c["path"], c["line"], audit.challenge_request(c))
+                for c in fields["read_challenges"])}
 
 
 def seat_attachments(board):

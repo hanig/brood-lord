@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -30,6 +31,9 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 LOCATION = re.compile(r"^(?P<path>.+?)(?::(?P<start>\d+)(?:-(?P<end>\d+))?)?$")
 BINARY_PROBE = 8192
 CHALLENGE_MIN_CHARS = 12
+# A stripped line longer than this is challenged on a contiguous slice of at most this many
+# Unicode code points, not the whole line.
+CHALLENGE_MAX_CODE_POINTS = 320
 VERDICT_NAME = "audit-verdict.json"
 RATIFY_TAG = "ratification: "
 
@@ -249,9 +253,38 @@ def snapshot_problems(board, audit_meta=None):
     return problems
 
 
+def _challenge_span(line, seed):
+    """Zero-based [start, end) code-point slice of a long line, or None: at most
+    CHALLENGE_MAX_CODE_POINTS wide, starting and ending on a non-space code point that
+    splits no combining mark, with CHALLENGE_MIN_CHARS non-space code points inside, so a
+    padded line never yields a blank range. Linear in the line's length."""
+    n, width = len(line), CHALLENGE_MAX_CODE_POINTS
+    space = [c.isspace() for c in line]
+    combining = [unicodedata.combining(c) != 0 for c in line] + [False]
+    dense = [0]
+    for blank in space:
+        dense.append(dense[-1] + (not blank))
+    last_end, ends = -1, []  # ends[i]: the largest valid exclusive end <= i
+    for i in range(n + 1):
+        if i and not space[i - 1] and not combining[i]:
+            last_end = i
+        ends.append(last_end)
+    starts = [s for s in range(n - width + 1) if not space[s] and not combining[s]
+              and ends[s + width] > s and
+              dense[ends[s + width]] - dense[s] >= CHALLENGE_MIN_CHARS]
+    if not starts:
+        return None
+    start = starts[seed % len(starts)]
+    return start, ends[start + width]
+
+
 def choose_challenge(snap, files, board_id, tree_sha):
-    """In-scope line seeded by sha256(board_id:tree_sha); keeps location, digest."""
-    seed = int(sha256_bytes(("%s:%s" % (board_id, tree_sha)).encode()), 16)
+    """In-scope line seeded by sha256(board_id:tree_sha); keeps location, digest. A line
+    whose stripped text exceeds CHALLENGE_MAX_CODE_POINTS is asked as a seeded slice with
+    explicit zero-based [start, end) code-point offsets, hashed exactly as UTF-8."""
+    key = "%s:%s" % (board_id, tree_sha)
+    seed = int(sha256_bytes(key.encode()), 16)
+    span_seed = int(sha256_bytes((key + ":span").encode()), 16)
     long_lines, short_lines = [], []
     for item in files:
         try:
@@ -270,15 +303,50 @@ def choose_challenge(snap, files, board_id, tree_sha):
     if not pool:
         raise AuditError("no non-empty text line in scope; a code-audit "
                          "board needs one to check that seats read files")
-    path, number, line = pool[seed % len(pool)]
-    return {"path": path, "line": number,
-            "expected_sha256": sha256_bytes(line.strip().encode("utf-8"))}
+    # The seeded line, or the next one when a long line has no usable slice.
+    for step in range(len(pool)):
+        path, number, line = pool[(seed + step) % len(pool)]
+        if len(line.strip()) <= CHALLENGE_MAX_CODE_POINTS:
+            return {"path": path, "line": number,
+                    "expected_sha256": sha256_bytes(line.strip().encode("utf-8"))}
+        span = _challenge_span(line, span_seed)
+        if span:
+            return {"path": path, "line": number, "start": span[0], "end": span[1],
+                    "expected_sha256": sha256_bytes(line[span[0]:span[1]].encode("utf-8"))}
+    raise AuditError("no in-scope text line yields a nontrivial read challenge")
+
+
+def _offset(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def challenge_passed(challenge, answer):
-    return isinstance(answer, str) and isinstance(challenge, dict) and \
-        sha256_bytes(answer.strip().encode("utf-8")) == \
-        challenge.get("expected_sha256")
+    """A slice challenge (start/end present) needs exactly those code points; malformed
+    coordinates fail and never fall back to the whole-line rule older boards keep."""
+    if not isinstance(answer, str) or not isinstance(challenge, dict):
+        return False
+    if "start" in challenge or "end" in challenge:
+        start, end = challenge.get("start"), challenge.get("end")
+        if not (_offset(start) and _offset(end) and
+                0 <= start < end <= start + CHALLENGE_MAX_CODE_POINTS) or \
+                len(answer) != end - start:
+            return False
+    else:
+        answer = answer.strip()
+    try:
+        data = answer.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate from a JSON escape
+        return False
+    return sha256_bytes(data) == challenge.get("expected_sha256")
+
+
+def challenge_request(challenge):
+    """What a packet asks of a seat for one challenge (never the text or its digest)."""
+    if "start" in challenge or "end" in challenge:
+        return ("only Unicode code points [%s, %s) of that line (zero-based offsets, end "
+                "exclusive; code points, not bytes), copied verbatim with nothing added "
+                "or trimmed" % (challenge.get("start"), challenge.get("end")))
+    return "that whole line"
 
 
 def render_manifest_md(manifest):
@@ -390,6 +458,7 @@ def packet_values(board, meta):
             "manifest": str(Path(board) / "repo-manifest.md"),
             "challenge_path": audit["read_challenge"]["path"],
             "challenge_line": str(audit["read_challenge"]["line"]),
+            "challenge_request": challenge_request(audit["read_challenge"]),
             "commit": audit["commit"], "scope_kind": audit["scope"]["kind"],
             "focus": ", ".join(audit["scope"]["focus"]) or "(whole repository)"}
 
