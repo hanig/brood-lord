@@ -394,6 +394,48 @@ class Boundaries(Base):
             audit.verify_boundaries(self.board, self.meta(), "ratify pre")  # between phases
 
 
+def fake_transport(reply):
+    """A fake run_route: each call is one launch, answered by reply(seat, packet)."""
+    calls = []
+
+    def fake(route, packet, images, workdir, *args, **kw):
+        seat = Path(workdir).parts[-3]  # launches/<seat>/<slot>/work
+        calls.append(seat)
+        return True, "x" * 200 + "\n```json\n%s\n```\n" % json.dumps(
+            reply(seat, packet)), "", 0
+    return calls, fake
+
+
+class Budget(Base):
+    def test_rounds_and_ratify_share_a_budget_and_need_round0_evidence(self):
+        self.assertIsNone(self.new()[0])
+        wrong = {"google"}  # parses as JSON, but misses the read challenge
+
+        def reply(seat, packet):
+            if "approve_with_reservations" in packet:
+                return {"vote": "approve"}
+            return self.answer(**({"read_challenge_line": "no"} if seat in wrong else {}))
+        calls, fake = fake_transport(reply)
+        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [
+            {"id": "C1", "statement": "F1 is real", "origin_finding_ids": ["openai:F1"]}]}))
+        (self.board / "statement.md").write_text("No defect found.")
+        with mock.patch.object(C, "run_route", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertTrue(C.read_post(self.board, 0, "google")["meta"]["json_ok"])
+            self.assertEqual(audit.evidence_gaps(self.board, self.meta(), 0),
+                             ["google: failed the read challenge"])
+            for argv in (["round", str(self.board), "1"], ["ratify", str(self.board)]):
+                self.assertEqual(run(argv)[0], 5, argv)
+            wrong.clear()
+            self.assertIsNone(run(["round", str(self.board), "0", "--seats", "google",
+                                   "--force"])[0])
+            self.assertIsNone(run(["ratify", str(self.board)])[0])
+            code = run(["ratify", str(self.board), "--seats", "google", "--pass", "1"])[0]
+        self.assertEqual(code, 5)  # google's one extra went to round 0
+        self.assertEqual(sorted(calls), sorted(SEATS * 2 + ["google"]))
+        self.assertEqual(self.verdict()["status"], "clean")
+
+
 class Verdicts(Base):
     def setUp(self):
         super().setUp()
