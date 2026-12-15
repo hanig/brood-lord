@@ -1378,7 +1378,8 @@ class TestDeclaredExecutionInputs(Base):
         v = self.build(worktree=False, refs=1, runs=2)
         self.check(v, "INVALID", "the run1 receipt is outside the allowed roots", "--root",
                    self.tmp / "other-runs", *self.LARGE)
-        (self.project / "plan.json").write_text("{}")
+        with open(self.project / "plan.json", "a") as fh:
+            fh.write("\n")  # Still declares G, but is not the plan the verdict pinned.
         self.check(v, "INVALID", "no verified live plan pin", *self.LARGE)
         v["plan_sha256"] = None
         v["pinned_specs"].pop()
