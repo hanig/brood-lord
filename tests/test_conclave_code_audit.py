@@ -75,6 +75,20 @@ def post(board, k, seat, data=None, failed=False, sub="r%d"):
         (folder / (seat + ".md")).write_text(json.dumps(data))
 
 
+def challenge_answer(board, challenge):
+    """The raw LF-split line (one based), or its [start, end) code-point slice."""
+    line = (Path(board) / "snapshot" / challenge["path"]).read_bytes().split(
+        b"\n")[challenge["line"] - 1].decode("utf-8")
+    return line[challenge["start"]:challenge["end"]] if "start" in challenge else line
+
+
+def long_line(size):
+    """One compact JSON line of exactly `size` code points, with non-ASCII text."""
+    body = "".join("%d:\u00e9\U0001f600 " % i for i in range(size))
+    line = json.dumps({"note": ""}, separators=(",", ":"))
+    return line[:-2] + body[:size - len(line)] + line[-2:]
+
+
 def finding(fid="F1", location="src/eval.py:3-5"):
     return {"id": fid, "title": "test rows leak into scaling",
             "location": location, "symbol": "compute_metric",
@@ -114,10 +128,8 @@ class Base(unittest.TestCase):
         return json.loads((self.board / "board.json").read_text())
 
     def answer(self, **over):
-        challenge = self.meta()["audit"]["read_challenge"]
-        line = (self.board / "snapshot" / challenge["path"]).read_text(
-        ).split("\n")[challenge["line"] - 1]
-        data = {"read_challenge_line": line, "bottom_line": "b",
+        data = {"read_challenge_line": challenge_answer(
+                    self.board, self.meta()["audit"]["read_challenge"]), "bottom_line": "b",
                 "inspected_scope": ["src", "."],
                 "uninspected_note": "", "findings": []}
         data.update(over)
@@ -225,6 +237,94 @@ class Pinning(Base):
         (self.root / "l.py").write_bytes(b"# coding: latin-1\ns = '\xe9'\n")
         self.assertEqual(audit.choose_challenge(self.root, [{"path": "l.py", "in_scope": True}],
                                                 "b", "t")["line"], 1)
+
+
+class LongLines(Base):
+    """A 24,808-code-point compact line is challenged on a bounded slice end to end."""
+
+    def setUp(self):
+        super().setUp()
+        self.line = long_line(24808)
+        self.assertEqual(len(self.line), 24808)
+        (self.repo / "src" / "blob.json").write_bytes((self.line + "\n").encode("utf-8"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "long line")
+        code, out = self.new("--focus", "src/blob.json")
+        self.assertIsNone(code, out)
+
+    def round0(self, answers):
+        calls = []
+
+        def fake(seat_key, seat, packet, images, out_dir, *args, **kw):
+            calls.append(packet)
+            post(self.board, 0, seat_key, self.answer(**answers.get(seat_key, {})))
+            return {"seat": seat_key, "attempts": [], "harness": "lor",
+                    "route_model": "m", "effort": "high", "seconds": 0, "urls": 1, "json_ok": True}
+        with mock.patch.object(C, "run_seat", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+        return calls
+
+    def test_slice_packet_response_and_verdict(self):
+        challenge = self.meta()["audit"]["read_challenge"]
+        start, end = challenge["start"], challenge["end"]
+        self.assertEqual((challenge["path"], challenge["line"]), ("src/blob.json", 1))
+        self.assertTrue(0 <= start < end <= start + 320)
+        text = self.line[start:end]
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                         challenge["expected_sha256"])
+        self.assertNotIn(text, (self.board / "board.json").read_text())
+        packets = self.round0({})
+        for packet in packets:
+            self.assertIn("Read file `src/blob.json` at line 1 inside the snapshot", packet)
+            self.assertIn("code points [%d, %d) of that line" % (start, end), packet)
+            self.assertIn("exact text of the requested line or code-point range", packet)
+            for secret in (text, challenge["expected_sha256"], self.line.strip()):
+                self.assertNotIn(secret, packet)
+        self.votes()
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "clean", verdict["incomplete_reasons"])
+        self.assertTrue(all(r["read_challenge_passed"] for r in verdict["roster"]))
+        self.assertEqual(audit.verify_verdict(self.board, verdict), [])
+
+    def test_wrong_full_or_padded_answers_fail_and_coverage_still_gates(self):
+        challenge = self.meta()["audit"]["read_challenge"]
+        text = self.line[challenge["start"]:challenge["end"]]
+        flip = text[:-1] + ("x" if text[-1] != "x" else "y")
+        for wrong in (self.line, self.line + "\n", " " + text, text + " ", flip):
+            self.round0({"google": {"read_challenge_line": wrong}})
+            self.votes()
+            verdict = self.verdict()
+            self.assertEqual([r["read_challenge_passed"] for r in verdict["roster"]],
+                             [True, False, True, True], repr(wrong[:30]))
+            self.assertEqual(verdict["status"], "incomplete")
+            for seat in SEATS:  # so the next round reruns every seat
+                (self.board / "r0" / (seat + ".md")).unlink()
+        self.round0({"meta": {"inspected_scope": ["src/eval.py"]}})
+        verdict = self.verdict()
+        self.assertTrue(all(r["read_challenge_passed"] for r in verdict["roster"]))
+        self.assertIn("meta: inspected_scope omits 1 in-scope file(s): src/blob.json",
+                      verdict["incomplete_reasons"])
+
+    def test_old_whole_line_board_renders_and_verifies_as_before(self):
+        meta = self.meta()
+        old = {"path": "src/blob.json", "line": 1, "expected_sha256":
+               hashlib.sha256(self.line.strip().encode("utf-8")).hexdigest()}
+        meta["audit"]["read_challenge"] = old  # what a board from before slices stored
+        (self.board / "board.json").write_text(json.dumps(meta, indent=2))
+        self.assertIsNone(run(["round", str(self.board), "0", "--dry-run"])[0])
+        packet = (self.board / "r0" / "packets" / "openai.md").read_text()
+        self.assertIn("at line 1 inside the snapshot directory and place in read_challenge_line "
+                      "in your JSON the exact text of that whole line.", packet)
+        self.assertNotIn("code points [", packet)
+        self.assertNotIn(self.line, packet)
+        for seat in SEATS:
+            post(self.board, 0, seat, self.answer(read_challenge_line=" " + self.line + " "))
+        self.votes()
+        self.seal()
+        self.assertIn("audit verdict: clean", run(["verdict", str(self.board)])[1])
+        self.assertIsNone(run(["verdict", str(self.board), "--verify"])[0])
+        post(self.board, 0, "meta", self.answer(read_challenge_line=self.line[:320]))
+        self.assertFalse(audit.compute_verdict(self.board)["roster"][3]["read_challenge_passed"])
 
 
 class Boundaries(Base):
