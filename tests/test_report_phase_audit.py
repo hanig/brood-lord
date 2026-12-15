@@ -1405,6 +1405,133 @@ class TestDeclaredExecutionInputs(Base):
         self.G.mkdir()
         self.check(v, "STALE", "NOT_REGULAR", *self.LARGE)
 
+    def test_repeated_authority_needs_distinct_receipt_files(self):
+        runs = self.tmp / "runs"
+
+        def reuse(v, spelling):  # run2's pin names run1's receipt file
+            first = Path(v["pinned_receipts"][0]["path"])
+            other = runs / "run2" / spelling
+            if spelling == "hard.json":
+                os.link(first, other)
+            elif spelling == "alias.json":
+                other.symlink_to(first)
+            else:
+                other = first if spelling == "same" else runs / "run2" / ".." / "run1" / first.name
+            v["pinned_receipts"][1].update(path=str(other), sha256=sha(first))
+
+        for spelling in ("same", "dotdot", "alias.json", "hard.json"):
+            for results in ("drop", "borrow"):
+                for worktree, refs, runs_n, status in ((True, 8, 9, "INVALID"), (False, 8, 9, "INVALID"),
+                                                       (True, 0, 2, "STALE")):
+                    with self.subTest(spelling=spelling, results=results, refs=refs, wt=worktree):
+                        v = self.build(worktree, refs, runs_n)
+                        reuse(v, spelling)
+                        art = v["pinned_artifacts"]
+                        if results == "drop":
+                            del art[1]
+                        else:
+                            art[1] = dict(art[0], source_run_id="run2")
+                        try:
+                            self.check(v, status, "shares its receipt file", *self.LARGE)
+                        finally:
+                            for p in runs.glob("run2/*.json"):
+                                if p.name != "verification.json":
+                                    p.unlink()
+        v = self.build(True, 8, 9)
+        self.check(dict(v, pinned_artifacts=[]), "INVALID", "receipted result artifacts", *self.LARGE)
+        self.check(v, "PASS", None, *self.LARGE)  # 8 distinct consumers, one other receipt
+
+    def test_worktree_must_be_detached_and_relative_pointers_follow_git(self):
+        attached = self.tmp / "worktrees" / "attached"
+        git(self.R, "worktree", "add", "-q", "-b", "exec-branch", str(attached), self.H)
+        self.check(self.build(root=attached), "STALE", "is not detached")
+        relative = self.tmp / "worktrees" / "relative"
+        try:
+            git(self.R, "worktree", "add", "-q", "--relative-paths", "--detach", str(relative), self.H)
+        except subprocess.CalledProcessError:
+            self.skipTest("this Git cannot write relative worktree pointers")
+        self.assertFalse(os.path.isabs((self.R / ".git" / "worktrees" / "relative" / "gitdir")
+                                       .read_text().strip()))
+        self.check(self.build(root=relative), "PASS")
+
+    def test_reference_input_stays_disjoint_from_other_evidence(self):
+        def declare(v, path, run="run1", role="aux"):
+            entry = {"role": role, "path": str(path), "size_bytes": Path(path).stat().st_size,
+                     "sha256": sha(path), "source_run_id": None}
+            self.units[int(run[3:])]["inputs"].append(str(path))
+            self.prov[run]["inputs"].append(entry)
+            v["pinned_binary_artifacts"].append(dict(entry, digest_source="reverified"))
+
+        def output(v, name, make):
+            target = self.tmp / "runs" / "run2" / name
+            make(target)
+            self.prov["run2"]["outputs"].append({"path": name, "sha256": sha(self.G)})
+
+        untracked = self.W / "scripts" / "helper.py"
+        untracked.write_text("print('helper')\n")
+        (self.project / "notes.txt").write_text("notes\n")
+        other = self.tmp / "worktrees" / "other"  # a worktree of R that no driver uses
+        git(self.R, "worktree", "add", "-q", "--detach", str(other), self.H)
+        unpinned = self.tmp / "runs" / "run3" / "verification.json"  # a run the verdict omits
+        unpinned.parent.mkdir(parents=True)
+        unpinned.write_text("{}")
+        cases = {
+            "inside a worktree of a declared code repo": [
+                lambda v: declare(v, self.W / "README.md"), lambda v: declare(v, untracked),
+                lambda v: declare(v, other / "README.md")],
+            "inside the project roots": [
+                lambda v: declare(v, self.R / "README.md", run="run2"),
+                lambda v: declare(v, unpinned), lambda v: declare(v, self.project / "notes.txt")],
+            "declared as an output": [lambda v: self.units.append(
+                {"id": "run3", "kind": "slurm", "phase": "phaseX", "outputs": [str(self.G)]})],
+            "is also the pinned path": [
+                lambda v: output(v, "alias.out", lambda t: t.symlink_to(self.G)),
+                lambda v: output(v, "hard.out", lambda t: os.link(self.G, t)),
+                lambda v: (os.link(self.G, self.tmp / "runs" / "run2" / "copy.out"),
+                           v["pinned_artifacts"].append(dict(v["pinned_artifacts"][1], path=str(
+                               self.tmp / "runs" / "run2" / "copy.out"), sha256=sha(self.G)))),
+                lambda v: (os.link(self.G, self.G.with_name("twin.out")),
+                           declare(v, self.G.with_name("twin.out"), run="run2", role="twin"))],
+        }
+        for text, mutations in cases.items():
+            for n, mutate in enumerate(mutations):
+                with self.subTest(text=text, case=n):
+                    v = self.build(True, 1, 2)
+                    mutate(v)
+                    try:
+                        self.check(self.seal(v), "INVALID", text, *self.LARGE)
+                    finally:
+                        for p in [*(self.tmp / "runs" / "run2").glob("*.out"), *self.G.parent.glob("*.out")]:
+                            p.unlink()
+        table = self.tmp / "reference" / "table.bin"  # role and name are data, not magic
+        table.write_bytes(b"\x00\x01")
+        v = self.build(True, 1, 2)
+        declare(v, table, run="run2", role="annotation")
+        self.check(self.seal(v), "PASS", None, *self.LARGE)
+
+    def test_only_the_exception_scrubs_process_local_git_config(self):
+        probe = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "brood.probe",
+                 "GIT_CONFIG_VALUE_0": "seen"}
+        seen = []
+        real = subprocess.run
+
+        def spy(argv, **kw):
+            if "--literal-pathspecs" in argv:  # phase_audit_check's own Git reads
+                seen.append((argv[argv.index("-C") + 2:], kw["env"].get("GIT_CONFIG_COUNT")))
+            return real(argv, **kw)
+
+        with mock.patch.dict(os.environ, probe):
+            self.assertEqual(PA._git(str(self.R), "config", "--get", "brood.probe"), b"seen\n")
+            self.assertIsNone(PA._git(str(self.R), "config", "--get", "brood.probe", scrub=True))
+            with mock.patch.object(PA.subprocess, "run", spy):
+                self.check(self.build(worktree=False), "PASS")
+                self.assertTrue(seen and all(env == "1" for _, env in seen), seen)
+                seen.clear()
+                self.check(self.build(), "PASS")
+        exception = [(args[0], env) for args, env in seen if args[0] in ("rev-parse", "status", "ls-tree")]
+        self.assertEqual({cmd for cmd, _ in exception}, {"rev-parse", "status", "ls-tree"})
+        self.assertFalse(any(env for _, env in exception), seen)
+
 class TestIndependenceAndDeclarations(unittest.TestCase):
     def test_checker_imports_only_stdlib_and_its_own_skill(self):
         tree = ast.parse((SCRIPTS / "phase_audit_check.py").read_text())

@@ -487,9 +487,10 @@ def _check_receipt(row, path, phase_id, drivers, results, project_dir):
     return None
 
 
-def _git(repo, *args):
-    # Fixed argv; ambient repository redirection never chooses what is read.
-    env = {k: v for k, v in os.environ.items() if k not in GIT_REDIRECTS}
+def _git(repo, *args, scrub=False):
+    # Fixed argv. Only the exceptions' reads (SCRUB) drop ambient repository
+    # redirection; ordinary reads keep the caller's Git environment unchanged.
+    env = {k: v for k, v in os.environ.items() if not (scrub and k in GIT_REDIRECTS)}
     try:
         return subprocess.run(
             ["git", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs",
@@ -500,8 +501,8 @@ def _git(repo, *args):
         return None
 
 
-def _has_commit(repo, oid):
-    return _git(repo, "cat-file", "-t", oid) == b"commit\n"
+def _has_commit(repo, oid, scrub=False):
+    return _git(repo, "cat-file", "-t", oid, scrub=scrub) == b"commit\n"
 
 
 def _rel_ok(rel):
@@ -527,12 +528,12 @@ def _check_blob(row, path, verify_large, repo_roots):
     return _blob_problem(row, path, verify_large, repo)
 
 
-def _blob_problem(row, path, verify_large, repo):
+def _blob_problem(row, path, verify_large, repo, scrub=False):
     oid, rel = row["git_commit"], row["repo_relpath"]
-    if not repo or not _has_commit(repo, oid):
+    if not repo or not _has_commit(repo, oid, scrub):
         return _issue("COMMIT_MISSING", path, "commit %s not found in local repo" % oid)
     ref = "%s:%s" % (oid, rel)
-    entry = _git(repo, "ls-tree", "-z", "-l", oid, "--", rel) or b""
+    entry = _git(repo, "ls-tree", "-z", "-l", oid, "--", rel, scrub=scrub) or b""
     meta, _, name = entry.partition(b"\t")
     fields = meta.split()
     if (len(fields) != 4 or name != os.fsencode(rel) + b"\0"
@@ -541,7 +542,7 @@ def _blob_problem(row, path, verify_large, repo):
     size = int(fields[3])
     if size > SMALL_LIMIT and not verify_large:
         return _issue("OVERSIZE", path, "use --verify-large-digests for " + ref)
-    blob = _git(repo, "cat-file", "blob", ref)
+    blob = _git(repo, "cat-file", "blob", ref, scrub=scrub)
     if blob is None or len(blob) != size:
         return _issue("UNREADABLE", path, "could not read committed blob " + ref)
     if hashlib.sha256(blob).hexdigest() != row["sha256"]:
@@ -571,39 +572,45 @@ def _plan_unit(units, run_id, phase_id):
     return unit, None
 
 
+def _rev(path, *args):
+    """One scrubbed `git rev-parse` line from PATH, or None."""
+    out = _git(path, "rev-parse", *args, scrub=True)
+    return os.fsdecode(out[:-1]) if out and out.endswith(b"\n") else None
+
+
+def _common(path):
+    out = _rev(path, "--git-common-dir")
+    return out and os.path.realpath(os.path.join(path, out))
+
+
 def _linked_worktree(w, commit, repos):
-    """(repo, why): W is a clean registered linked worktree of a declared repo at COMMIT.
+    """(repo, why): W is a clean registered detached linked worktree of a declared repo at COMMIT.
 
     REPOS are the declared code-unit repo paths; every Git read here goes
     through _git's fixed argv and scrubbed environment.
     """
-    def rev(path, *args):
-        out = _git(path, "rev-parse", *args)
-        return os.fsdecode(out[:-1]) if out and out.endswith(b"\n") else None
-
-    def common(path):
-        out = rev(path, "--git-common-dir")
-        return out and os.path.realpath(os.path.join(path, out))
-
-    if os.path.realpath(w) != w or not os.path.isdir(w) or rev(w, "--show-toplevel") != w:
+    if os.path.realpath(w) != w or not os.path.isdir(w) or _rev(w, "--show-toplevel") != w:
         return None, "%s is not a canonical Git worktree root" % w
-    shared = common(w)
-    repo = next((top for r in repos for top in [rev(r, "--show-toplevel")]
-                 if shared and top and common(top) == shared), None)
+    shared = _common(w)
+    repo = next((top for r in repos for top in [_rev(r, "--show-toplevel")]
+                 if shared and top and _common(top) == shared), None)
     if repo is None:
         return None, "%s shares no Git common directory with a declared code repo" % w
-    admin = os.path.realpath(rev(w, "--absolute-git-dir") or "/")
+    admin = os.path.realpath(_rev(w, "--absolute-git-dir") or "/")
     try:
         with open(os.path.join(admin, "gitdir"), "rb") as fh:
             registered = os.fsdecode(fh.read(SMALL_LIMIT)).rstrip("\n")
     except OSError:
         registered = ""
-    if (os.path.dirname(admin) != os.path.join(shared, "worktrees")
-            or os.path.realpath(os.path.dirname(registered)) != w):
+    # Git reads a relative back pointer relative to the administrative directory.
+    if (os.path.dirname(admin) != os.path.join(shared, "worktrees") or not registered
+            or os.path.realpath(os.path.dirname(os.path.join(admin, registered))) != w):
         return None, "%s is not a linked worktree registered in %s" % (w, repo)
-    if rev(w, "--verify", "-q", "HEAD^{commit}") != commit:
+    if _rev(w, "--symbolic-full-name", "HEAD") != "HEAD":
+        return None, "%s is not detached" % w
+    if _rev(w, "--verify", "-q", "HEAD^{commit}") != commit:
         return None, "%s HEAD is not %s" % (w, commit)
-    if _git(w, "status", "--porcelain", "-z", "--untracked-files=no") != b"":
+    if _git(w, "status", "--porcelain", "-z", "--untracked-files=no", scrub=True) != b"":
         return None, "%s has tracked changes" % w
     return repo, None
 
@@ -630,13 +637,28 @@ def _driver_authority(row, units, phase_id, receipt):
     return roots[0], None
 
 
-def _input_authority(path, rows, verdict, units, receipt, project_dir):
-    """Why PATH's null-source pins are not same-phase declared, receipted inputs."""
+def _identity(path):
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _input_authority(path, rows, verdict, units, receipt, project_dir, roots, repos):
+    """Why PATH's null-source pins are not same-phase declared, receipted external inputs."""
     if not _exact_path(path):
         return "a reference input needs an exact absolute path"
-    if any(_resolve(r["path"], project_dir) == path for key in PIN_ROWS for r in verdict[key]
-           if r["path"] is not None and not _reference_pin(key, r)):
+    others = [_resolve(r["path"], project_dir) for key in PIN_ROWS for r in verdict[key]
+              if r["path"] is not None and not _reference_pin(key, r)]
+    if path in others:
         return "%s is also pinned as other evidence" % path
+    peers = [_resolve(r["path"], project_dir) for key in PIN_ROWS for r in verdict[key]
+             if r["path"] is not None and r["path"] != path]
+    if any(isinstance(u.get("outputs"), list) and path in u["outputs"] for u in units):
+        return "%s is declared as an output in plan.json" % path
+    if any(_inside(path, root, resolve=False) for root in roots):
+        return "%s is inside the project roots, not an external reference input" % path
     consumers = []
     for run_id in sorted({r["run_id"] for r in verdict["pinned_receipts"]}):
         found, why = receipt(run_id)
@@ -646,9 +668,11 @@ def _input_authority(path, rows, verdict, units, receipt, project_dir):
         entries = {k: prov.get(k) for k in ("inputs", "outputs")}
         if not all(isinstance(v, list) for v in entries.values()):
             return "the %s receipt inputs or outputs are not lists" % run_id
-        if any(isinstance(o, dict) and _path_text(o.get("path")) and os.path.normpath(
-                os.path.join(receipt_dir, o["path"])) == path for o in entries["outputs"]):
+        outputs = [os.path.normpath(os.path.join(receipt_dir, o["path"])) for o in entries["outputs"]
+                   if isinstance(o, dict) and _path_text(o.get("path"))]
+        if path in outputs:
             return "%s is an output of %s" % (path, run_id)
+        peers += outputs
         hits = [e for e in entries["inputs"] if isinstance(e, dict) and _same(e.get("path"), path)]
         if not hits:
             continue
@@ -670,6 +694,13 @@ def _input_authority(path, rows, verdict, units, receipt, project_dir):
         return "consumers attest conflicting sizes or digests for %s" % path
     if os.path.realpath(path) != path:  # Touched only after authority names it.
         return "%s is an alias" % path
+    top = _rev(os.path.dirname(path), "--show-toplevel")
+    if top and _common(top) in {_common(r) for r in repos}:
+        return "%s is inside a worktree of a declared code repo" % path
+    ident = _identity(path)
+    clash = next((o for o in peers if ident and _identity(o) == ident), None)
+    if clash:
+        return "%s is also the pinned path or receipted output %s" % (path, clash)
     return None
 
 
@@ -683,7 +714,7 @@ def _exceptions(verdict, project_dir, roots):
     pinned promoted receipts read inside ROOTS, before any external path is
     touched. Nothing here widens ROOTS or trusts the verdict alone.
     """
-    found, plan_repos = {"drivers": {}, "inputs": set(), "why": {}}, None
+    found = {"drivers": {}, "inputs": set(), "why": {}}
     if verdict["status"] != "pass":
         return found
     # Only drivers the normal roots refuse; in-root drivers keep their own checks.
@@ -704,26 +735,34 @@ def _exceptions(verdict, project_dir, roots):
         problem = _issue("INVALID_PLAN", None, "plan.json has no units list of objects")
     plan_why = problem and "no verified live plan pin: %s" % problem["detail"]
 
+    def in_roots(row):
+        path = row["path"] is not None and _resolve(row["path"], project_dir)
+        return path if path and any(_inside(path, root) for root in roots) else None
+
+    # Each run's authority is its own receipt file: no shared path, alias or hardlink.
+    files = [_identity(p) for p in map(in_roots, verdict["pinned_receipts"]) if p]
+
     def receipt(run_id):
         if run_id not in receipts:
             rows = [r for r in verdict["pinned_receipts"] if r["run_id"] == run_id]
             path = _resolve(rows[0]["path"], project_dir) if len(rows) == 1 else None
             if path is None:
                 receipts[run_id] = None, "%s has %d pinned receipts" % (run_id, len(rows))
-            elif not any(_inside(path, root) for root in roots):
+            elif not in_roots(rows[0]):
                 receipts[run_id] = None, "the %s receipt is outside the allowed roots" % run_id
+            elif files.count(_identity(path) or ()) > 1:
+                receipts[run_id] = None, "the %s receipt shares its receipt file with another pinned run" % run_id
             else:
                 prov, issue = _load_receipt(rows[0], path, phase_id)
                 receipts[run_id] = (None, issue["detail"]) if issue else ((prov, path), None)
         return receipts[run_id]
 
+    plan_repos = [] if plan_why else [CA._canonical(u["repo"], project_dir) for u in units
+                                      if u.get("kind") == "code" and _text(u.get("repo"))]
     for i in drivers:
         row = verdict["pinned_scripts"][i]
         w, why = (None, plan_why) if plan_why else _driver_authority(row, units, phase_id, receipt)
         if not why:
-            if plan_repos is None:
-                plan_repos = [CA._canonical(u["repo"], project_dir) for u in units
-                              if u.get("kind") == "code" and _text(u.get("repo"))]
             key = (w, row["git_commit"])
             links[key] = links.get(key) or _linked_worktree(w, row["git_commit"], plan_repos)
             repo, why = links[key]
@@ -736,7 +775,7 @@ def _exceptions(verdict, project_dir, roots):
             found["drivers"][i] = repo
     for path, rows in refs.items():
         why = plan_why or _input_authority(path, [verdict["pinned_binary_artifacts"][i] for i in rows],
-                                           verdict, units, receipt, project_dir)
+                                           verdict, units, receipt, project_dir, roots, plan_repos)
         for i in rows:
             if why:
                 found["why"][("pinned_binary_artifacts", i)] = why
@@ -777,7 +816,7 @@ def check_freshness(verdict, project_dir, verify_large=False, *, repo_roots=(), 
             path = _resolve(row["path"], project_dir)
             if committed and i in exc["drivers"]:
                 # The authorized worktree's live bytes and its declared repo's blob.
-                problem = _blob_problem(row, path, verify_large, exc["drivers"][i]) or _check_pin(
+                problem = _blob_problem(row, path, verify_large, exc["drivers"][i], True) or _check_pin(
                     path, row["sha256"], limit=None if verify_large else SMALL_LIMIT)
             elif committed:
                 problem = _check_blob(row, path, verify_large, repo_roots)
