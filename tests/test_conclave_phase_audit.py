@@ -1351,13 +1351,17 @@ class Status(Base):
                 {"vote": "approve"} if "approve_with_reservations" in packet else self.answer())
             return True, "x" * 200 + "\n" + body, "", 0
         (self.board / "statement.md").write_text("No defect found.")
+        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [{"id": "C1"}]}))
         with mock.patch.object(C, "run_route", fake):
             self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertEqual(run(["round", str(self.board), "1", "--dry-run"])[0], 5)
             self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0),
                              ["s2: round 0 post is unparsed"])
             self.assertEqual(run(["ratify", str(self.board)])[0], 5)
             bare.clear()
             self.assertIsNone(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0])
+            # A dry run writes r1/ but launches nothing, so ratify needs round 0 only.
+            self.assertIsNone(run(["round", str(self.board), "1", "--dry-run"])[0])
             self.assertIsNone(run(["ratify", str(self.board)])[0])
             self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0], 5)
         self.assertEqual(len(calls), 9)
