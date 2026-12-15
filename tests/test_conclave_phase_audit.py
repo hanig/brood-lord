@@ -62,6 +62,12 @@ def write_post(folder, seat, data):
     (folder / (seat + ".md")).write_text(json.dumps(data))
 
 
+def challenge_answer(board, c):
+    """The raw LF-split line (one based), or its [start, end) code-point slice."""
+    line = (Path(board) / "snapshot" / c["path"]).read_bytes().split(b"\n")[c["line"] - 1].decode("utf-8")
+    return line[c["start"]:c["end"]] if "start" in c else line
+
+
 def finding(item="design_and_counts"):
     return {"id": "F1", "checklist_item": item, "title": "silent row cap",
             "location": "executed_scripts/run-a/driver/train.py:13", "mechanism": "rows truncated",
@@ -171,8 +177,7 @@ class Base(unittest.TestCase):
         return {x["code"] for x in self.prov()["hard"] + self.prov()["missing"]}
 
     def answer(self, **over):
-        lines = {c["stratum"]: (self.board / "snapshot" / c["path"]).read_text().split("\n")[c["line"] - 1]
-                 for c in self.meta()["audit"]["read_challenges"]}
+        lines = {c["stratum"]: challenge_answer(self.board, c) for c in self.meta()["audit"]["read_challenges"]}
         return dict({"read_challenge_lines": lines, "inspected_scope": ["."], "findings": [],
                      "checklist": {i: {"status": "pass", "citations": ["spec/PLAN.md:3"]}
                                    for i in P.CHECKLIST}}, **over)
@@ -403,6 +408,86 @@ class Board(Base):
         self.assertNotIn("$", packet.split("## Brief")[0])
         self.honest(votes=False, read_challenge_lines=dict(lines, receipts="wrong"))
         self.assertFalse(any(r["read_challenge_passed"] for r in P.round0_report(self.board, self.meta())))
+
+
+class LongLines(Base):
+    """Compact 24,808- and 16,591-code-point lines (an artifact and both receipts) are
+    challenged on bounded slices through the real packet and round-0 response paths."""
+
+    def build_long(self):
+        note = "".join("%d \u00e9\U0001f600" % i for i in range(30000))
+        (self.root / "runs" / "run-b" / "findings.json").write_text(json.dumps(
+            {"auc": 1, "note": note[:24808 - len('{"auc":1,"note":""}')]}, separators=(",", ":"), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        self.scenario()
+        self.long = {}
+        for run_id, path in self.runs.items():
+            path = path / "verification.json"
+            data = json.loads(path.read_text())
+            data["evidence"] = {"note": ""}
+            size = len(json.dumps(data, separators=(",", ":"), ensure_ascii=False))
+            data["evidence"]["note"] = note[:16591 - size]
+            line = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+            path.write_bytes((line + "\n").encode("utf-8"))
+            self.long[run_id] = line
+        self.long["findings"] = (self.runs["run-b"] / "findings.json").read_bytes().decode("utf-8").rstrip("\n")
+        self.assertEqual(sorted(len(x) for x in self.long.values()), [16591, 16591, 24808])
+        code, out = self.new()
+        self.assertIsNone(code, out)
+        self.assertEqual(self.codes(), set())
+        return {c["stratum"]: c for c in self.meta()["audit"]["read_challenges"]}
+
+    def test_long_strata_get_bounded_slices_end_to_end(self):
+        challenges = self.build_long()
+        self.assertEqual(list(challenges), list(P.STRATA))
+        for stratum in ("receipts", "artifacts"):
+            c = challenges[stratum]
+            self.assertEqual(set(c), {"stratum", "path", "line", "start", "end", "expected_sha256"})
+            raw = (self.board / "snapshot" / c["path"]).read_bytes().split(b"\n")[c["line"] - 1]
+            text = raw.decode("utf-8")[c["start"]:c["end"]]
+            self.assertIn(raw.decode("utf-8"), self.long.values())
+            self.assertTrue(0 < len(text) <= 320 and not text[0].isspace() and not text[-1].isspace())
+            self.assertEqual(sha(text.encode("utf-8")), c["expected_sha256"])
+        self.assertEqual(set(challenges["spec"]), {"stratum", "path", "line", "expected_sha256"})
+        self.assertIsNone(run(["round", str(self.board), "0", "--dry-run"])[0])
+        packet = (self.board / "r0" / "packets" / "s1.md").read_text()
+        answers = self.answer()["read_challenge_lines"]
+        for stratum, c in challenges.items():
+            self.assertIn("file `%s`, line %d: " % (c["path"], c["line"]), packet)
+            self.assertNotIn(c["expected_sha256"], packet)
+            self.assertNotIn(answers[stratum].strip(), packet)
+            if "start" in c:
+                self.assertIn("code points [%d, %d) of that line" % (c["start"], c["end"]), packet)
+        self.assertIn("exact text of the code-point range", packet)
+        self.assertNotIn("$", packet.split("## Brief")[0])
+
+        def fake(seat_key, seat, packet, images, out_dir, *args, **kw):
+            write_post(self.board / "r0", seat_key, self.answer())
+            return {"seat": seat_key, "attempts": [], "harness": "lor", "route_model": "m",
+                    "effort": "high", "seconds": 0, "urls": 1, "json_ok": True}
+        with mock.patch.object(C, "run_seat", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+        for seat in SEATS:
+            write_post(self.board / "votes" / "p1", seat, {"vote": "approve"})
+        verdict = self.verdict()
+        self.assertEqual(verdict["status"], "pass", verdict["status_reasons"])
+
+    def test_full_padded_or_wrong_slices_fail_and_gates_stay(self):
+        challenges = self.build_long()
+        good = self.answer()["read_challenge_lines"]
+        full = challenge_answer(self.board, dict(challenges["receipts"], start=0, end=None))
+        text = good["receipts"]
+        for wrong in (full, " " + text, text + " ", text[:-1] + ("x" if text[-1] != "x" else "y")):
+            self.honest(votes=False, read_challenge_lines=dict(good, receipts=wrong))
+            rows = P.round0_report(self.board, self.meta())
+            self.assertFalse(any(r["read_challenge_passed"] for r in rows), repr(wrong[:30]))
+        self.honest(votes=False, inspected_scope=["spec"])
+        rows = P.round0_report(self.board, self.meta())
+        self.assertTrue(all(r["read_challenge_passed"] for r in rows))
+        self.assertTrue(all(any("omits" in e for e in r["errors"]) for r in rows))
+        broken = self.answer(checklist={})
+        self.honest(votes=False, **broken)
+        self.assertFalse(any(r["checklist_complete"] for r in P.round0_report(self.board, self.meta())))
 
 
 class Provenance(Base):

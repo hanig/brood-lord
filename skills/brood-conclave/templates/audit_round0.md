@@ -7,7 +7,7 @@ Commit `$commit` (scope: $scope_kind; focus: $focus). Every tracked file is in t
     $snapshot
     $manifest
 
-Read file `$challenge_path` at line $challenge_line inside the snapshot directory and place its exact text in read_challenge_line in your JSON.
+Read file `$challenge_path` at line $challenge_line inside the snapshot directory and place in read_challenge_line in your JSON the exact text of $challenge_request. Lines are numbered from 1 and split only at LF (`\n`).
 
 ## What to report
 
@@ -31,7 +31,7 @@ Write your audit in markdown. End with exactly one fenced JSON block of this sha
 
 ```json
 {
-  "read_challenge_line": "exact text of requested line",
+  "read_challenge_line": "exact text of the requested line or code-point range",
   "bottom_line": "two or three sentences",
   "inspected_scope": ["relative/path/from/manifest.py"],
   "uninspected_note": "",

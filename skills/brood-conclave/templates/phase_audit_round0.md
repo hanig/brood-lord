@@ -7,7 +7,7 @@ Repo commit `$commit`. The snapshot holds `spec/` (approved PLAN.md, plan.json, 
     $snapshot
     $manifest
 
-Read challenge: open each file below in the snapshot and put that line's exact text in `read_challenge_lines` under its stratum key:
+Read challenge: open each file below in the snapshot and put the exact text each entry asks for in `read_challenge_lines` under its stratum key. Lines are numbered from 1 and split only at LF (`\n`); a range `[start, end)` counts zero-based Unicode code points of that line, end exclusive:
 
 $challenges
 
@@ -38,7 +38,7 @@ Write your audit in markdown. End with exactly one fenced JSON block of this sha
 
 ```json
 {
-  "read_challenge_lines": {"spec": "exact text", "receipts": "exact text"},
+  "read_challenge_lines": {"spec": "exact text of the whole line", "receipts": "exact text of the code-point range"},
   "bottom_line": "two or three sentences",
   "inspected_scope": ["."],
   "checklist": {
