@@ -371,8 +371,13 @@ Each scoped code launch also freezes its `write_scopes` into the coordinator
 launch intent before submit; any later scoped launch, retry, resume or
 recovery refuses while a recorded writer with overlapping frozen roots is
 unresolved or holds resources, planned or not (itself and its quiescent chain
-ancestors exempt). Intents recorded before this, or unscoped, carry no roots
-and nothing is inferred for them. `validate` compares `repo`, `execution_workspace` and `target_branch`
+ancestors exempt). A writer's roots are those of its current attempt (named
+by `attempt_dir`, roots frozen, no pending recovery) plus any old attempt with
+a retained provider stop; otherwise all its recorded attempts. Roots overlap
+plan-globally, across repos, as in `validate`. Intents recorded before this,
+or unscoped, carry no roots and nothing is inferred for them. A hand-ratified
+edge onto a live unit (`continue` refuses one) stops that unit's resume and
+retry until the never-attempted edge is removed. `validate` compares `repo`, `execution_workspace` and `target_branch`
 exactly as spelled, so a continuation copies them (`write_scopes` may be
 reordered); launch then resolves the pinned repo, so subpath aliases of the
 same checkout match. Recovery from a refusal: re-point or remove only a

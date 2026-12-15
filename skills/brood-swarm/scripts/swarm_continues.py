@@ -17,6 +17,8 @@ from swarm_types import PlanError
 
 QUIESCENT = ("READY_FOR_PR", "DONE", "SUPERSEDED")
 RESOLVED = ("DONE", "SUPERSEDED", "ABANDONED", "FAILED", "FAILED_EVIDENCE")
+PENDING = ("bind_pending", "launch_recovery_pending", "launch_recovery_problem",
+           "host_judgment")
 UNATTEMPTED = ("For recovery, ratify a plan change that removes or re-points "
                "the never-attempted continuation, or abandon the successor.")
 ATTEMPTED = ("The continuation has launched: restore its recorded continues "
@@ -125,8 +127,7 @@ def ancestor_problem(state, pred, pu, attempt):
 def _held(u, us):
     return (SS._occupies_live_resources(u, us)
             or SPS.retained(us, us.get("attempt_dir"))
-            or any(us.get(k) for k in ("bind_pending", "launch_recovery_pending",
-                                        "launch_recovery_problem", "host_judgment")))
+            or any(us.get(k) for k in PENDING))
 
 
 def _rivals(units, sus, pins, uid, ancestors):
@@ -168,14 +169,28 @@ def _recorded_pins(state):
 
 
 def _frozen_scopes(us):
-    """write_scopes frozen on a unit's recorded launch intents: [] when none
-    were recorded (unscoped, or launched before scopes were frozen: nothing
-    is inferred), None when unreadable (overlaps everything)."""
-    intents = us.get("attempt_launch_intents") if isinstance(us, dict) else None
+    """write_scopes frozen on the recorded attempts that may still write: the
+    current attempt (named by attempt_dir, its recorded intent froze roots,
+    no pending recovery) plus any old attempt with a retained provider stop;
+    otherwise every recorded attempt. [] when none were recorded (unscoped,
+    or launched before scopes were frozen: nothing is inferred), None when
+    unreadable (overlaps everything)."""
+    if not isinstance(us, dict):
+        return []
+    intents = us.get("attempt_launch_intents")
     if intents is not None and not isinstance(intents, dict):
         return None
+    intents, cur = intents or {}, us.get("attempt_dir")
+    cur = Path(cur).name if isinstance(cur, str) and cur else None
+    keys = list(intents)
+    stops = us.get("attempt_provider_stops")
+    if (isinstance(intents.get(cur), dict) and "write_scopes" in intents[cur]
+            and not any(us.get(k) for k in PENDING)
+            and (stops is None or isinstance(stops, dict))):
+        keys = [cur] + [a for a in (stops or {})
+                        if a != cur and a in intents and SPS.retained(us, a)]
     out = []
-    for intent in (intents or {}).values():
+    for intent in (intents[a] for a in keys):
         if isinstance(intent, dict) and "write_scopes" in intent:
             scopes = intent["write_scopes"]
             if (not isinstance(scopes, list) or not scopes

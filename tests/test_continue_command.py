@@ -1020,6 +1020,81 @@ class ScopedContinuationTests(unittest.TestCase):
                 if blocked is None:
                     self.assertIsNone(SCN.launch_problem(units, state, "right"))
 
+    def test_live_attempt_roots_not_historical_union(self):
+        import swarm as S
+        import swarm_continues as SCN
+        stop = {"attempt_provider_stops": {"x1": {"phase": "retained"}}}
+        # X's x1 (src) is torn down and its retry x2 (docs) runs, after a
+        # ratified roots edit; only the identified live attempt's roots count.
+        for x, src, docs in [
+                ({}, None, "'X'"),
+                ({"order": ("x2", "x1")}, None, "'X'"),  # never dict order
+                ({"cur": "x1"}, "'X'", None),
+                ({"cur": None}, "'X'", "'X'"), ({"cur": "x3"}, "'X'", "'X'"),
+                ({"launch_recovery_pending": True}, "'X'", "'X'"),
+                ({"bind_pending": True}, "'X'", "'X'"),
+                ({"legacy": True}, "'X'", None),  # x2 froze no roots: union kept
+                (stop, "'X'", "'X'"),
+                ({"attempt_provider_stops": []}, "'X'", "'X'"),  # unreadable: all
+                ({"state": "FAILED", "cur": None}, None, None)]:
+            with self.subTest(x=x):
+                x = dict(x)
+                cur, order = x.pop("cur", "x2"), x.pop("order", ("x1", "x2"))
+                legacy = x.pop("legacy", False)
+                state = self.guard(state="DONE")[1]
+                del state["units"]["new"]
+                roots = {"x1": ["src"], "x2": ["docs"]}
+                state["units"]["X"] = dict({"state": "RUNNING", **x}, attempt_dir=(
+                    str(self.tmp / cur) if cur else None), attempt_launch_intents={
+                    a: dict(self.intent, unit_id="X", attempt_id=a, write_scopes=roots[a])
+                    for a in order})
+                if legacy:
+                    del state["units"]["X"]["attempt_launch_intents"]["x2"]["write_scopes"]
+                units = {"old": self.unit,
+                         "X": dict(self.unit, id="X", needs=["old"], write_scopes=["docs"]),
+                         "Y": dict(self.unit, id="Y", continues={"unit": "old", "attempt": "a1"}),
+                         "Ys": dict(self.unit, id="Ys", repo="/other-repo"),
+                         "Yd": dict(self.unit, id="Yd", write_scopes=["docs/a"])}
+                before = copy.deepcopy(state)
+                for y, blocked in (("Y", src), ("Ys", src), ("Yd", docs)):
+                    problem = SCN.launch_problem(units, state, y)
+                    self.assertEqual(problem is None, blocked is None, (y, problem))
+                    self.assertIn(blocked or "", problem or "")
+                self.assertEqual(state, before)
+        # X's own resume: its live docs roots, not x1's, meet a running src
+        # writer; its frozen docs roots still count when the plan says src.
+        state["units"]["W"] = {"state": "RUNNING", "attempt_dir": str(self.tmp / "w0"),
+                               "attempt_launch_intents": {"w0": dict(
+                                   self.intent, unit_id="W", write_scopes=["src"])}}
+        state["units"]["X"].update(state="RUNNING", attempt_dir=str(self.tmp / "x2"))
+        state["units"]["X"].pop("attempt_provider_stops", None)
+        self.assertIsNone(SCN.launch_problem(units, state, "X"))
+        state["units"]["W"]["attempt_launch_intents"]["w0"]["write_scopes"] = ["docs"]
+        units["X"]["write_scopes"] = ["src"]
+        self.assertIn("'W'", SCN.launch_problem(units, state, "X"))
+        # Boundary: write_scopes are plan-global, like validate, across repos.
+        with self.assertRaisesRegex(S.PlanError, "overlap"):
+            S.SV._validate_ids_and_dag([dict(self.unit), dict(self.unit, id="o", repo="/r")])
+
+    def test_plan_only_edge_onto_live_unit_fails_closed_until_removed(self):
+        import swarm_continues as SCN
+        # Unsupported: a hand-ratified edge onto a RUNNING unit (`continue`
+        # refuses it). The live unit is never relaunched while the edge stands;
+        # removing the never-attempted declaration restores it.
+        state = self.guard()[1]
+        state["units"]["new"] = dict(copy.deepcopy(self.us), state="RUNNING",
+                                     attempt_dir=str(self.tmp / "n1"),
+                                     attempt_launch_intents={"n1": dict(
+                                         self.intent, unit_id="new", attempt_id="n1",
+                                         continues=EDGE, write_scopes=["src"])})
+        units = dict(self.units(), old=self.unit)
+        units["c"] = dict(units["new"], id="c", continues={"unit": "new", "attempt": "n1"})
+        self.assertRegex(SCN.launch_problem(units, state, "new"),
+                         "continued by 'c'.*removes or re-points the never-attempted")
+        self.assertIn("'RUNNING', not quiescent", SCN.launch_problem(units, state, "c"))
+        del units["c"]
+        self.assertIsNone(SCN.launch_problem(units, state, "new"))
+
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV
         import unit as U
