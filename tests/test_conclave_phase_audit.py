@@ -1340,6 +1340,30 @@ class Status(Base):
         self.assertIn("differs from a fresh recomputation", out)
 
 
+    def test_unparsed_post_blocks_ratify_until_a_rerun_answers(self):
+        self.build()
+        calls, bare = [], {"s2"}
+
+        def fake(route, packet, images, workdir, *args, **kw):
+            seat = Path(workdir).parts[-3]  # launches/<seat>/<slot>/work
+            calls.append(seat)
+            body = "" if seat in bare else "```json\n%s\n```" % json.dumps(
+                {"vote": "approve"} if "approve_with_reservations" in packet else self.answer())
+            return True, "x" * 200 + "\n" + body, "", 0
+        (self.board / "statement.md").write_text("No defect found.")
+        with mock.patch.object(C, "run_route", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0),
+                             ["s2: round 0 post is unparsed"])
+            self.assertEqual(run(["ratify", str(self.board)])[0], 5)
+            bare.clear()
+            self.assertIsNone(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0])
+            self.assertIsNone(run(["ratify", str(self.board)])[0])
+            self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0], 5)
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(self.verdict()["status"], "pass")
+
+
 class Fixtures(unittest.TestCase):
     def load(self, name):
         return json.loads((FIXTURES / ("verdict_%s.json" % name)).read_text())
