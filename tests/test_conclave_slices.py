@@ -4,7 +4,9 @@
 
 Answers and digests are recomputed here from raw bytes (LF split, UTF-8 decode, code-point
 slice, hashlib), independently of audit.py. Property checks use random.Random(SEED) with
-SEED = 20261214 over 200 seeds per line and a fixed list of line shapes.
+SEED = 20261214 over 200 seeds per line and a fixed list of line shapes. Mark checks use
+unicodedata.category, so marks of combining class zero (Mc U+093E, Mn U+FE0F, Me U+20DD)
+count as well as ordinary combining marks. No grapheme-cluster claim is made or tested.
 """
 
 import hashlib
@@ -37,6 +39,10 @@ def compact_json(size, rng):
     return line
 
 
+def is_mark(char):
+    return unicodedata.category(char).startswith("M")
+
+
 def sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -64,11 +70,13 @@ class Slices(unittest.TestCase):
         text = line[start:end]
         self.assertEqual(challenge["expected_sha256"], sha(text))
         self.assertFalse(text[0].isspace() or text[-1].isspace(), repr(text[:20]))
+        self.assertFalse(is_mark(text[0]) or (end < len(line) and is_mark(line[end])), challenge)
         self.assertGreaterEqual(sum(not c.isspace() for c in text), MIN)
         self.assertTrue(audit.challenge_passed(challenge, text))
         for wrong in (line, line.strip(), " " + text, text + " ", text + "\n",
                       text[:-1], text[1:], text[:-1] + ("x" if text[-1] != "x" else "y")):
-            self.assertFalse(audit.challenge_passed(challenge, wrong), repr(wrong[:40]))
+            if wrong != text:  # a padded line's slice can be its whole stripped content
+                self.assertFalse(audit.challenge_passed(challenge, wrong), repr(wrong[:40]))
         return text
 
     def test_observed_compact_line_sizes_get_bounded_slices(self):
@@ -84,9 +92,10 @@ class Slices(unittest.TestCase):
                              audit.challenge_request(challenge))
 
     def test_boundaries_keep_whole_line_rule_up_to_the_limit(self):
+        # The limit is on the raw line: indentation and trailing spaces count toward it.
         for size, kind in ((319, OLD_KEYS), (320, OLD_KEYS), (321, NEW_KEYS)):
-            for pad in ("", "    "):  # indentation and trailing spaces never count
-                body = "".join(chr(ord("a") + i % 26) for i in range(size))
+            for pad in ("", "    "):
+                body = "".join(chr(ord("a") + i % 26) for i in range(size - 2 * len(pad)))
                 data = (pad + body + pad + "\n").encode("utf-8")
                 challenge = self.choose(data)
                 self.assertEqual(set(challenge), kind, (size, pad))
@@ -130,8 +139,9 @@ class Slices(unittest.TestCase):
         shapes = [" " * 3000 + "q" * 400 + " " * 3000,
                   "\t" * 50 + "ab " * 150 + "\u3000" * 500,
                   "a" * 20 + " " * 1000 + "b" * 400,
-                  "x " * 400,
-                  "".join(rng.choice(" \t\u00a0ab\U0001f600\u0301") for _ in range(2000))]
+                  "x " * 400, " " * 1000 + "z\u093e" * 30,
+                  "".join(rng.choice(" \t\u00a0ab\U0001f600\u0301\u093e\ufe0f\u20dd")
+                          for _ in range(2000))]
         for shape in shapes:
             for seed in range(200):
                 span = audit._challenge_span(shape, seed)
@@ -141,15 +151,64 @@ class Slices(unittest.TestCase):
                 text = shape[start:end]
                 self.assertTrue(0 <= start < end <= len(shape) and end - start <= WIDTH)
                 self.assertFalse(text[0].isspace() or text[-1].isspace())
-                self.assertFalse(unicodedata.combining(text[0]))
+                self.assertFalse(is_mark(text[0]))
+                self.assertFalse(end < len(shape) and is_mark(shape[end]))
                 self.assertGreaterEqual(sum(not c.isspace() for c in text), MIN)
         self.assertIsNone(audit._challenge_span("a" + " " * 5000 + "b", 0))
         # A long line with no usable slice moves to the next pool line, not a blank one.
-        data = ("a" + " " * 5000 + "bcdefghijklmn\n" + "y" * 400 + "\n").encode("utf-8")
+        data = ("abcdef" + " " * 5000 + "ghijkl\n" + "y" * 400 + "\n").encode("utf-8")
         for board in ("b1", "b2", "b3"):
             challenge = self.choose(data, board=board)
             self.assertEqual(challenge["line"], 2)
             self.check_slice(data, challenge)
+
+    def test_zero_class_marks_are_never_split(self):
+        for mark in ("\u093e", "\ufe0f", "\u20dd"):  # Mc, Mn, Me, all combining class 0
+            self.assertEqual(unicodedata.combining(mark), 0)
+            self.assertTrue(is_mark(mark))
+        line = "\u0915\u093e" + "a" * 319  # the reviewed revision answered (1, 321) here
+        self.assertEqual(audit._challenge_span(line, 1), (0, 320))
+        for mark in ("\u093e", "\ufe0f", "\u20dd", "\u0301"):
+            shape = "x" + (mark + "y") * 300
+            for seed in range(200):
+                start, end = audit._challenge_span(shape, seed)
+                self.assertFalse(is_mark(shape[start]), (hex(ord(mark)), seed))
+                self.assertFalse(end < len(shape) and is_mark(shape[end]), (hex(ord(mark)), seed))
+            data = ("k" + "\u0915\u093e" * 300 + "\n").encode("utf-8")
+            for board in ("b1", "b2", "b3", "b4"):
+                self.check_slice(data, self.choose(data, board=board))
+
+    def test_tail_slices_and_padded_long_lines(self):
+        cases = (("a" + " " * 400 + "b" * 12, (401, 413)),  # only the tail is usable
+                 ("b" * 12 + " " * 400 + "a", (0, 12)),  # only the head is usable
+                 (" " * 24600 + "ok-used-value", (24600, 24613)),
+                 (" " * 8 + "c" * 315, (8, 323)))  # whole content, not a short tail
+        for line, span in cases:
+            data = (line + "\n").encode("utf-8")
+            for board in ("b1", "b2", "b3"):
+                challenge = self.choose(data, board=board)
+                self.assertEqual((challenge["start"], challenge["end"]), span, line[:20])
+                self.check_slice(data, challenge)
+        dense = ("q" * 400 + "\n").encode("utf-8")  # a dense line gets the full width
+        for board in ("b%d" % i for i in range(20)):
+            challenge = self.choose(dense, board=board)
+            self.assertEqual(challenge["end"] - challenge["start"], WIDTH)
+
+    def test_sparse_long_lines_fall_back_to_short_lines(self):
+        sparse = "abcdef" + " " * 5000 + "ghijkl"
+        data = (sparse + "\nx = 1\n").encode("utf-8")
+        for board in ("b1", "b2", "b3"):
+            challenge = self.choose(data, board=board)
+            self.assertEqual(challenge, {"path": "f.txt", "line": 2, "expected_sha256": sha("x = 1")})
+            self.assertTrue(audit.challenge_passed(challenge, " x = 1 "))
+        # A padded short line is still bounded, and asks for all of its content.
+        data = (" " * 500 + "ok" + " " * 500 + "\n").encode("utf-8")
+        challenge = self.choose(data)
+        self.assertEqual((challenge["start"], challenge["end"]), (500, 502))
+        self.assertTrue(audit.challenge_passed(challenge, "ok"))
+        self.assertFalse(audit.challenge_passed(challenge, " ok"))
+        self.assertIsNone(audit._challenge_span("a" + " " * 400 + "b", 0))
+        self.assertEqual(audit._challenge_span("a" + " " * 400 + "b", 0, short=True), (0, 1))
 
     def test_corrupt_coordinates_never_fall_back_to_whole_line(self):
         line = "w" * 400

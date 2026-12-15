@@ -253,35 +253,52 @@ def snapshot_problems(board, audit_meta=None):
     return problems
 
 
-def _challenge_span(line, seed):
+def _is_mark(char):
+    """A Unicode mark (Mn, Mc, Me), including marks of combining class zero such as
+    U+093E, U+FE0F and U+20DD, or any code point with a nonzero combining class."""
+    return unicodedata.category(char).startswith("M") or unicodedata.combining(char) != 0
+
+
+def _challenge_span(line, seed, short=False):
     """Zero-based [start, end) code-point slice of a long line, or None: at most
-    CHALLENGE_MAX_CODE_POINTS wide, starting and ending on a non-space code point that
-    splits no combining mark, with CHALLENGE_MIN_CHARS non-space code points inside, so a
-    padded line never yields a blank range. Linear in the line's length."""
+    CHALLENGE_MAX_CODE_POINTS wide, starting and ending on a non-space code point, with no
+    mark at its start or just past its end, holding CHALLENGE_MIN_CHARS non-space code
+    points (for a `short` pool line, as many as any slice can hold, up to that), so a
+    padded line never yields a blank range. Any start may be used. A seeded window that
+    fits inside the line comes first, so a dense line gets a full-width slice; otherwise
+    the earliest qualifying start in the tail, whose slice holds every later start's.
+    Linear in the line's length."""
     n, width = len(line), CHALLENGE_MAX_CODE_POINTS
     space = [c.isspace() for c in line]
-    combining = [unicodedata.combining(c) != 0 for c in line] + [False]
+    mark = [_is_mark(c) for c in line] + [False]
     dense = [0]
     for blank in space:
         dense.append(dense[-1] + (not blank))
     last_end, ends = -1, []  # ends[i]: the largest valid exclusive end <= i
     for i in range(n + 1):
-        if i and not space[i - 1] and not combining[i]:
+        if i and not space[i - 1] and not mark[i]:
             last_end = i
         ends.append(last_end)
-    starts = [s for s in range(n - width + 1) if not space[s] and not combining[s]
-              and ends[s + width] > s and
-              dense[ends[s + width]] - dense[s] >= CHALLENGE_MIN_CHARS]
-    if not starts:
+    spans = [(s, ends[min(s + width, n)]) for s in range(n)
+             if not space[s] and not mark[s] and ends[min(s + width, n)] > s]
+    if not spans:
         return None
-    start = starts[seed % len(starts)]
-    return start, ends[start + width]
+    need = CHALLENGE_MIN_CHARS
+    if short:
+        need = min(need, max(dense[e] - dense[s] for s, e in spans))
+    spans = [(s, e) for s, e in spans if dense[e] - dense[s] >= need]
+    full = [(s, e) for s, e in spans if s + width <= n]
+    if full:
+        return full[seed % len(full)]
+    return spans[0] if spans else None  # tail starts share one end, so the first is widest
 
 
 def choose_challenge(snap, files, board_id, tree_sha):
     """In-scope line seeded by sha256(board_id:tree_sha); keeps location, digest. A line
-    whose stripped text exceeds CHALLENGE_MAX_CODE_POINTS is asked as a seeded slice with
-    explicit zero-based [start, end) code-point offsets, hashed exactly as UTF-8."""
+    longer than CHALLENGE_MAX_CODE_POINTS raw code points is asked as a seeded slice with
+    explicit zero-based [start, end) code-point offsets, hashed exactly as UTF-8. Lines
+    with CHALLENGE_MIN_CHARS non-space code points come first; shorter lines are used only
+    when none of those yields a challenge."""
     key = "%s:%s" % (board_id, tree_sha)
     seed = int(sha256_bytes(key.encode()), 16)
     span_seed = int(sha256_bytes((key + ":span").encode()), 16)
@@ -299,20 +316,21 @@ def choose_challenge(snap, files, board_id, tree_sha):
             if line.strip():
                 (long_lines if len(line.strip()) >= CHALLENGE_MIN_CHARS
                  else short_lines).append((item["path"], number, line))
-    pool = long_lines or short_lines
-    if not pool:
+    if not long_lines and not short_lines:
         raise AuditError("no non-empty text line in scope; a code-audit "
                          "board needs one to check that seats read files")
     # The seeded line, or the next one when a long line has no usable slice.
-    for step in range(len(pool)):
-        path, number, line = pool[(seed + step) % len(pool)]
-        if len(line.strip()) <= CHALLENGE_MAX_CODE_POINTS:
-            return {"path": path, "line": number,
-                    "expected_sha256": sha256_bytes(line.strip().encode("utf-8"))}
-        span = _challenge_span(line, span_seed)
-        if span:
-            return {"path": path, "line": number, "start": span[0], "end": span[1],
-                    "expected_sha256": sha256_bytes(line[span[0]:span[1]].encode("utf-8"))}
+    for pool, short in ((long_lines, False), (short_lines, True)):
+        for step in range(len(pool)):
+            path, number, line = pool[(seed + step) % len(pool)]
+            if len(line) <= CHALLENGE_MAX_CODE_POINTS:
+                return {"path": path, "line": number,
+                        "expected_sha256": sha256_bytes(line.strip().encode("utf-8"))}
+            span = _challenge_span(line, span_seed, short)
+            if span:
+                return {"path": path, "line": number, "start": span[0], "end": span[1],
+                        "expected_sha256": sha256_bytes(
+                            line[span[0]:span[1]].encode("utf-8"))}
     raise AuditError("no in-scope text line yields a nontrivial read challenge")
 
 
