@@ -7,6 +7,7 @@ from pathlib import Path
 
 import swarm_code_launch as SCL
 import swarm_evidence as SE
+import swarm_plan_rules as SPR
 import swarm_preflight as SP
 import swarm_provider_stops as SPS
 import swarm_state as SS
@@ -166,6 +167,50 @@ def _recorded_pins(state):
     return out
 
 
+def _frozen_scopes(us):
+    """write_scopes frozen on a unit's recorded launch intents: [] when none
+    were recorded (unscoped, or launched before scopes were frozen: nothing
+    is inferred), None when unreadable (overlaps everything)."""
+    intents = us.get("attempt_launch_intents") if isinstance(us, dict) else None
+    if intents is not None and not isinstance(intents, dict):
+        return None
+    out = []
+    for intent in (intents or {}).values():
+        if isinstance(intent, dict) and "write_scopes" in intent:
+            scopes = intent["write_scopes"]
+            if (not isinstance(scopes, list) or not scopes
+                    or not all(isinstance(s, str) for s in scopes)):
+                return None
+            out.extend(scopes)
+    return out
+
+
+def _scope_problem(units, sus, uid, ancestors):
+    """Single writer by scope, not lineage: any recorded writer whose frozen
+    roots overlap `uid`'s plan or own frozen roots blocks until resolved,
+    planned or not. Self and plan-chain ancestors (validated quiescent by
+    ancestor_problem) are exempt."""
+    u = units.get(uid) or {}
+    own = _frozen_scopes(sus.get(uid))
+    if own is None:
+        return f"{uid!r} has unreadable recorded write_scopes"
+    mine = own + (u["write_scopes"] if isinstance(u.get("write_scopes"), list) else [])
+    if not mine:
+        return None
+    for s in sorted(set(sus) - {uid, *ancestors}):
+        theirs = _frozen_scopes(sus[s])
+        if theirs == [] or (sus[s].get("state") in RESOLVED
+                            and not _held(units.get(s) or {}, sus[s])):
+            continue
+        if theirs is None or any(SPR._scopes_overlap(a, b)
+                                 for a in mine for b in theirs):
+            return (f"{uid!r} write scopes overlap recorded writer {s!r}, "
+                    f"which is {sus[s].get('state')!r} or holds resources; "
+                    "wait for it to resolve or use the operator process "
+                    "(swarm.py abandon or supersede)")
+    return None
+
+
 def launch_problem(units, state, uid):
     """Why no work may be submitted for `uid` now (units: id -> unit)."""
     u = units.get(uid) or {}
@@ -193,15 +238,18 @@ def launch_problem(units, state, uid):
             return (f"{uid!r} attempt {attempt!r} was launched "
                     f"with continuation {pin!r}, but the plan now declares "
                     f"{u.get('continues')!r}. " + ATTEMPTED)
+    ancestors, e = [], edge
+    while e is not None and e.get("unit") not in (uid, *ancestors):
+        ancestors.append(e.get("unit"))
+        e = _edge(units.get(e.get("unit")))
+    problem = _scope_problem(units, sus, uid, ancestors)
+    if problem:
+        return problem
     if edge is None:
         return None
     recovery = ATTEMPTED if own else UNATTEMPTED
     # Any recorded descendant of an ancestor keeps its place until its work
     # resolves, whatever the plan now says.
-    ancestors, e = [], edge
-    while e is not None and e.get("unit") not in (uid, *ancestors):
-        ancestors.append(e.get("unit"))
-        e = _edge(units.get(e.get("unit")))
     rivals = _rivals(units, sus, pins, uid, ancestors)
     if rivals:
         return (f"{uid!r} cannot continue {edge.get('unit')!r}: recorded "

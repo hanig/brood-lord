@@ -366,7 +366,13 @@ and quiescent (`READY_FOR_PR`, `DONE`, `SUPERSEDED`); a continued unit is never
 relaunched, and an attempted edge cannot be dropped or re-pointed. Recorded
 launch pins, not the current plan, decide this: a later plan edit cannot
 release a continued unit or let another successor write while any recorded
-descendant of its ancestors, even behind resolved links, is unresolved. `validate` compares `repo`, `execution_workspace` and `target_branch`
+descendant of its ancestors, even behind resolved links, is unresolved.
+Each scoped code launch also freezes its `write_scopes` into the coordinator
+launch intent before submit; any later scoped launch, retry, resume or
+recovery refuses while a recorded writer with overlapping frozen roots is
+unresolved or holds resources, planned or not (itself and its quiescent chain
+ancestors exempt). Intents recorded before this, or unscoped, carry no roots
+and nothing is inferred for them. `validate` compares `repo`, `execution_workspace` and `target_branch`
 exactly as spelled, so a continuation copies them (`write_scopes` may be
 reordered); launch then resolves the pinned repo, so subpath aliases of the
 same checkout match. Recovery from a refusal: re-point or remove only a

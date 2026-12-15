@@ -769,6 +769,15 @@ class ScopedContinuationTests(unittest.TestCase):
                     self.tmp / ("n" + str(len(mode))), preview,
                     dispatch_source=dict(self.intent, target_commit=self.base))
                 self.assertEqual((error, anchor["intent"]["continues"]), (None, EDGE))
+                # Exact frozen copy of the roots, in the intent persisted before submit.
+                frozen = anchor["intent"]["write_scopes"]
+                self.assertEqual(frozen, preview["write_scopes"])
+                preview["write_scopes"].append("elsewhere")
+                self.assertEqual(frozen, ["src"])
+                error, anchor = SCL._capture_code_launch(
+                    self.tmp / ("u" + str(len(mode))), dict(preview, write_scopes=[]),
+                    dispatch_source=dict(self.intent, target_commit=self.base))
+                self.assertNotIn("write_scopes", anchor["intent"])  # unscoped: nothing frozen
 
     def test_inadmissible_predecessor_refuses_creation_without_mutation(self):
         for change in ({"state": "FAILED"}, {"attempt_produced_heads": {}}):
@@ -931,6 +940,85 @@ class ScopedContinuationTests(unittest.TestCase):
                     self.assertIsNone(problem)
                 else:
                     self.assertRegex(problem or "", "recorded successor " + blocked + " is")
+
+    def test_frozen_scope_writer_table(self):
+        import swarm_continues as SCN
+        held = {"terminal_decision": {"retains_live_resources": True}}
+        stop = {"attempt_provider_stops": {"l0": {"phase": "retained"}}}
+        # R3: old DONE; mid DONE needs old; left (RUNNING, continues old,
+        # needs mid) omitted by a ratified edit; right continues mid.
+        for left, right, blocked in [
+                ({}, {}, "'left'"),
+                ({"state": "DONE"}, {}, None),
+                ({"state": "FAILED"}, {}, None),
+                ({"scopes": ["docs"]}, {}, None),  # disjoint
+                ({"scopes": ["src/deep"]}, {}, "'left'"),  # nested
+                ({"scopes": None}, {}, None),  # pre-feature: nothing synthesized
+                ({"scopes": "src"}, {}, "'left'"),  # unreadable fails closed
+                ({"state": "ABANDONED", **held}, {}, "'left'"),
+                ({"state": "FAILED", **stop}, {}, "'left'"),
+                ({"state": "WEIRD"}, {}, "'left'"),
+                ({"state": None}, {}, "'left'"),
+                # The attempted writer keeps its own frozen roots.
+                ({}, {"plan": ["docs"], "frozen": ["src"]}, "'left'"),
+                ({}, {"plan": None, "frozen": ["src"]}, "'left'"),
+                ({"state": "DONE"}, {"plan": ["docs"], "frozen": ["src"]}, None),
+                ({}, {"plan": ["docs"], "frozen": ["docs"]}, None),
+                ({}, {"plan": ["docs"], "frozen": "src"}, "unreadable"),
+                ({"state": "DONE"}, {"frozen": ["src"], "state": "ALLOCATED"}, None)]:
+            with self.subTest(left=left, right=right):
+                state = self.guard(state="DONE")[1]
+                del state["units"]["new"]
+                units = {"old": self.unit,
+                         "mid": dict(self.unit, id="mid", needs=["old"]),
+                         "right": dict(self.unit, id="right",
+                                       continues={"unit": "mid", "attempt": "m1"}),
+                         "plain": dict(self.unit, id="plain", write_scopes=["src/x"]),
+                         "far": dict(self.unit, id="far", write_scopes=["z"]),
+                         "bare": {k: v for k, v in self.unit.items() if k != "write_scopes"}}
+                state["units"]["mid"] = dict(
+                    copy.deepcopy(self.us), state="DONE", attempt_dir=str(self.tmp / "m1"),
+                    attempt_produced_heads={"m1": self.head},
+                    attempt_launch_facts={"m1": dict(self.us["attempt_launch_facts"]["a1"],
+                                                     unit_id="mid", attempt_id="m1")},
+                    attempt_launch_intents={"m1": dict(self.intent, unit_id="mid",
+                                                       attempt_id="m1", write_scopes=["src"])})
+                left = dict(left)
+                intent = dict(self.intent, unit_id="left", attempt_id="l0", continues=EDGE)
+                scopes = left.pop("scopes", ["src"])
+                if scopes is not None:
+                    intent["write_scopes"] = scopes
+                state["units"]["left"] = dict({"state": "RUNNING", **left},
+                                              attempt_dir=str(self.tmp / "l0"),
+                                              attempt_launch_intents={"l0": intent})
+                if "plan" in right:
+                    units["right"].pop("write_scopes")
+                    if right["plan"] is not None:
+                        units["right"]["write_scopes"] = right["plan"]
+                if "frozen" in right:
+                    state["units"]["right"] = {
+                        "state": right.get("state", "FAILED"), "attempt_dir": None,
+                        "attempt_launch_intents": {"r0": dict(
+                            self.intent, unit_id="right", attempt_id="r0",
+                            continues={"unit": "mid", "attempt": "m1"},
+                            write_scopes=right["frozen"])}}
+                before = copy.deepcopy(state)
+                problem = SCN.launch_problem(units, state, "right")
+                self.assertEqual(state, before)
+                if blocked is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIn(blocked, problem or "")
+                if not right and scopes == ["src"]:  # a plain overlapping writer too
+                    self.assertEqual(SCN.launch_problem(units, state, "plain") is None,
+                                     problem is None)
+                for free in ("far", "bare"):  # disjoint and unscoped writers unaffected
+                    self.assertEqual(SCN.launch_problem(units, state, free) is None,
+                                     free == "bare" or scopes != "src")  # unreadable: all
+                # mid (DONE ancestor) and left's own retry are never self-blocked.
+                state["units"]["mid"]["state"] = "READY_FOR_PR"
+                if blocked is None:
+                    self.assertIsNone(SCN.launch_problem(units, state, "right"))
 
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV

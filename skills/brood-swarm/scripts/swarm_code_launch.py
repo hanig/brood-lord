@@ -154,6 +154,10 @@ def _capture_code_launch(unit_dir, u, dispatch_source=None, unit_state=None,
     if "continues" in u:
         # Pinned: resume/recovery need the plan to keep exactly this edge.
         intent["continues"] = dict(u["continues"])
+    if isinstance(u.get("write_scopes"), list) and u["write_scopes"]:
+        # Frozen copy, persisted before submit: every later scoped writer is
+        # admitted against these roots, whatever the plan says afterwards.
+        intent["write_scopes"] = list(u["write_scopes"])
     return None, {"base": head, "intent": intent}
 
 
