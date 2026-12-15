@@ -113,28 +113,39 @@ launch and its reservation.
 
 Every launch on a board, in any mode, is reserved in `launches/<seat>/`
 before its harness starts and counts as spent whether it answers, fails,
-crashes or never reports back. A seat gets one launch per stage it takes part
-in (rounds 0 to `max_rounds`, in order, and ratification passes 1 and 2), plus
-ONE extra launch across the whole board, spent only on a seat named in
-`--seats` (`--force` and `--route` reruns included). A refused command exits 5
-and launches and overwrites nothing; read its message to the owner.
-`round` and `ratify` also refuse a round past `max_rounds`, a stage whose
-predecessor never launched, repeated or unknown seats in `--seats` or
-`--route`, a `--route` harness the seat lacks, and, on an audit board, any
-launch past a round whose required evidence is missing (a missing, failed or
-unparsed post, a failed read challenge, or incomplete scope coverage).
+crashes or never reports back. A command reserves all its seats before any
+launches, so if one is refused none launches. A seat gets one launch per stage
+(rounds 0 to `max_rounds` in order, ratification passes 1 and 2) plus ONE
+extra across the whole board, spent only on a seat named in `--seats`
+(`--force` and `--route` reruns included). An overt refusal (a reply that
+opens by declining, or `MODEL_REFUSAL`) is never relaunched at its stage, on
+any route. A refused command exits 5 and launches and overwrites nothing; read
+its message to the owner. `round` and `ratify` also refuse: a round past
+`max_rounds`, `--pass 0` or a third pass; a stage whose predecessor never
+launched (packet folders do not count); a round once a later round or any
+ratification launched, and pass 1 once pass 2 launched; pass 2 unless every
+seat cast a valid pass-1 vote and one objected (a plain `ratify` after a
+failed or interrupted pass means that pass again, which needs `--seats`);
+repeated or unknown seats in `--seats` or `--route`, or a harness the seat
+lacks; a rerun of a complete post; and, on an audit board, any launch past a
+round whose required evidence is missing: a missing, failed or unparsed post,
+a failed read challenge, incomplete scope or checklist, or a round-k post
+without a valid stance on every crux in `r<k>-cruxes.json`.
 
-A rerun's outputs stay in `launches/<seat>/<slot>/` and become the board's
-post only if they rank above the one already there: an answer over a failure,
-a post with a JSON block over one without, then the newer one. So a failed or
-weaker rerun never hides or loses an earlier post; `round` reports it `NOT
-PUBLISHED` and exits 1. Any command that loads the board finishes a
-publication an interrupted command left; until then the torn post reads as
-missing, never as a stale success. Boards from before the ledger are budgeted
-from what they show: each route an old `.meta.json` lists counts as a launch,
-and an unreadable one counts as the extra spent. Reservation needs atomic
-no-replace hard links on coherent POSIX storage, and fails closed without
-them; it does not survive deletion or forgery of `launches/`.
+A complete post (a valid vote; on an audit board, one with no evidence gap;
+otherwise one with a JSON block) is final, so a rerun can only fill a gap and
+never hides a finding. A rerun's outputs stay in `launches/<seat>/<slot>/` and
+are published only if they rank higher: complete, then answered, then with a
+JSON block, then earlier. A failed or no-better rerun is reported `FAILED` or
+`NOT PUBLISHED` and exits 1 (`ratify` after printing the tally). A post's meta
+is published first and names its files' digests, and readers check the bytes
+they use, so a torn publication reads as missing until any command that loads
+the board finishes it. Pre-ledger boards are budgeted from what they show:
+each route an old meta lists is a launch, and an unreadable meta, a post
+without one, or a post or log newer than it counts as the extra spent.
+Reservation needs atomic no-replace hard links and directory fsync on coherent
+POSIX storage and fails closed without them; it does not survive deletion or
+forgery of `launches/`.
 
 `conclave doctor` proves each route before you rely on it: it asks every
 route for the latest release tag of a GitHub repo, a fact newer than any
@@ -180,7 +191,8 @@ claims with 0 to 100 confidences. The slowest seat, Astra with search, took 15
 to 30 minutes at the former `xhigh` default. Seats that already posted are
 skipped unless `--force`. A failed seat can be rerun alone with `--seats
 <seat>`, which spends its one extra launch for the whole board: decide with
-the owner before spending it.
+the owner before spending it. A post that is already complete cannot be
+rerun.
 
 ## 5. Cruxes
 
@@ -339,5 +351,6 @@ so the command matches the rule's prefix.
 - `scripts/attempts.py`: the launch ledger and publication of posts
 - board: `brief.md`, `board.json`, `roster.json`, `r<k>/` (posts, meta,
   packets, labels), `r<k>-cruxes.json`, `statement.md`, `votes/p<n>/`,
-  `transcript.md`, `launches/<seat>/` (reservations `NNNN.json` and each
-  launch's packet, work directory, log and outputs in `NNNN/`)
+  `transcript.md`, `launches/<seat>/` (reservations `NNNN.json`, withdrawn
+  ones `NNNN.void`, and each launch's packet, work directory, log and outputs
+  in `NNNN/`)

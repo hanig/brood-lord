@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "phase_audit"
 sys.path.insert(0, str(ROOT / "skills" / "brood-conclave" / "scripts"))
 
+import attempts  # noqa: E402
 import audit  # noqa: E402
 import conclave as C  # noqa: E402
 import phase_audit as P  # noqa: E402
@@ -1366,6 +1367,42 @@ class Status(Base):
             self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0], 5)
         self.assertEqual(len(calls), 9)
         self.assertEqual(self.verdict()["status"], "pass")
+
+    def test_missing_checklist_blocks_ratify_and_complete_findings_are_final(self):
+        self.build()
+        failing = dict(self.answer()["checklist"], design_and_counts={
+            "status": "fail", "citations": ["spec/PLAN.md:3"]})
+        replies = {"s1": self.answer(checklist={}),
+                   "s2": self.answer(findings=[finding()], checklist=failing)}
+        calls = []
+
+        def fake(route, packet, images, workdir, *args, **kw):
+            seat = Path(workdir).parts[-3]  # launches/<seat>/<slot>/work
+            calls.append(seat)
+            return True, "x" * 200 + "\n```json\n%s\n```" % json.dumps(
+                {"vote": "approve"} if "approve_with_reservations" in packet else
+                replies.get(seat, self.answer())), "", 0
+        (self.board / "statement.md").write_text("No defect found.")
+        with mock.patch.object(C, "run_route", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertEqual(run(["ratify", str(self.board)])[0], 5)
+            self.assertTrue(all(g.startswith("s1: checklist ") for g in
+                                P.evidence_gaps(self.board, self.meta(), 0)))
+            self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2",
+                                  "--force"])[0], 5)
+            replies["s2"] = self.answer()  # a clean rerun that raced in anyway
+            board, meta, roster = C.load_board(self.board)
+            held = attempts.reserve(board, "s2", "round:0", True)
+            self.assertFalse(C.run_seat("s2", roster["seats"]["s2"], "p", [], None, 60,
+                                        "high", launch={
+                                            "board": board, "stage": "round:0", "rec": held,
+                                            "route": {"harness": "claude", "model": "m",
+                                                      "effort": "high"},
+                                            "complete": C.completeness(board, meta)})["published"])
+        self.assertEqual(len(calls), 5)  # no ratifier was spawned
+        rows = {r["seat"]: r for r in P.round0_report(self.board, self.meta())}
+        self.assertEqual([i["origin"] for i in rows["s2"]["findings"]], ["s2:F1"])
+        self.assertNotEqual(self.verdict()["status"], "pass")
 
 
 class Fixtures(unittest.TestCase):
