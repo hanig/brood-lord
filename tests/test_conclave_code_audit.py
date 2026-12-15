@@ -75,6 +75,18 @@ def post(board, k, seat, data=None, failed=False, sub="r%d"):
         (folder / (seat + ".md")).write_text(json.dumps(data))
 
 
+def forget_round0(board):
+    """Remove every fake round-0 post so the next round launches each seat.
+
+    The fake run_seat bypasses the launch ledger, and an unbound meta it
+    leaves counts as a legacy launch, so the whole post goes, not only .md."""
+    for seat in SEATS:
+        for ext in (".md", ".json", ".meta.json"):
+            path = Path(board) / "r0" / (seat + ext)
+            if path.exists():
+                path.unlink()
+
+
 def challenge_answer(board, challenge):
     """The raw LF-split line (one based), or its [start, end) code-point slice."""
     line = (Path(board) / "snapshot" / challenge["path"]).read_bytes().split(
@@ -297,8 +309,7 @@ class LongLines(Base):
             self.assertEqual([r["read_challenge_passed"] for r in verdict["roster"]],
                              [True, False, True, True], repr(wrong[:30]))
             self.assertEqual(verdict["status"], "incomplete")
-            for seat in SEATS:  # so the next round reruns every seat
-                (self.board / "r0" / (seat + ".md")).unlink()
+            forget_round0(self.board)
         self.round0({"meta": {"inspected_scope": ["src/eval.py"]}})
         verdict = self.verdict()
         self.assertTrue(all(r["read_challenge_passed"] for r in verdict["roster"]))
@@ -340,8 +351,7 @@ class Boundaries(Base):
                     "route_model": "m", "effort": "high", "seconds": 0, "urls": 1, "json_ok": True}
         with mock.patch.object(C, "run_seat", fake):
             code = run(["round", str(self.board), "0"])[0]
-        for seat in SEATS:  # so the next round reruns every seat
-            (self.board / "r0" / (seat + ".md")).unlink()
+        forget_round0(self.board)
         return code, calls
 
     def state(self):
