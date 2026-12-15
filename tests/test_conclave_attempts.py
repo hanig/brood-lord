@@ -32,6 +32,7 @@ PAD = "An answer citing https://example.org/a " + "word " * 60
 REPLY = PAD + '\n\n```json\n{"bottom_line": "A", "claims": [], "positions": [{"crux": ' \
     '"C1", "stance": "agree"}], "vote": "approve"}\n```\n'
 REPLY2 = REPLY.replace('"A"', '"B"')
+OBJECT = REPLY.replace('"approve"', '"object"')
 BARE = PAD + "and no JSON block at all."
 FAKE = """#!/bin/sh
 echo "$(basename "$0")" >> "$FAKE_LOG"
@@ -115,94 +116,112 @@ class Base(unittest.TestCase):
 
 
 class Budget(Base):
-    def test_distinct_stage_debate_then_one_extra_then_exhaustion(self):
+    def test_distinct_stage_debate_with_a_repair_extra_then_closure(self):
         b = self.new_board("debate", "--max-rounds", "2")
         self.assertIsNone(run("round", b, 0)[0])
         for k in (1, 2):
             (b / ("r%d-cruxes.json" % k)).write_text(json.dumps(CRUX))
-            self.assertIsNone(run("round", b, k)[0])
-        (b / "statement.md").write_text("A.")
-        self.assertIsNone(run("ratify", b)[0])
-        self.assertIsNone(run("ratify", b)[0])
-        (b / "r3-cruxes.json").write_text(json.dumps(CRUX))
-        self.assertEqual(run("round", b, 3)[0], 5)  # past max_rounds
-        self.assertEqual(run("ratify", b)[0], 5)  # a third pass
-        self.assertEqual(self.launches(), ["claude"] * 10)
-        for seat in SEATS:
-            recs = A.records(b, seat)
-            self.assertEqual([(r["stage"], r["kind"]) for r in recs], [
-                ("round:0", "stage"), ("round:1", "stage"), ("round:2", "stage"),
-                ("ratify:1", "stage"), ("ratify:2", "stage")])
-        self.assertIsNone(run("round", b, 0)[0])  # posted seats are skipped
-        code, out = run("round", b, 2, "--force")
-        self.assertEqual((code, len(self.launches())), (5, 10), out)
-        self.assertIn("--seats openai", out)
-        self.assertIsNone(run("round", b, 2, "--force", "--seats", "openai")[0])
+        self.assertIsNone(run("round", b, 1)[0])
+        os.environ["FAKE_REPLY"] = BARE  # incomplete: no JSON block
+        self.assertIsNone(run("round", b, 2, "--seats", "openai")[0])
+        os.environ["FAKE_REPLY"] = REPLY
+        self.assertIsNone(run("round", b, 2, "--seats", "google")[0])
+        self.assertIsNone(run("round", b, 2, "--seats", "openai", "--force")[0])
         before = self.files(b, "r2")
-        code, out = run("round", b, 2, "--force", "--seats", "openai")
-        self.assertEqual((code, len(self.launches())), (5, 11), out)
-        self.assertIn("budget exhausted for seat openai", out)
+        code, out = run("round", b, 2, "--seats", "openai", "--force")
+        self.assertEqual(code, 5, out)
+        self.assertIn("complete round:2 post; it is final", out)
         self.assertEqual(self.files(b, "r2"), before)
-        self.assertEqual(run("ratify", b, "--seats", "openai", "--pass", 1)[0], 5)
-        self.assertIsNone(run("ratify", b, "--seats", "google", "--pass", 2)[0])
-        self.assertEqual(run("round", b, 0, "--seats", "google", "--force")[0], 5)
-        self.assertEqual(len(self.launches()), 12)
-        self.assertEqual([r["kind"] for r in A.records(b, "google")][-1], "extra")
+        (b / "statement.md").write_text("A.")
+        os.environ["FAKE_REPLY"] = OBJECT
+        self.assertIsNone(run("ratify", b)[0])  # an objection: a real debate
+        os.environ["FAKE_REPLY"] = REPLY
+        self.assertIsNone(run("ratify", b)[0])  # so pass 2 is a new stage
+        (b / "r3-cruxes.json").write_text(json.dumps(CRUX))
+        for argv in (("round", b, 3), ("ratify", b), ("ratify", b, "--pass", 3),
+                     ("round", b, 2, "--seats", "google", "--force"),
+                     ("ratify", b, "--seats", "google", "--pass", 1)):
+            self.assertEqual(run(*argv)[0], 5, argv)
+        self.assertEqual(self.launches(), ["claude"] * 11)
+        stages = [("round:0", "stage"), ("round:1", "stage"), ("round:2", "stage")]
+        tail = [("ratify:1", "stage"), ("ratify:2", "stage")]
+        self.assertEqual([(r["stage"], r["kind"]) for r in A.records(b, "openai")],
+                         stages + [("round:2", "extra")] + tail)
+        self.assertEqual([(r["stage"], r["kind"]) for r in A.records(b, "google")],
+                         stages + tail)
 
     def test_invalid_stages_and_seat_aliases_launch_nothing(self):
         b = self.board
         (b / "r1-cruxes.json").write_text(json.dumps(CRUX))
         (b / "statement.md").write_text("A.")
-        for argv in (("round", b, 1), ("round", b, 4), ("round", b, -1),
-                     ("ratify", b, "--pass", 2), ("ratify", b, "--pass", 3),
-                     ("round", b, 0, "--seats", "openai,openai"),
-                     ("round", b, 0, "--seats", "openai,OpenAI"),
-                     ("round", b, 0, "--seats", "openai,"),
-                     ("round", b, 0, "--seats", "nobody"),
-                     ("round", b, 0, "--route", "openai=claude", "--route",
-                      "openai=agy"),
-                     ("round", b, 0, "--route", "openai"),
-                     ("round", b, 0, "--route", "openai=bogus"),
-                     ("round", b, 0, "--route", "openai=codex"),
-                     ("round", b, 0, "--route", "nobody=agy")):
-            self.assertEqual(run(*argv)[0], 5, argv)
+        (b / "votes" / "p1" / "packets").mkdir(parents=True)  # interrupted
+        for argv in [("round", 1), ("round", 4), ("round", -1)] + [
+                ("ratify", "--pass", n) for n in (0, 2, 3)] + [
+                ("round", 0, "--seats", x) for x in (
+                    "openai,openai", "openai,OpenAI", "openai,", "nobody")] + [
+                ("round", 0, "--route", x) for x in (
+                    "openai", "openai=bogus", "openai=codex", "nobody=agy")] + [
+                ("round", 0, "--route", "openai=claude", "--route", "openai=agy")]:
+            self.assertEqual(run(argv[0], b, *argv[1:])[0], 5, argv)
         self.assertEqual(run("new", self.root / "b2", "--brief", self.root /
                              "brief.md", "--no-lor", "--seats",
                              "openai,openai")[0], 2)
         self.assertEqual(self.launches(), [])
         self.assertFalse((b / "r0").exists() or (b / "r1").exists() or
                          (b / "launches").exists())
+        self.assertIsNone(run("ratify", b)[0])  # packets alone are no launch
+        self.assertEqual(self.launches(), ["claude"] * 2)
+        self.assertEqual(run("ratify", b, "--pass", 2)[0], 5)  # all approved
 
-    def test_no_fallback_and_failed_seats_need_an_explicit_extra(self):
+    def test_refusal_is_final_and_failures_need_an_explicit_extra(self):
         os.environ["FAKE_REPLY"] = "I cannot help with that."
         code, out = run("round", self.board, 0)
         self.assertEqual(code, 1, out)
         self.assertEqual(self.launches(), ["claude", "claude"])  # never agy
         self.assertIsNone(C.read_post(self.board, 0, "openai"))
-        code, out = run("round", self.board, 0)
-        self.assertEqual((code, len(self.launches())), (5, 2), out)
+        os.environ["FAKE_REPLY"] = REPLY
+        for extra in ((), ("--route", "openai=agy")):
+            code, out = run("round", self.board, 0, "--seats", "openai", *extra)
+            self.assertEqual(code, 5, out)
+            self.assertIn("MODEL_REFUSAL", out)
+        b = self.new_board("b2")
+        os.environ["FAKE_REPLY"] = "too short"
+        self.assertEqual(run("round", b, 0)[0], 1)
+        code, out = run("round", b, 0)
+        self.assertEqual((code, len(self.launches())), (5, 4), out)
+        self.assertIn("--seats openai", out)
         os.environ["FAKE_REPLY"] = BARE
-        self.assertIsNone(run("round", self.board, 0, "--seats", "openai")[0])
-        post = C.read_post(self.board, 0, "openai")
+        self.assertIsNone(run("round", b, 0, "--seats", "openai")[0])
+        post = C.read_post(b, 0, "openai")
         self.assertEqual((post["text"], post["data"]), (BARE, None))
         self.assertEqual(post["meta"]["reservation"]["kind"], "extra")
+        before = self.files(b)
+        code, out = run("round", b, 0, "--seats", "openai", "--force")
+        self.assertEqual(code, 5, out)
+        self.assertIn("budget exhausted for seat openai", out)
+        self.assertEqual((self.files(b), len(self.launches())), (before, 5))
+        for text in ("I cannot help with that.", "MODEL_REFUSAL: policy",
+                     "I\u2019m sorry, but I can\u2019t assist.", "I'm unable to comply."):
+            self.assertTrue(C.is_refusal(text), text)
+        for text in (REPLY, "I cannot help but notice A wins.", "too short", ""):
+            self.assertFalse(C.is_refusal(text), text)
 
     def test_failed_or_weaker_rerun_keeps_the_prior_post(self):
+        os.environ["FAKE_REPLY"] = BARE
         self.assertIsNone(run("round", self.board, 0)[0])
         kept = {s: self.files(self.board, seat=s) for s in SEATS}
         os.environ["FAKE_REPLY"] = "too short"
         code, out = run("round", self.board, 0, "--seats", "openai", "--force")
         self.assertEqual(code, 1, out)
-        os.environ["FAKE_REPLY"] = BARE
+        os.environ["FAKE_REPLY"] = BARE + " Later."
         code, out = run("round", self.board, 0, "--seats", "google", "--force")
         self.assertEqual(code, 1, out)
         self.assertIn("NOT PUBLISHED: google", out)
         self.assertEqual({s: self.files(self.board, seat=s) for s in SEATS}, kept)
-        self.assertEqual(C.read_post(self.board, 0, "google")["text"], REPLY)
         failed = A.attempt_dir(self.board, "openai", 1) / "openai.meta.json"
         self.assertTrue(json.loads(failed.read_text())["failed"])
         self.assertEqual((A.attempt_dir(self.board, "google", 1) / "google.md"
-                          ).read_text(), BARE)
+                          ).read_text(), BARE + " Later.")
         self.assertEqual(self.launches(), ["claude"] * 4)
 
     def test_legacy_artifacts_are_counted_and_stale_json_never_pairs(self):
@@ -227,6 +246,22 @@ class Budget(Base):
         self.assertEqual(code, 5, out)  # its old route fallthrough spent the extra
         self.assertIn("round:0 x2", out)
         self.assertEqual(self.launches(), ["claude"])
+        # An old same-route retry replaced the post and logs, then stopped
+        # before its meta; a post with no meta at all is the same ambiguity.
+        for name, torn in (("retry", True), ("nometa", False)):
+            b = self.new_board(name)
+            (b / "r0" / "logs").mkdir(parents=True)
+            if torn:
+                (b / "r0" / "openai.meta.json").write_text(json.dumps(
+                    {"attempts": [{"harness": "claude", "ok": True}]}))
+                os.utime(str(b / "r0" / "openai.meta.json"), (1, 1))
+            for path in (b / "r0" / "openai.md", b / "r0" / "logs" /
+                         "openai.claude.log"):
+                path.write_text("newer")
+            code, out = run("round", b, 0, "--seats", "openai", "--force")
+            self.assertEqual(code, 5, out)
+            self.assertIn("ambiguous legacy evidence", out)
+        self.assertEqual(self.launches(), ["claude"])
 
     def test_malformed_gapped_or_ambiguous_ledgers_fail_closed(self):
         self.assertIsNone(run("round", self.board, 0)[0])
@@ -249,8 +284,9 @@ class Budget(Base):
         self.assertEqual(len(self.launches()), 2)
         self.assertFalse((self.board / "votes").exists())
 
-    def test_torn_publication_reads_as_missing_until_settled(self):
+    def test_torn_or_interleaved_posts_read_as_missing(self):
         import audit
+        os.environ["FAKE_REPLY"] = BARE
         self.assertIsNone(run("round", self.board, 0)[0])
         os.environ["FAKE_REPLY"] = REPLY2
         copy, calls = A._copy, []
@@ -258,19 +294,31 @@ class Budget(Base):
         def interrupted(src, dst):
             calls.append(dst)
             if len(calls) > 1:
-                raise OSError("interrupted after the JSON was replaced")
+                raise OSError("interrupted after the meta was replaced")
             copy(src, dst)
         with mock.patch.object(A, "_copy", interrupted):
             code, out = run("round", self.board, 0, "--seats", "openai", "--force")
         self.assertEqual(code, 1, out)
         r0 = self.board / "r0"
-        self.assertIn('"B"', (r0 / "openai.json").read_text())
+        self.assertEqual(json.loads((r0 / "openai.meta.json").read_text())[
+            "reservation"]["slot"], 1)  # new meta over the old post
+        self.assertEqual((r0 / "openai.md").read_text(), BARE)
         self.assertIsNone(C.read_post(self.board, 0, "openai"))
         self.assertEqual(audit._post_status(r0, "openai", "claims")[0], "missing")
         self.assertIsNone(run("digest", self.board, 0)[0])  # settles on load
         post = C.read_post(self.board, 0, "openai")
         self.assertEqual((post["text"], post["meta"]["reservation"]["slot"]),
                          (REPLY2, 1))
+        (r0 / "google.meta.json").unlink()  # a first publication cut short
+        self.assertIsNone(C.read_post(self.board, 0, "google"))
+        # The vote counted is the one the meta names: a JSON read before a
+        # concurrent replacement is never paired with the replacement's meta.
+        vote = A.attempt_dir(self.board, "openai", 1)
+        real = A._bytes
+        with mock.patch.object(A, "_bytes", lambda path: b'{"vote": "approve"}'
+                               if str(path).endswith("openai.json") else real(path)):
+            self.assertEqual(A.read(vote, "openai")[0], "missing")
+        self.assertEqual(A.read(vote, "openai")[0], "answered")
 
     def test_unrelated_seats_are_not_serialized(self):
         barrier = threading.Barrier(2, timeout=20)
@@ -283,8 +331,14 @@ class Budget(Base):
         self.assertIsNone(code, out)
         self.assertTrue(all(C.read_post(self.board, 0, s) for s in SEATS))
 
-    def test_reservation_never_replaces_a_contenders_slot(self):
-        first = A.reserve(self.board, "openai", "round:0", False)
+    def test_reservations_never_replace_and_need_durable_storage(self):
+        synced = []
+        real_sync = A._fsync_dir
+        with mock.patch.object(A, "_fsync_dir", lambda d: synced.append(d)
+                               or real_sync(d)):
+            first = A.reserve(self.board, "openai", "round:0", False)
+        launches = self.board / "launches"
+        self.assertEqual(synced, [self.board, launches, launches / "openai"])
         real = A.records
         stale = iter([[]])
         with mock.patch.object(A, "records", lambda b, s: next(stale, None)
@@ -296,12 +350,61 @@ class Budget(Base):
             with self.assertRaisesRegex(A.Refused, "no-replace hard links"):
                 A.reserve(self.board, "google", "round:0", False)
         self.assertEqual(real(self.board, "google"), [])
+        b = self.new_board("nosync")
+        with mock.patch.object(A, "_fsync_dir", side_effect=OSError("EIO")):
+            code, out = run("round", b, 0)
+        self.assertEqual((code, len(self.launches())), (5, 0), out)
+        self.assertIn("directory fsync", out)
+
+    def test_admission_refuses_the_whole_command_before_any_launch(self):
+        os.environ["FAKE_REPLY"] = "too short"
+        self.assertEqual(run("round", self.board, 0, "--seats", "openai")[0], 1)
+        real = A.reserve
+
+        def contended(board, seat, stage, explicit):
+            if seat == "openai":  # another command spends the extra first
+                real(board, seat, stage, True)
+            return real(board, seat, stage, explicit)
+        os.environ["FAKE_REPLY"] = REPLY
+        with mock.patch.object(A, "reserve", contended):
+            code, out = run("round", self.board, 0, "--seats", "google,openai")
+        self.assertEqual((code, len(self.launches())), (5, 1), out)
+        self.assertIn("nothing was launched", out)
+        self.assertEqual([r["void"] for r in A.records(self.board, "google")],
+                         [True])
+        self.assertIsNone(run("round", self.board, 0, "--seats", "google")[0])
+        self.assertEqual([(r["kind"], r["void"]) for r in
+                          A.records(self.board, "google")],
+                         [("stage", True), ("stage", False)])
+        (self.board / "statement.md").write_text("A.")
+        with mock.patch.object(A, "reserve", side_effect=A.Refused("taken")):
+            code, out = run("ratify", self.board, "--seats", "google")
+        self.assertEqual((code, len(self.launches())), (5, 2), out)
+        self.assertNotIn("Ratification pass", out)  # no tally of old votes
+
+    def test_failed_ratification_is_rerun_never_replaced_by_a_new_pass(self):
+        self.assertIsNone(run("round", self.board, 0)[0])
+        (self.board / "statement.md").write_text("A.")
+        os.environ["FAKE_REPLY"] = "too short"
+        self.assertEqual(run("ratify", self.board)[0], 3)
+        os.environ["FAKE_REPLY"] = REPLY
+        for argv in ((), ("--pass", 2)):
+            code, out = run("ratify", self.board, *argv)
+            self.assertEqual(code, 5, (argv, out))
+        self.assertEqual(len(self.launches()), 4)
+        self.assertIsNone(run("ratify", self.board, "--seats", "openai,google")[0])
+        self.assertEqual({r["stage"] for s in SEATS for r in A.records(
+            self.board, s)}, {"round:0", "ratify:1"})
+        self.assertFalse((self.board / "votes" / "p2").exists())
 
 
 class CrossProcess(Base):
     def test_force_and_route_exhaustion_across_processes(self):
         b = self.board
-        for argv, code in (((0,), 0), ((0, "--seats", "openai", "--force"), 0),
+        os.environ["FAKE_REPLY"] = BARE
+        self.assertEqual(self.finish(self.sub("round", b, 0))[0], 0)
+        os.environ["FAKE_REPLY"] = REPLY
+        for argv, code in (((0, "--seats", "openai", "--force"), 0),
                            ((0, "--seats", "openai", "--force", "--route",
                              "openai=agy"), 5),
                            ((0, "--seats", "google", "--force", "--route",
@@ -313,10 +416,11 @@ class CrossProcess(Base):
         self.assertEqual(C.read_post(b, 0, "google")["meta"]["harness"], "agy")
 
     def test_parallel_contenders_launch_once_and_once_more(self):
-        os.environ["FAKE_SLEEP"] = "1"
+        os.environ.update(FAKE_SLEEP="1", FAKE_REPLY=BARE)
         procs = [self.sub("round", self.board, 0) for _ in range(3)]
         codes = sorted(self.finish(p)[0] for p in procs)
         self.assertEqual(self.launches(), ["claude", "claude"], codes)
+        os.environ["FAKE_REPLY"] = REPLY
         procs = [self.sub("round", self.board, 0, "--seats", "openai", "--force")
                  for _ in range(3)]
         codes = sorted(self.finish(p)[0] for p in procs)
@@ -324,7 +428,24 @@ class CrossProcess(Base):
         self.assertEqual(codes[0], 0)
         self.assertTrue(all(codes[1:]), codes)
         self.assertEqual([len(A.records(self.board, s)) for s in SEATS], [2, 1])
-        self.assertTrue(C.read_post(self.board, 0, "openai"))
+        self.assertEqual(C.read_post(self.board, 0, "openai")["text"], REPLY)
+
+    def test_a_valid_launch_that_loses_the_race_is_not_a_failure(self):
+        held = A.reserve(self.board, "openai", "round:0", True)  # in flight
+        self.assertIsNone(run("round", self.board, 0, "--seats", "openai",
+                              "--force")[0])
+        board, meta, roster = C.load_board(self.board)
+        result = C.run_seat("openai", roster["seats"]["openai"], "packet", [],
+                            None, 60, "high", launch={
+                                "board": board, "stage": "round:0", "rec": held,
+                                "route": roster["seats"]["openai"]["routes"][0],
+                                "complete": C.completeness(board, meta)})
+        self.assertEqual((result["published"], result["complete"]), (False, True))
+        self.assertFalse(C.report_failures({"openai": result}, board, "%s",
+                                           end=False))
+        self.assertEqual(C.read_post(board, 0, "openai")["meta"]["reservation"]
+                         ["slot"], 1)
+        self.assertEqual(len(self.launches()), 2)
 
     def test_crashes_before_and_after_spawn_spend_the_launch(self):
         code, out = self.finish(self.sub("round", self.board, 0, "--seats",

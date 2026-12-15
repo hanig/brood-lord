@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "completion_audit"
 sys.path.insert(0, str(ROOT / "skills" / "brood-conclave" / "scripts"))
 
+import attempts  # noqa: E402
 import audit  # noqa: E402
 import conclave as C  # noqa: E402
 
@@ -76,15 +78,18 @@ def post(board, k, seat, data=None, failed=False, sub="r%d"):
 
 
 def forget_round0(board):
-    """Remove every fake round-0 post so the next round launches each seat.
-
-    The fake run_seat bypasses the launch ledger, and an unbound meta it
-    leaves counts as a legacy launch, so the whole post goes, not only .md."""
+    """Reset round 0 of this synthetic board so the next round launches each
+    seat: the fake posts (an unbound meta counts as a legacy launch), the
+    launch ledger the CLI reserved before calling the fake run_seat, and fake
+    votes (a ratification launch closes round 0)."""
     for seat in SEATS:
         for ext in (".md", ".json", ".meta.json"):
             path = Path(board) / "r0" / (seat + ext)
             if path.exists():
                 path.unlink()
+    for name in ("launches", "votes"):
+        if (Path(board) / name).is_dir():
+            shutil.rmtree(str(Path(board) / name))
 
 
 def challenge_answer(board, challenge):
@@ -434,6 +439,40 @@ class Budget(Base):
         self.assertEqual(code, 5)  # google's one extra went to round 0
         self.assertEqual(sorted(calls), sorted(SEATS * 2 + ["google"]))
         self.assertEqual(self.verdict()["status"], "clean")
+
+    def test_complete_findings_are_final_and_a_gap_needs_real_evidence(self):
+        self.assertIsNone(self.new()[0])
+        replies = {"openai": self.answer(findings=[finding()]),
+                   "google": self.answer(read_challenge_line="no")}
+        calls, fake = fake_transport(lambda seat, packet: replies.get(seat, self.answer()))
+        with mock.patch.object(C, "run_route", fake):
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            kept = (self.board / "r0" / "openai.json").read_bytes()
+            self.assertEqual(run(["round", str(self.board), "0", "--seats", "openai",
+                                  "--force"])[0], 5)  # complete, so final
+            replies.update(openai=self.answer(), google={})
+            board, meta, roster = C.load_board(self.board)
+            held = attempts.reserve(board, "openai", "round:0", True)  # raced in
+            result = C.run_seat("openai", roster["seats"]["openai"], "p", [], None, 60,
+                                "high", launch={"board": board, "stage": "round:0",
+                                                "rec": held, "route": {"harness": "claude",
+                                                "model": "m", "effort": "high"},
+                                                "complete": C.completeness(board, meta)})
+            self.assertFalse(result["published"])
+            code, out = run(["round", str(self.board), "0", "--seats", "google", "--force"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("NOT PUBLISHED: google", out)
+        self.assertEqual((self.board / "r0" / "openai.json").read_bytes(), kept)
+        self.assertIn("openai:F1", "\n".join(self.verdict()["incomplete_reasons"]))
+        self.assertEqual(audit.evidence_gaps(self.board, self.meta(), 0),
+                         ["google: failed the read challenge"])
+        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [{"id": "C1"}]}))
+        gap = ["round 1 post takes no valid stance on crux C1"]
+        for positions, gaps in (([], gap), ([{"crux": "C1", "stance": "maybe"}], gap),
+                                ([{"crux": "C1", "stance": "agree"}], [])):
+            post(self.board, 1, "meta", {"positions": positions})
+            self.assertEqual(audit.round_gaps(self.board, self.meta(), 1, "meta"), gaps)
+        self.assertEqual(len(calls), len(SEATS) + 2)
 
 
 class Verdicts(Base):

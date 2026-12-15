@@ -913,9 +913,10 @@ def checklist_problems(checklist, findings, index):
     return stances, errors
 
 
-def seat_round0(board, seat, index, challenges):
-    status, data = audit._post_status(Path(board) / "r0", seat, "findings")
-    meta = _read_json(Path(board) / "r0" / (seat + ".meta.json"))
+def seat_round0(board, seat, index, challenges, folder=None):
+    folder = Path(folder) if folder else Path(board) / "r0"
+    status, data = audit._post_status(folder, seat, "findings")
+    meta = _read_json(folder / (seat + ".meta.json"))
     row = {"seat": seat, "status": status, "meta": meta if isinstance(meta, dict) else {},
            "read_challenge_passed": False, "checklist_complete": False, "covered": set(),
            "checklist": dict.fromkeys(CHECKLIST, "missing"), "invalid_scope_paths": [],
@@ -952,8 +953,17 @@ def round0_report(board, meta):
             for s in meta.get("seats") or []]
 
 
+def _round0(board, meta, seat, folder):
+    return seat_round0(board, seat, audit._index(board), meta["audit"]["read_challenges"],
+                       folder)
+
+
+def round_gaps(board, meta, k, seat, folder=None):
+    return audit.round_gaps(board, meta, k, seat, folder, _round0)
+
+
 def evidence_gaps(board, meta, upto):
-    return audit.evidence_gaps(board, meta, upto, round0_report)
+    return audit.evidence_gaps(board, meta, upto, _round0)
 
 
 def print_round0_digest(board, meta):

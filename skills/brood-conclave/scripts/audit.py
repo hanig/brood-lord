@@ -545,24 +545,21 @@ def finding_problems(finding, index):
 
 
 def _post_status(folder, seat, key):
-    """(status, data) of one seat's post in a round or vote folder."""
-    meta = _read_json(Path(folder) / (seat + ".meta.json"))
-    data = _read_json(Path(folder) / (seat + ".json"))
-    if not isinstance(meta, dict) or not meta:
-        return "missing", meta
-    if meta.get("failed"):
-        return "failed", meta
-    if not attempts.intact(folder, seat, meta):
-        return "missing", meta  # torn publication: never a stale success
+    """(status, data) of one seat's post in a round or vote folder, read
+    coherently; a torn publication is missing, never a stale success."""
+    status, meta, _, data = attempts.read(folder, seat)
+    if status != "answered":
+        return status, meta
     if not isinstance(data, dict) or not isinstance(data.get(key), list):
         return "unparsed", meta
     return "answered", data
 
 
-def seat_round0(board, seat, index, challenge):
-    """Validation of one seat's round-0 post."""
-    status, data = _post_status(Path(board) / "r0", seat, "findings")
-    meta = _read_json(Path(board) / "r0" / (seat + ".meta.json"))
+def seat_round0(board, seat, index, challenge, folder=None):
+    """Validation of one seat's round-0 post (or of an attempt's, in folder)."""
+    folder = Path(folder) if folder else Path(board) / "r0"
+    status, data = _post_status(folder, seat, "findings")
+    meta = _read_json(folder / (seat + ".meta.json"))
     row = {"seat": seat, "status": status, "meta": meta if isinstance(meta, dict) else {},
            "read_challenge_passed": False, "covered": set(),
            "invalid_scope_paths": [], "findings": [], "errors": []}
@@ -627,23 +624,44 @@ def round0_report(board, meta):
 
 
 REQUIRED_ROUND0 = ("round 0 post is", "failed the read challenge",
-                   "inspected_scope", "uninspected_note")
+                   "inspected_scope", "uninspected_note", "checklist")
 
 
-def evidence_gaps(board, meta, upto, report=None):
+def _round0(board, meta, seat, folder):
+    return seat_round0(board, seat, _index(board), meta["audit"]["read_challenge"],
+                       folder)
+
+
+def round_gaps(board, meta, k, seat, folder=None, round0=_round0):
+    """Required evidence one seat's round-k post (or an attempt's, in folder)
+    lacks; [] when complete. A parsed round-0 post still lacks it when it
+    fails the read challenge, the scope or the checklist; a later post needs
+    a valid stance on every crux of r<k>-cruxes.json."""
+    folder = Path(folder) if folder else Path(board) / ("r%d" % k)
+    if k == 0:
+        return [e for e in round0(board, meta, seat, folder)["errors"]
+                if e.startswith(REQUIRED_ROUND0)]
+    status, data = _post_status(folder, seat, "positions")
+    if status != "answered":
+        return ["round %d post is %s" % (k, status)]
+    cruxes = (_read_json(Path(board) / ("r%d-cruxes.json" % k)) or {})
+    cruxes = cruxes.get("cruxes") if isinstance(cruxes, dict) else None
+    ids = [str(c["id"]) for c in cruxes if isinstance(c, dict) and _text(c.get("id"))] \
+        if isinstance(cruxes, list) else []
+    took = {str(p.get("crux")) for p in data["positions"] if isinstance(p, dict) and
+            str(p.get("stance", "")).strip().lower() in STANCES}
+    missing = [c for c in ids if c not in took] if ids else \
+        ["(r%d-cruxes.json lists none)" % k]
+    return ["round %d post takes no valid stance on crux %s" % (k, ", ".join(missing))] \
+        if missing else []
+
+
+def evidence_gaps(board, meta, upto, round0=_round0):
     """Required evidence missing from rounds 0..upto, so nothing later may
-    launch. A parsed round-0 post still misses it when it fails the read
-    challenge or the scope; a later round needs every seat's positions."""
-    gaps = ["%s: %s" % (row["seat"], e) for row in
-            (report or round0_report)(board, meta) for e in row["errors"]
-            if e.startswith(REQUIRED_ROUND0)]
-    for k in range(1, upto + 1):
-        for seat in meta.get("seats") or []:
-            status = _post_status(Path(board) / ("r%d" % k), seat,
-                                  "positions")[0]
-            if status != "answered":
-                gaps.append("%s: round %d post is %s" % (seat, k, status))
-    return gaps
+    launch."""
+    return ["%s: %s" % (seat, gap) for k in range(upto + 1)
+            for seat in meta.get("seats") or []
+            for gap in round_gaps(board, meta, k, seat, None, round0)]
 
 
 def all_findings(board, meta, rows, rounds):
@@ -740,9 +758,8 @@ def _ratification(board, seats):
         return {"pass": None, "ratified": False, "votes": {}}
     votes = {}
     for seat in seats:  # as in cmd_tally: silence is not consent
-        status, data = _post_status(folder / ("p%d" % passes[-1]), seat, "")
-        vote = _read_json(folder / ("p%d" % passes[-1]) / (seat + ".json"))
-        vote = vote.get("vote") if isinstance(vote, dict) else None
+        status, _, _, data = attempts.read(folder / ("p%d" % passes[-1]), seat)
+        vote = data.get("vote") if isinstance(data, dict) else None
         votes[seat] = status if status in ("missing", "failed") else (
             vote if isinstance(vote, str) else "unparsed")
     ratified = bool(seats) and all(v in GOOD_VOTES for v in votes.values())
