@@ -1076,6 +1076,73 @@ class ScopedContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(S.PlanError, "overlap"):
             S.SV._validate_ids_and_dag([dict(self.unit), dict(self.unit, id="o", repo="/r")])
 
+    def test_roots_are_demanded_and_released_per_attempt(self):
+        import swarm_advance as SADV
+        import swarm_continues as SCN
+        import unit as U
+        keep = {"x1": {"phase": "retained"}}
+        mk = lambda u, a, r: dict(self.intent, unit_id=u, attempt_id=a, write_scopes=r)
+        base = self.guard(state="DONE")[1]
+        del base["units"]["new"]
+        units = {"old": self.unit, "X": dict(self.unit, id="X", write_scopes=["src"]),
+                 "Y": dict(self.unit, id="Y", continues={"unit": "old", "attempt": "a1"}),
+                 "Ys": dict(self.unit, id="Ys"), "Yd": dict(self.unit, id="Yd",
+                                                            write_scopes=["docs"])}
+        # Rival release: X's x2 (docs) is DONE; only x1's retained stop keeps src.
+        for x, src, docs in [({"attempt_provider_stops": keep}, "'X'", None),
+                             ({"attempt_provider_stops": {"x1": {"phase": "released"}}},
+                              None, None),
+                             ({}, None, None),
+                             ({"attempt_provider_stops": {"x1": "?"}}, "'X'", None),
+                             ({"attempt_provider_stops": ["x1"]}, "'X'", "'X'"),
+                             ({"state": "RUNNING"}, None, "'X'")]:
+            with self.subTest(x=x):
+                state = copy.deepcopy(base)
+                state["units"]["X"] = dict({"state": "DONE", **x},
+                                           attempt_dir=str(self.tmp / "x2"),
+                                           attempt_launch_intents={"x1": mk("X", "x1", ["src"]),
+                                                                   "x2": mk("X", "x2", ["docs"])})
+                for y, blocked in (("Y", src), ("Ys", src), ("Yd", docs)):
+                    problem = SCN.launch_problem(units, state, y)
+                    self.assertEqual(problem is None, blocked is None, (y, problem))
+        # A validated ancestor is exempt for its pinned attempt only.
+        for stops, blocked in (({}, False), ({"a0": {"phase": "retained"}}, True)):
+            state = copy.deepcopy(base)
+            state["units"]["old"]["attempt_launch_intents"]["a0"] = mk("old", "a0", ["src"])
+            state["units"]["old"]["attempt_provider_stops"] = stops
+            self.assertEqual(SCN.launch_problem(units, state, "Y") is not None, blocked)
+        state["units"]["X"] = {"attempt_launch_intents": ["x1"]}
+        self.assertIn("unreadable recorded launch intents", SCN.launch_problem(units, state, "X"))
+        # Demand, at the real call sites: a bound nudge of identified x2 uses
+        # its frozen docs; a new allocation adds the plan's src.
+        calls, retry = [], {"state": "PREEMPTED", "attempt_dir": None}  # a retry's x3
+        nudge = lambda st, r: SADV._settle_incomplete_attempt(
+            "X", units["X"], st["units"]["X"], st, str(self.state_dir), SADV.INCOMPLETE,
+            None, 0, lambda *a: calls.append("nudge") or True, r, units=units)
+        dispatch = lambda st, r: SADV._dispatch_ready_units(
+            {}, {"old": self.unit, "X": units["X"]}, st, str(self.state_dir),
+            str(self.tmp / "runs"), True, None, None,
+            {}, None, r, lambda u, *a, **k: (calls.append("dispatch") or "engine-x", None))
+        for run, x, w, ok in [(nudge, {}, ["src"], True), (nudge, {}, ["docs"], False),
+                              (nudge, {}, ["z"], True),
+                              (nudge, {"bind_pending": True}, ["src"], False),
+                              (dispatch, retry, ["src"], False), (dispatch, retry, ["z"], True)]:
+            with self.subTest(run=run is nudge, x=x, w=w):
+                state = copy.deepcopy(base)
+                state["units"]["X"] = dict(
+                    {"state": "RUNNING", "attempt_dir": str(self.tmp / "x2"),
+                     "incomplete_since": 0, "attempts": [], "gpu_hours": 0}, **x,
+                    attempt_launch_intents={"x1": mk("X", "x1", ["archive"]),
+                                            "x2": mk("X", "x2", ["docs"])})
+                state["units"]["W"] = {"state": "RUNNING", "attempt_dir": str(self.tmp / "w0"),
+                                       "attempt_launch_intents": {"w0": mk("W", "w0", w)}}
+                calls.clear()
+                with mock.patch.object(SADV.SS, "save_state"), \
+                        mock.patch.object(SADV.SE, "_receipt_reason",
+                                          return_value=U.REASON_NO_OUTPUTS):
+                    run(state, [])
+                self.assertEqual(bool(calls), ok, calls)
+
     def test_plan_only_edge_onto_live_unit_fails_closed_until_removed(self):
         import swarm_continues as SCN
         # Unsupported: a hand-ratified edge onto a RUNNING unit (`continue`

@@ -124,9 +124,15 @@ def ancestor_problem(state, pred, pu, attempt):
     return None
 
 
+def _kept(record):
+    """A provider stop still holding its attempt; unreadable fails closed."""
+    return not isinstance(record, dict) or record.get("phase") == "retained"
+
+
 def _held(u, us):
-    return (SS._occupies_live_resources(u, us)
-            or SPS.retained(us, us.get("attempt_dir"))
+    stops, cur = us.get("attempt_provider_stops") or {}, us.get("attempt_dir")
+    return (SS._occupies_live_resources(u, us) or not isinstance(stops, dict)
+            or bool(cur and Path(cur).name in stops and _kept(stops[Path(cur).name]))
             or any(us.get(k) for k in PENDING))
 
 
@@ -168,66 +174,72 @@ def _recorded_pins(state):
     return out
 
 
-def _frozen_scopes(us):
-    """write_scopes frozen on the recorded attempts that may still write: the
-    current attempt (named by attempt_dir, its recorded intent froze roots,
-    no pending recovery) plus any old attempt with a retained provider stop;
-    otherwise every recorded attempt. [] when none were recorded (unscoped,
-    or launched before scopes were frozen: nothing is inferred), None when
+def _live_roots(u, us, live=None):
+    """(roots, identified): write_scopes frozen on the recorded attempts that
+    may still write. Demand and release belong to attempts, not the unit's
+    latest status: the current attempt (named by attempt_dir, its intent froze
+    roots, no pending recovery) counts while `live` (default: its unit is
+    unresolved or holds resources); an older one while its provider stop is
+    retained. An unidentified current attempt keeps every recorded attempt
+    while live. [] when none were recorded (nothing is inferred); None when
     unreadable (overlaps everything)."""
     if not isinstance(us, dict):
-        return []
-    intents = us.get("attempt_launch_intents")
-    if intents is not None and not isinstance(intents, dict):
-        return None
-    intents, cur = intents or {}, us.get("attempt_dir")
+        return [], False
+    intents, stops = us.get("attempt_launch_intents"), us.get("attempt_provider_stops")
+    if (intents is not None and not isinstance(intents, dict)
+            or stops is not None and not isinstance(stops, dict)):
+        return None, False
+    intents, stops, cur = intents or {}, stops or {}, us.get("attempt_dir")
     cur = Path(cur).name if isinstance(cur, str) and cur else None
-    keys = list(intents)
-    stops = us.get("attempt_provider_stops")
-    if (isinstance(intents.get(cur), dict) and "write_scopes" in intents[cur]
-            and not any(us.get(k) for k in PENDING)
-            and (stops is None or isinstance(stops, dict))):
-        keys = [cur] + [a for a in (stops or {})
-                        if a != cur and a in intents and SPS.retained(us, a)]
+    if live is None:
+        live = us.get("state") not in RESOLVED or _held(u, us)
+    older = [a for a in stops if a != cur and _kept(stops[a])]
+    found = (isinstance(intents.get(cur), dict) and "write_scopes" in intents[cur]
+             and not any(us.get(k) for k in PENDING))
+    keys = (([cur] if live else []) if found else (list(intents) if live else [])) + older
     out = []
-    for intent in (intents[a] for a in keys):
+    for intent in (intents.get(a) for a in keys):
         if isinstance(intent, dict) and "write_scopes" in intent:
             scopes = intent["write_scopes"]
             if (not isinstance(scopes, list) or not scopes
                     or not all(isinstance(s, str) for s in scopes)):
-                return None
+                return None, False
             out.extend(scopes)
-    return out
+    return out, found
 
 
-def _scope_problem(units, sus, uid, ancestors):
-    """Single writer by scope, not lineage: any recorded writer whose frozen
-    roots overlap `uid`'s plan or own frozen roots blocks until resolved,
-    planned or not. Self and plan-chain ancestors (validated quiescent by
-    ancestor_problem) are exempt."""
+def _scope_problem(units, sus, uid, ancestors, bound):
+    """Single writer by scope, not lineage: any recorded attempt whose frozen
+    roots may still write and overlap `uid`'s blocks, planned or not. A
+    writer's own demand is its current attempt (or, unidentified, every
+    recorded one) plus retained older ones; a `bound` resume of an identified
+    attempt demands only those, anything else adds the plan's. Self is exempt; plan-chain ancestors
+    (validated quiescent by ancestor_problem) only for their current
+    attempt, never for retained older ones."""
     u = units.get(uid) or {}
-    own = _frozen_scopes(sus.get(uid))
+    own, found = _live_roots(u, sus.get(uid), True)
     if own is None:
         return f"{uid!r} has unreadable recorded write_scopes"
-    mine = own + (u["write_scopes"] if isinstance(u.get("write_scopes"), list) else [])
+    plan = u["write_scopes"] if isinstance(u.get("write_scopes"), list) else []
+    mine = own if bound and found else own + plan
     if not mine:
         return None
-    for s in sorted(set(sus) - {uid, *ancestors}):
-        theirs = _frozen_scopes(sus[s])
-        if theirs == [] or (sus[s].get("state") in RESOLVED
-                            and not _held(units.get(s) or {}, sus[s])):
-            continue
+    for s in sorted(set(sus) - {uid}):
+        theirs = _live_roots(units.get(s) or {}, sus[s],
+                             False if s in ancestors else None)[0]
         if theirs is None or any(SPR._scopes_overlap(a, b)
                                  for a in mine for b in theirs):
+            state = sus[s].get("state") if isinstance(sus[s], dict) else None
             return (f"{uid!r} write scopes overlap recorded writer {s!r}, "
-                    f"which is {sus[s].get('state')!r} or holds resources; "
+                    f"which is {state!r} or holds resources; "
                     "wait for it to resolve or use the operator process "
                     "(swarm.py abandon or supersede)")
     return None
 
 
-def launch_problem(units, state, uid):
-    """Why no work may be submitted for `uid` now (units: id -> unit)."""
+def launch_problem(units, state, uid, bound=False):
+    """Why no work may be submitted for `uid` now (units: id -> unit);
+    `bound`: an in-attempt resume or nudge of its current attempt."""
     u = units.get(uid) or {}
     sus = state.get("units") or {}
     pins = _recorded_pins(state)
@@ -242,6 +254,8 @@ def launch_problem(units, state, uid):
     us = sus.get(uid) or {}
     attempt_dir = us.get("attempt_dir")
     intents = us.get("attempt_launch_intents") or {}
+    if not isinstance(intents, dict):
+        return f"{uid!r} has unreadable recorded launch intents. " + ATTEMPTED
     # Every recorded attempt, even after a retry cleared attempt_dir: an
     # attempted edge cannot be dropped or re-pointed by a later ratification.
     own = [(a, i.get("continues") if isinstance(i, dict) else None)
@@ -257,7 +271,7 @@ def launch_problem(units, state, uid):
     while e is not None and e.get("unit") not in (uid, *ancestors):
         ancestors.append(e.get("unit"))
         e = _edge(units.get(e.get("unit")))
-    problem = _scope_problem(units, sus, uid, ancestors)
+    problem = _scope_problem(units, sus, uid, ancestors, bound)
     if problem:
         return problem
     if edge is None:

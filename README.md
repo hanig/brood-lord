@@ -369,11 +369,14 @@ release a continued unit or let another successor write while any recorded
 descendant of its ancestors, even behind resolved links, is unresolved.
 Each scoped code launch also freezes its `write_scopes` into the coordinator
 launch intent before submit; any later scoped launch, retry, resume or
-recovery refuses while a recorded writer with overlapping frozen roots is
-unresolved or holds resources, planned or not (itself and its quiescent chain
-ancestors exempt). A writer's roots are those of its current attempt (named
-by `attempt_dir`, roots frozen, no pending recovery) plus any old attempt with
-a retained provider stop; otherwise all its recorded attempts. Roots overlap
+recovery refuses while a recorded attempt with overlapping frozen roots may
+still write, planned or not. Roots are held and released per attempt: the
+current one (named by `attempt_dir`, roots frozen, no pending recovery) until
+its unit resolves and holds nothing, any older one while its provider stop is
+retained, and, when the current one is unidentified, every recorded attempt
+while the unit is live. Itself is exempt, and a quiescent chain ancestor for
+its pinned attempt only. A nudge or provider resume of an identified attempt
+demands its frozen roots; any other launch adds the plan's. Roots overlap
 plan-globally, across repos, as in `validate`. Intents recorded before this,
 or unscoped, carry no roots and nothing is inferred for them. A hand-ratified
 edge onto a live unit (`continue` refuses one) stops that unit's resume and

@@ -492,8 +492,9 @@ def _admit_code_closure(uid, u, us, state, state_dir, report):
 
 
 def _resume_refused(units, uid, state, report):
-    """Continuation launch guard before an in-attempt resume (all plan units)."""
-    problem = SCN.launch_problem(units, state, uid)
+    """Continuation launch guard before an in-attempt resume (all plan units),
+    judged on the resumed attempt's frozen roots."""
+    problem = SCN.launch_problem(units, state, uid, bound=True)
     if problem:
         report.append(f"{uid}: REFUSING resume -- {problem}")
     return bool(problem)
