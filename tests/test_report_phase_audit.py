@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1136,8 +1137,12 @@ class TestDeclaredExecutionInputs(Base):
         git(self.R, "worktree", "add", "-q", "--detach", str(self.W), self.H)
         (self.R / "README.md").write_text("R's own checkout advances\n")
         git(self.R, "commit", "-qam", "later")
-        self.G = self.tmp / "reference" / "example.gmt"
-        self.G.parent.mkdir()
+        self.place(self.tmp / "reference" / "example.gmt")
+
+    def place(self, path):
+        """Make PATH the large reference input G."""
+        self.G = Path(path)
+        self.G.parent.mkdir(parents=True, exist_ok=True)
         with open(self.G, "wb") as fh:
             fh.write(b"SET\tgene\n")
             fh.truncate(self.SIZE)
@@ -1203,8 +1208,8 @@ class TestDeclaredExecutionInputs(Base):
         self.check(v, "PASS")
         with mock.patch.dict(os.environ, GIT_DIR=str(self.tmp / "missing"), GIT_WORK_TREE="/"):
             # Ambient Git redirection never chooses the repository a worktree check reads.
-            self.assertEqual(PA._linked_worktree(str(self.W), self.H, [str(self.R / "scripts")]),
-                             (str(self.R), None))
+            self.assertEqual(PA._linked_worktree(str(self.W), self.H, PA._worktree_snapshot(
+                [str(self.R / "scripts")])), (str(self.R), None))
         self.check(dict(v, status="hold_rework", status_reasons=["bug"], confirmed_bugs=[bug()]),
                    "STALE", "evidence must be in")  # Only a pass can use the exceptions.
         (self.W / "untracked.log").write_text("untracked files do not dirty W\n")
@@ -1223,14 +1228,19 @@ class TestDeclaredExecutionInputs(Base):
         code, _, err = self.main("--phase-audit", self.write("v.json", v), "--out", self.G)
         self.assertEqual(code, 2, err)
         self.assertIn("would overwrite", err)
+        self.assertEqual(self.cli(v)["summary_status"], "PASS")
+
+    def cli(self, v, code=0, **env):
+        """The phase_audit section from report.py in a child process with only ENV's Git config."""
+        base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
         proc = subprocess.run(
             [sys.executable, str(SCRIPTS / "report.py"), str(self.project), "--state-dir",
              str(self.tmp / "state"), "--root", str(self.tmp / "runs"), "--json",
              "--require-phase-audit", "--verify-large-digests", "--phase-audit",
              self.write("v.json", v)], cwd=self.tmp, capture_output=True, text=True,
-            env=dict(os.environ, XDG_STATE_HOME=str(self.tmp), HOME=str(self.tmp)))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["phase_audit"]["summary_status"], "PASS")
+            env=dict(base, XDG_STATE_HOME=str(self.tmp), HOME=str(self.tmp), **env))
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        return json.loads(proc.stdout)["phase_audit"]
 
     def test_project_inside_the_repo(self):
         self.project = self.R / ".swarm" / "phaseX"
@@ -1476,7 +1486,7 @@ class TestDeclaredExecutionInputs(Base):
         unpinned.parent.mkdir(parents=True)
         unpinned.write_text("{}")
         cases = {
-            "inside a worktree of a declared code repo": [
+            "inside a registered worktree or Git directory": [
                 lambda v: declare(v, self.W / "README.md"), lambda v: declare(v, untracked),
                 lambda v: declare(v, other / "README.md")],
             "inside the project roots": [
@@ -1531,6 +1541,105 @@ class TestDeclaredExecutionInputs(Base):
         exception = [(args[0], env) for args, env in seen if args[0] in ("rev-parse", "status", "ls-tree")]
         self.assertEqual({cmd for cmd, _ in exception}, {"rev-parse", "status", "ls-tree"})
         self.assertFalse(any(env for _, env in exception), seen)
+
+    def test_reference_input_outside_every_registered_worktree(self):
+        wt = self.tmp / "worktrees"
+        sib, locked, gone = wt / "exec2", wt / "locked", wt / "gone"
+        for path in (sib, locked, gone):
+            git(self.R, "worktree", "add", "-q", "--detach", str(path), self.H)
+        git(self.R, "worktree", "lock", "--reason", "kept", str(locked))
+        git(self.R, "worktree", "remove", "-f", str(gone))  # Re-registered, then left prunable:
+        git(self.R, "worktree", "add", "-q", "--detach", str(gone), self.H)
+        shutil.rmtree(gone)
+        gone.mkdir()
+        separate = self.tmp / "gitdirs" / "repo2"  # a declared repo's Git dir outside its checkout
+        separate.parent.mkdir()
+        git(self.tmp, "init", "-q", "--separate-git-dir", str(separate), "repo2")
+        git(self.tmp / "repo2", "commit", "-q", "--allow-empty", "-m", "empty")
+        for nested in (self.W / "vendor" / "sub", sib / "vendor" / "sub", self.tmp / "reference"):
+            nested.mkdir(parents=True, exist_ok=True)
+            git(nested, "init", "-q")  # Independent repos: only containment decides.
+        refused = [self.W / "vendor" / "sub" / "a.gmt", sib / "vendor" / "sub" / "a.gmt",
+                   locked / "a.gmt", gone / "a.gmt", separate / "a.gmt", self.W / "a.gmt"]
+        allowed = [self.tmp / "reference" / "example.gmt", wt / "execution" / "a.gmt",
+                   wt / "exec2x" / "a.gmt", self.tmp / "repository" / "a.gmt"]
+        for path in refused + allowed:
+            with self.subTest(path=path):
+                self.place(path)
+                v = self.build(True, 1, 2)
+                self.units.append({"id": "lib2", "kind": "code", "phase": "phaseX",
+                                   "repo": str(self.tmp / "repo2"), "target_branch": "main"})
+                self.check(self.seal(v), "INVALID" if path in refused else "PASS",
+                           "registered worktree or Git directory" if path in refused else None,
+                           *self.LARGE)
+                self.G.unlink()
+
+    def test_worktree_enumeration_is_strict_and_supports_older_git(self):
+        spaced = self.tmp / "worktrees" / "exec two"
+        git(self.R, "worktree", "add", "-q", "--detach", str(spaced), self.H)
+        real, listed = PA._git, []
+
+        def older(repo, *args, scrub=False):  # Git before 2.36 rejects `worktree list -z`
+            if args[:2] == ("worktree", "list"):
+                listed.append(args)
+                if "-z" in args:
+                    return None
+            return real(repo, *args, scrub=scrub)
+
+        with mock.patch.object(PA, "_git", older):
+            self.check(self.build(root=spaced, refs=1), "PASS", None, *self.LARGE)
+            self.place(self.W / "vendor" / "a.gmt")
+            self.check(self.build(refs=1), "INVALID", "registered worktree", *self.LARGE)
+        self.assertIn(("worktree", "list", "--porcelain"), listed)
+        head = "HEAD %s" % self.H
+        good = [["worktree %s" % self.R, head, "branch refs/heads/main"],
+                ["worktree %s" % self.W, head, "detached", "locked a reason"],
+                ["worktree %s" % spaced, head, "detached", "prunable gitdir file points nowhere"]]
+
+        def snapshot(records, sep="\n", tail=None):
+            text = "".join(sep.join(r) + sep * 2 for r in records) if tail is None else tail
+            out = [os.fsencode(text), None] if sep == "\n" else [os.fsencode(text)]
+            with mock.patch.object(PA, "_git", lambda repo, *a, scrub=False: (
+                    out.pop() if a[:2] == ("worktree", "list") else real(repo, *a, scrub=scrub))):
+                return PA._worktree_snapshot([str(self.R)])
+
+        for sep in ("\n", "\0"):
+            snap = snapshot(good, sep)
+            self.assertEqual(sorted(r for r, _ in snap["linked"].values()), [str(self.W), str(spaced)])
+            self.assertTrue({str(self.R), str(self.W), str(spaced), str(self.R / ".git")} <= snap["roots"])
+        forged = "%s\n%s\ndetached\n\nworktree %s" % (spaced, head, self.tmp / "elsewhere")
+        for records, tail in (
+                (good[:2], None), (good + [["worktree %s" % (self.tmp / "x"), head]], None),
+                ([good[0], good[1], ["worktree %s" % forged, head, "detached"]], None),
+                ([good[0], good[1] + ["frozen"], good[2]], None),
+                ([good[0], good[1] + [head], good[2]], None),
+                ([["worktree repo"] + good[0][1:], good[1], good[2]], None),
+                ([good[0][:1] + ["", head], good[1], good[2]], None),
+                (good, "".join("\n".join(r) + "\n\n" for r in good)[:-1]), (good, ""),
+                (good, "\n")):
+            with self.subTest(records=records, tail=tail):
+                self.assertIsNone(snapshot(records, tail=tail))
+        with mock.patch.object(PA, "_git", lambda repo, *a, scrub=False: None if a[:2] == (
+                "worktree", "list") else real(repo, *a, scrub=scrub)):
+            self.assertIsNone(PA._worktree_snapshot([str(self.R)]))
+            self.check(self.build(), "STALE", "cannot enumerate the registered worktrees")
+            with mock.patch.dict(os.environ, GIT_CONFIG_COUNT="0"):
+                self.check(self.build(worktree=False, refs=1), "INVALID",
+                           "worktrees of the declared code repos; these checks ignore process-local",
+                           *self.LARGE)
+
+    def test_exception_git_reads_ignore_process_local_config_actionably(self):
+        probe = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "brood.probe",
+                 "GIT_CONFIG_VALUE_0": "seen"}
+        self.assertEqual(self.cli(self.build(refs=1), **probe)["summary_status"], "PASS")
+        (self.W / "README.md").write_text("edited\n")
+        for env, noted in ((probe, True), ({}, False)):
+            with self.subTest(noted=noted):
+                row = self.phase_row(self.cli(self.build(), 1, **env), "phaseX")
+                text = json.dumps(row)
+                self.assertIn("has tracked changes", text)
+                self.assertEqual("ignore process-local GIT_CONFIG" in text, noted, text)
+
 
 class TestIndependenceAndDeclarations(unittest.TestCase):
     def test_checker_imports_only_stdlib_and_its_own_skill(self):

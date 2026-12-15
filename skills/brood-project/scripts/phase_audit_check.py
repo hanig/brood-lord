@@ -72,6 +72,10 @@ GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                  "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
                  "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
                  "GIT_DISCOVERY_ACROSS_FILESYSTEM")
+GIT_CONFIG_ENV = ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+WORKTREE_ATTR = re.compile(rb"HEAD [0-9a-f]{40}(?:[0-9a-f]{24})?|branch refs/.+|detached|bare"
+                           rb"|(?:locked|prunable)(?: .*)?", re.S)
+UNLISTED = "cannot enumerate the registered worktrees of the declared code repos"
 _text, _count = CA._text, CA._count
 
 
@@ -583,28 +587,102 @@ def _common(path):
     return out and os.path.realpath(os.path.join(path, out))
 
 
-def _linked_worktree(w, commit, repos):
+def _config_note(why):
+    """WHY, noting that the exceptions' Git reads drop process-local configuration."""
+    if why and any(k in os.environ for k in GIT_CONFIG_ENV):
+        return why + ("; these checks ignore process-local GIT_CONFIG* settings, so the"
+                      " repository has to be readable without them")
+    return why
+
+
+def _worktree_records(out, sep):
+    """Worktree paths from `git worktree list --porcelain` output, or None unless unambiguous.
+
+    SEP is NUL for `-z` and newline for the legacy form, where Git prints a path
+    raw: a record must be exactly one absolute `worktree` line plus distinct
+    known attributes, so a path containing newlines cannot pass as records.
+    """
+    if not out or not out.endswith(sep * 2):
+        return None
+    paths = []
+    for record in out[:-2].split(sep * 2):
+        lines = record.split(sep)
+        names = [line.split(b" ", 1)[0] for line in lines]
+        path = os.fsdecode(lines[0][len(b"worktree "):])
+        if (not lines[0].startswith(b"worktree ") or not os.path.isabs(path)
+                or len(set(names)) != len(names)
+                or not all(WORKTREE_ATTR.fullmatch(line) for line in lines[1:])):
+            return None
+        paths.append(path)
+    return paths
+
+
+def _registry(common):
+    """{admin dir: worktree root} for each linked worktree Git lists from COMMON, or None."""
+    base, found = os.path.join(common, "worktrees"), {}
+    try:
+        names = os.listdir(base) if os.path.lexists(base) else []
+    except OSError:
+        return None
+    for name in names:
+        admin = os.path.join(base, name)
+        try:
+            with open(os.path.join(admin, "gitdir"), "rb") as fh:
+                pointer = os.fsdecode(fh.read(SMALL_LIMIT)).rstrip()
+        except OSError:
+            continue  # Git lists no worktree without a readable gitdir file.
+        # A relative pointer is relative to the administrative directory.
+        root = os.path.join(admin, pointer)
+        root = root[:-len("/.git")] if root.endswith("/.git") else root
+        found[os.path.realpath(admin)] = os.path.realpath(root)
+    return found
+
+
+def _worktree_snapshot(repos):
+    """Every registered worktree of the declared REPOS, or None when enumeration fails.
+
+    Main, linked, locked and prunable worktrees all count. Git's list
+    (`--porcelain -z`, or the strictly parsed legacy form where Git predates
+    -z) must equal the administrative registry it is read from. `roots` holds
+    each worktree root and Git common directory, canonical.
+    """
+    snap = {"tops": {}, "linked": {}, "roots": set()}
+    for repo in repos:
+        top = _rev(repo, "--show-toplevel")
+        common = top and _common(top)
+        if not common:
+            return None
+        for sep, flags in ((b"\0", ("-z",)), (b"\n", ())):
+            out = _git(top, "worktree", "list", "--porcelain", *flags, scrub=True)
+            if out is not None:
+                break
+        paths, admin = _worktree_records(out, sep), _registry(common)
+        if not paths or admin is None or sorted(
+                os.path.realpath(p) for p in paths[1:]) != sorted(admin.values()):
+            return None
+        snap["tops"][common] = top
+        snap["linked"].update((k, (v, top)) for k, v in admin.items())
+        snap["roots"].update([common, os.path.realpath(top)] + [os.path.realpath(p) for p in paths])
+    return snap
+
+
+def _linked_worktree(w, commit, snap):
     """(repo, why): W is a clean registered detached linked worktree of a declared repo at COMMIT.
 
-    REPOS are the declared code-unit repo paths; every Git read here goes
-    through _git's fixed argv and scrubbed environment.
+    SNAP is _worktree_snapshot() of the declared code repos; every Git read
+    here goes through _git's fixed argv and scrubbed environment.
     """
     if os.path.realpath(w) != w or not os.path.isdir(w) or _rev(w, "--show-toplevel") != w:
         return None, "%s is not a canonical Git worktree root" % w
+    if snap is None:
+        return None, UNLISTED
     shared = _common(w)
-    repo = next((top for r in repos for top in [_rev(r, "--show-toplevel")]
-                 if shared and top and _common(top) == shared), None)
+    repo = snap["tops"].get(shared)
     if repo is None:
         return None, "%s shares no Git common directory with a declared code repo" % w
     admin = os.path.realpath(_rev(w, "--absolute-git-dir") or "/")
-    try:
-        with open(os.path.join(admin, "gitdir"), "rb") as fh:
-            registered = os.fsdecode(fh.read(SMALL_LIMIT)).rstrip("\n")
-    except OSError:
-        registered = ""
-    # Git reads a relative back pointer relative to the administrative directory.
-    if (os.path.dirname(admin) != os.path.join(shared, "worktrees") or not registered
-            or os.path.realpath(os.path.dirname(os.path.join(admin, registered))) != w):
+    if (os.path.dirname(admin) != os.path.join(shared, "worktrees")
+            or snap["linked"].get(admin) != (w, repo)):
         return None, "%s is not a linked worktree registered in %s" % (w, repo)
     if _rev(w, "--symbolic-full-name", "HEAD") != "HEAD":
         return None, "%s is not detached" % w
@@ -645,7 +723,7 @@ def _identity(path):
     return st.st_dev, st.st_ino
 
 
-def _input_authority(path, rows, verdict, units, receipt, project_dir, roots, repos):
+def _input_authority(path, rows, verdict, units, receipt, project_dir, roots, snap):
     """Why PATH's null-source pins are not same-phase declared, receipted external inputs."""
     if not _exact_path(path):
         return "a reference input needs an exact absolute path"
@@ -694,9 +772,11 @@ def _input_authority(path, rows, verdict, units, receipt, project_dir, roots, re
         return "consumers attest conflicting sizes or digests for %s" % path
     if os.path.realpath(path) != path:  # Touched only after authority names it.
         return "%s is an alias" % path
-    top = _rev(os.path.dirname(path), "--show-toplevel")
-    if top and _common(top) in {_common(r) for r in repos}:
-        return "%s is inside a worktree of a declared code repo" % path
+    if snap is None:
+        return UNLISTED
+    # Path components, not prefixes: a nested repository cannot hide a path.
+    if any(_inside(path, root, resolve=False) for root in snap["roots"]):
+        return "%s is inside a registered worktree or Git directory of a declared code repo" % path
     ident = _identity(path)
     clash = next((o for o in peers if ident and _identity(o) == ident), None)
     if clash:
@@ -759,13 +839,15 @@ def _exceptions(verdict, project_dir, roots):
 
     plan_repos = [] if plan_why else [CA._canonical(u["repo"], project_dir) for u in units
                                       if u.get("kind") == "code" and _text(u.get("repo"))]
+    snap = None if plan_why else _worktree_snapshot(plan_repos)
     for i in drivers:
         row = verdict["pinned_scripts"][i]
         w, why = (None, plan_why) if plan_why else _driver_authority(row, units, phase_id, receipt)
         if not why:
             key = (w, row["git_commit"])
-            links[key] = links.get(key) or _linked_worktree(w, row["git_commit"], plan_repos)
+            links[key] = links.get(key) or _linked_worktree(w, row["git_commit"], snap)
             repo, why = links[key]
+            why = _config_note(why)
             if not why and (os.path.realpath(row["path"]) != row["path"]
                             or not os.path.isfile(row["path"])):
                 why = "%s is not a regular non-symlink driver" % row["path"]
@@ -775,7 +857,8 @@ def _exceptions(verdict, project_dir, roots):
             found["drivers"][i] = repo
     for path, rows in refs.items():
         why = plan_why or _input_authority(path, [verdict["pinned_binary_artifacts"][i] for i in rows],
-                                           verdict, units, receipt, project_dir, roots, plan_repos)
+                                           verdict, units, receipt, project_dir, roots, snap)
+        why = _config_note(why) if why == UNLISTED else why
         for i in rows:
             if why:
                 found["why"][("pinned_binary_artifacts", i)] = why
