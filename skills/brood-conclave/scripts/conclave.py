@@ -1410,7 +1410,8 @@ def check_stage(board, meta, kind, n, module):
         if n > 1 and not attempts.launched(board, seats, "ratify:%d" % (n - 1)):
             refuse("ratification pass %d cannot start: pass %d was never "
                    "launched" % (n, n - 1))
-        upto = latest_round(board) or 0
+        upto = next((j for j in range(latest_round(board) or 0, 0, -1) if
+                     attempts.launched(board, seats, "round:%d" % j)), 0)
     if module.is_audit(meta) and upto >= 0:
         gaps = module.evidence_gaps(board, meta, upto)
         if gaps:
