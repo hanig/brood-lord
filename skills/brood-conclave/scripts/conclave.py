@@ -18,6 +18,10 @@ posts on the cruxes the moderator lists. A ratification vote ends the panel.
     conclave.py tally BOARD             summarize the votes
     conclave.py export BOARD            full transcript with real model names
 
+Every seat launch is reserved first in the board's launch ledger
+(attempts.py): one per stage, one operator-named extra per seat per board,
+no automatic retry or route fallback.
+
 No model id is written in this file: lines live in families.json and ids come
 from the catalogs. Standard library only.
 
@@ -1322,13 +1326,10 @@ def seat_line(meta):
         return "%-10s FAILED  %s" % (meta["seat"], tried)
     if meta.get("published") is False:
         return "%-10s ok but NOT PUBLISHED: the post already on the board " \
-            "ranks higher (it has a JSON block or is newer); both are kept" \
-            % meta["seat"]
-    fallback = [a for a in meta["attempts"] if not a["ok"]]
-    note = ""
-    if fallback:
-        note = "  (after %s)" % "; ".join(
-            "%s: %s" % (a["harness"], a["detail"]) for a in fallback)
+            "ranks at least as high (e.g. it has a JSON block); both are " \
+            "kept" % meta["seat"]
+    note = "  (extra launch)" if (meta.get("reservation") or {}).get(
+        "kind") == "extra" else ""
     warn = "" if meta["urls"] else "  WARNING: no URLs cited"
     warn += "" if meta["json_ok"] else "  WARNING: no JSON block"
     return "%-10s ok  %s %s@%s  %ss  %d urls%s%s" % (

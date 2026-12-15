@@ -102,16 +102,45 @@ the state directory. Each seat's `work/<seat>/session.json` (and `.meta.json`)
 records its Lor session and cost in USD. A Lor moderator also receives each
 seat's final message as a subagent report; ignore those and read the board.
 
-A seat falls through to the next route on a non-zero exit, a timeout, an
-empty answer, or a quota message: codex running out of plan usage moves the
-GPT seat to `pi` with `openrouter/openai/<model>:online` at the same effort,
-then to `opencode`. The post's `.meta.json` records every attempt.
+A seat launches once, on the first route in that order: nothing falls
+through to the next route or retries, whether the route exits non-zero, times
+out, answers too briefly, refuses, or reports a quota message. Choose another
+route for a rerun with `--route <seat>=<harness>`; a rerun spends the seat's
+one extra launch (see Launch budget). The post's `.meta.json` records the
+launch and its reservation.
+
+## Launch budget
+
+Every launch on a board, in any mode, is reserved in `launches/<seat>/`
+before its harness starts and counts as spent whether it answers, fails,
+crashes or never reports back. A seat gets one launch per stage it takes part
+in (rounds 0 to `max_rounds`, in order, and ratification passes 1 and 2), plus
+ONE extra launch across the whole board, spent only on a seat named in
+`--seats` (`--force` and `--route` reruns included). A refused command exits 5
+and launches and overwrites nothing; read its message to the owner.
+`round` and `ratify` also refuse a round past `max_rounds`, a stage whose
+predecessor never launched, repeated or unknown seats in `--seats` or
+`--route`, a `--route` harness the seat lacks, and, on an audit board, any
+launch past a round whose required evidence is missing (a missing, failed or
+unparsed post, a failed read challenge, or incomplete scope coverage).
+
+A rerun's outputs stay in `launches/<seat>/<slot>/` and become the board's
+post only if they rank above the one already there: an answer over a failure,
+a post with a JSON block over one without, then the newer one. So a failed or
+weaker rerun never hides or loses an earlier post; `round` reports it `NOT
+PUBLISHED` and exits 1. Any command that loads the board finishes a
+publication an interrupted command left; until then the torn post reads as
+missing, never as a stale success. Boards from before the ledger are budgeted
+from what they show: each route an old `.meta.json` lists counts as a launch,
+and an unreadable one counts as the extra spent. Reservation needs atomic
+no-replace hard links on coherent POSIX storage, and fails closed without
+them; it does not survive deletion or forgery of `launches/`.
 
 `conclave doctor` proves each route before you rely on it: it asks every
 route for the latest release tag of a GitHub repo, a fact newer than any
 model's training data, and passes a route only if the answer matches the
-real tag. Run it when the roster changes and at least weekly; `round` tries
-doctor-failed routes last. Exit 3 means some seat has no working route: tell
+real tag. Run it when the roster changes and at least weekly; `round` orders
+doctor-failed routes last, so a seat launches a doctor-passed route first. Exit 3 means some seat has no working route: tell
 the owner which, and why (the doctor's detail line), before going on. OpenRouter
 seats can fail on the owner's ZDR privacy setting (Muse has before, and Fable
 always does); that is the owner's setting to change, and `opencode-direct` avoids
@@ -148,8 +177,10 @@ conclave round <board-dir> 0
 Boards are plain folders; put them next to the work (for example
 `./conclave/<date>-<slug>`). Each seat posts markdown plus a JSON block of
 claims with 0 to 100 confidences. The slowest seat, Astra with search, took 15
-to 30 minutes at the former `xhigh` default. A failed seat can be rerun alone with
-`--seats <seat>`; seats that already posted are skipped unless `--force`.
+to 30 minutes at the former `xhigh` default. Seats that already posted are
+skipped unless `--force`. A failed seat can be rerun alone with `--seats
+<seat>`, which spends its one extra launch for the whole board: decide with
+the owner before spending it.
 
 ## 5. Cruxes
 
@@ -219,13 +250,13 @@ conclave ratify <board-dir>
 Every seat votes approve, approve_with_reservations or object, with edits.
 If anyone objects, apply the edits that do not misstate other seats and
 ratify once more; record what is still objected to as dissent. Two passes at
-most.
+most: `ratify` refuses a third.
 
 ## 8. Report
 
 `conclave export <board-dir>` writes `transcript.md` with real model names.
 Give the owner: the roster line (model, route actually used, effort; say if any
-seat fell back), the statement, the vote tally, and the board path. Name the
+seat was rerun or refused), the statement, the vote tally, and the board path. Name the
 seats in the report; anonymity is for the seats, not for the owner.
 
 ## Code-audit mode
@@ -305,6 +336,8 @@ so the command matches the rule's prefix.
 - `scripts/phase_audit.py`, `templates/phase_audit_*.md`: phase-audit mode
 - state: `${XDG_STATE_HOME:-~/.local/state}/brood-conclave/` (`roster.json`,
   `doctor.json`, `lor_ids.json`), falling back to legacy `hanig-conclave/`
+- `scripts/attempts.py`: the launch ledger and publication of posts
 - board: `brief.md`, `board.json`, `roster.json`, `r<k>/` (posts, meta,
-  packets, logs, labels), `r<k>-cruxes.json`, `statement.md`, `votes/p<n>/`,
-  `transcript.md`
+  packets, labels), `r<k>-cruxes.json`, `statement.md`, `votes/p<n>/`,
+  `transcript.md`, `launches/<seat>/` (reservations `NNNN.json` and each
+  launch's packet, work directory, log and outputs in `NNNN/`)
