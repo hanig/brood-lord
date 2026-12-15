@@ -572,7 +572,11 @@ def _plan_unit(units, run_id, phase_id):
 
 
 def _linked_worktree(w, commit, repos):
-    """(repo, why): W is a clean registered linked worktree of a declared repo at COMMIT."""
+    """(repo, why): W is a clean registered linked worktree of a declared repo at COMMIT.
+
+    REPOS are the declared code-unit repo paths; every Git read here goes
+    through _git's fixed argv and scrubbed environment.
+    """
     def rev(path, *args):
         out = _git(path, "rev-parse", *args)
         return os.fsdecode(out[:-1]) if out and out.endswith(b"\n") else None
@@ -584,7 +588,8 @@ def _linked_worktree(w, commit, repos):
     if os.path.realpath(w) != w or not os.path.isdir(w) or rev(w, "--show-toplevel") != w:
         return None, "%s is not a canonical Git worktree root" % w
     shared = common(w)
-    repo = next((r["repo"] for r in repos if shared and common(r["repo"]) == shared), None)
+    repo = next((top for r in repos for top in [rev(r, "--show-toplevel")]
+                 if shared and top and common(top) == shared), None)
     if repo is None:
         return None, "%s shares no Git common directory with a declared code repo" % w
     admin = os.path.realpath(rev(w, "--absolute-git-dir") or "/")
@@ -717,7 +722,8 @@ def _exceptions(verdict, project_dir, roots):
         w, why = (None, plan_why) if plan_why else _driver_authority(row, units, phase_id, receipt)
         if not why:
             if plan_repos is None:
-                plan_repos = CA.discover_plan_repos(plan, project_dir)["repos"]
+                plan_repos = [CA._canonical(u["repo"], project_dir) for u in units
+                              if u.get("kind") == "code" and _text(u.get("repo"))]
             key = (w, row["git_commit"])
             links[key] = links.get(key) or _linked_worktree(w, row["git_commit"], plan_repos)
             repo, why = links[key]
