@@ -310,7 +310,7 @@ class TestLor(unittest.TestCase):
                 self.assert_route(report, "fern-0.1")
                 fern = [r for r in calls if r["name"] == "fern-0.1"]
                 self.assertEqual(len(fern), 1)
-                self.assertEqual(fern[0]["effort"], "xhigh")
+                self.assertEqual(fern[0]["effort"], "high")
                 self.assertEqual(fern[0]["_lor_replaced"], "kimi-k3")
                 self.assertEqual(fern[0]["profiles"], ["standard", "deep"])
                 self.assertEqual([c["argv"] for c in self.calls()], [["model", "list"]])

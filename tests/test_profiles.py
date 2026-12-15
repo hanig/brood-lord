@@ -129,8 +129,8 @@ class TestEscalationOverAnEmptyLadderRefuses(unittest.TestCase):
 class TestShippedLadderAddsReviewers(unittest.TestCase):
     def test_upgraded_models_reach_the_openai_request_with_existing_limits(self):
         roster = {r["name"]: r for r in R.load_reviewers()}
-        for name, model, effort in (("astra", "gpt-6.3-astra", "xhigh"),
-                                    ("sol", "gpt-6.2-sol", "xhigh")):
+        for name, model, effort in (("astra", "gpt-6.3-astra", "high"),
+                                    ("sol", "gpt-6.2-sol", "high")):
             with self.subTest(reviewer=name), \
                     patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), \
                     patch.object(R, "_post", return_value=({
@@ -146,7 +146,7 @@ class TestShippedLadderAddsReviewers(unittest.TestCase):
                 self.assertEqual(request["reasoning"], {"effort": effort})
                 self.assertEqual(request["max_output_tokens"], 128000)
         for name, model, effort in (("luna", "gpt-6-luna", "max"),
-                                    ("terra", "gpt-6.1-terra", "xhigh")):
+                                    ("terra", "gpt-6.1-terra", "high")):
             with self.subTest(reviewer=name), \
                     patch.object(R._subs, "codex_availability", return_value=None), \
                     patch.object(R._subs.shutil, "which", return_value="/bin/codex"), \
@@ -193,20 +193,20 @@ class TestShippedLadderAddsReviewers(unittest.TestCase):
     def test_owner_decision_efforts_and_transports_are_exact(self):
         expected = {
             "luna": ("codex", "gpt-6-luna", "max"),
-            "terra": ("codex", "gpt-6.1-terra", "xhigh"),
+            "terra": ("codex", "gpt-6.1-terra", "high"),
             "haiku-5.5": ("claude", "claude-haiku-5-5", "high"),
-            "mythos-5.2": ("claude", "claude-mythos-5-2", "xhigh"),
-            "astra": ("openai", "gpt-6.3-astra", "xhigh"),
-            "kimi-k3": ("openrouter", "moonshotai/kimi-k3", "xhigh"),
-            "fern-0.1": ("lor", "fern-0.1", "xhigh"),
+            "mythos-5.2": ("claude", "claude-mythos-5-2", "high"),
+            "astra": ("openai", "gpt-6.3-astra", "high"),
+            "kimi-k3": ("openrouter", "moonshotai/kimi-k3", "high"),
+            "fern-0.1": ("lor", "fern-0.1", "high"),
             "gemini-argon": ("openrouter", "google/gemini-4-argon", "xhigh"),
             "gemini-neon": ("openrouter", "google/gemini-4-neon", "high"),
             "muse-wonder": ("openrouter", "meta/muse-wonder", "high"),
             "kimi-k2.7-code": ("openrouter", "moonshotai/kimi-k2.7-code", None),
             "sonnet-5.5": ("claude", "claude-sonnet-5-5", "high"),
             "deepseek-v4-pro": ("openrouter", "deepseek/deepseek-v4-pro", None),
-            "sol": ("openai", "gpt-6.2-sol", "xhigh"),
-            "astra-tiebreak": ("openai", "gpt-6.3-astra", "xhigh"),
+            "sol": ("openai", "gpt-6.2-sol", "high"),
+            "astra-tiebreak": ("openai", "gpt-6.3-astra", "high"),
             "sol-tiebreak": ("openai", "gpt-6.2-sol", "xhigh"),
         }
         self.assertEqual({r["name"]: (r["provider"], r["model"], r["effort"])
@@ -238,7 +238,7 @@ class TestShippedLadderAddsReviewers(unittest.TestCase):
                 self.assertEqual(
                     run_cli.call_args.kwargs["extra_env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"],
                     "128000")
-        self.assertEqual(roster["mythos-5.2"]["effort"], "xhigh")
+        self.assertEqual(roster["mythos-5.2"]["effort"], "high")
 
     def test_planning_selects_exactly_three_members_across_two_providers(self):
         import committee

@@ -625,7 +625,7 @@ class TestSnapshotStorage(StateHome):
 class TestReaders(StateHome):
     ENTRY = {"model": "gpt-6.1-sol",
              "record": {"model": "gpt-6.1-sol", "provider": "openai",
-                        "max_output_tokens": 128000, "effort": "xhigh",
+                        "max_output_tokens": 128000, "effort": "high",
                         "outcome": "completed", "output_tokens": 5}}
 
     def roster(self):
@@ -660,8 +660,9 @@ class TestReaders(StateHome):
                "other family": dict(self.ENTRY, model="gpt-6.1-luna"),
                "record names another": dict(self.ENTRY, record=dict(
                    self.ENTRY["record"], model="gpt-6-sol")),
+               # A snapshot probed at the pre-2026-12-14 xhigh effort.
                "record effort": dict(self.ENTRY, record=dict(
-                   self.ENTRY["record"], effort="high")),
+                   self.ENTRY["record"], effort="xhigh")),
                "record cap": dict(self.ENTRY, record=dict(
                    self.ENTRY["record"], max_output_tokens=64000)),
                "record provider": dict(self.ENTRY, record=dict(

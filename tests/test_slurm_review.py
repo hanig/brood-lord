@@ -899,7 +899,7 @@ class TestZeroApiRoster(unittest.TestCase):
         self.assertEqual(by_name["kimi-k3"]["profiles"], ["standard", "deep"])
         mythos = by_name["mythos-5.2"]
         self.assertEqual((mythos["provider"], mythos["effort"], mythos["profiles"]),
-                         ("claude", "xhigh", ["plan"]))
+                         ("claude", "high", ["plan"]))
         self.assertNotIn("lor_model", mythos)
         self.assertNotIn("_cost", mythos)
         with mock.patch.dict(os.environ, {"HANIG_REVIEW_NO_LOR": "", "LOR_SESSION_ID": "lor"}):

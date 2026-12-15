@@ -57,8 +57,14 @@ Opus 6, GPT-7 Astra) appears. The rules live in `families.json`:
 - `pin` overrides everything (an OpenRouter-style id, even one only a native
   harness lists).
 
-Effort is `xhigh` everywhere, clamped down only where the model's ceiling is
-lower (Gemini Argon tops out at `high`; say so when the owner asks for more).
+Effort is `high` by default (`families.json` `effort`, lowered from `xhigh`
+by the owner's quota decision of 2026-12-14), clamped down only where the
+model's ceiling is lower. `--effort xhigh` (or `max`) on `new`, `round` or
+`ratify` raises it explicitly; say what the model's ceiling clamps it to. A
+board records its effort when created and keeps it, so a board created at
+`xhigh` stays at `xhigh`. A new board and `doctor` take the default from
+`families.json`, never from the cached roster, so a roster resolved under the
+old default cannot make a new board `xhigh`.
 
 ## 2. Routes and web search
 
@@ -141,8 +147,8 @@ conclave round <board-dir> 0
 
 Boards are plain folders; put them next to the work (for example
 `./conclave/<date>-<slug>`). Each seat posts markdown plus a JSON block of
-claims with 0 to 100 confidences. Expect the slowest seat (Astra at xhigh with
-search) to take 15 to 30 minutes. A failed seat can be rerun alone with
+claims with 0 to 100 confidences. The slowest seat, Astra with search, took 15
+to 30 minutes at the former `xhigh` default. A failed seat can be rerun alone with
 `--seats <seat>`; seats that already posted are skipped unless `--force`.
 
 ## 5. Cruxes

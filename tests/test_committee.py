@@ -310,7 +310,7 @@ class TestCommitteeTiebreak(unittest.TestCase):
         self.assertEqual([p["model"] for p in self.calls],
                          ["gpt-6-luna", "gpt-6-astra"])
         request = self.calls[-1]
-        self.assertEqual(request["reasoning"], {"effort": "xhigh"})
+        self.assertEqual(request["reasoning"], {"effort": "high"})
         self.assertEqual(request["max_output_tokens"], 128000)
         prompt = request["input"][-1]["content"]
         packet = json.loads(prompt.split("\n", 1)[1][:-len(committee.NO_EDITS)])
@@ -733,7 +733,7 @@ class TestCommitteeTiebreak(unittest.TestCase):
         reviewers = committee.R.load_reviewers()
         entry = next(r for r in reviewers if r["name"] == "astra-tiebreak")
         self.assertEqual(entry["profiles"], ["tiebreak"])
-        self.assertEqual(entry["effort"], "xhigh")
+        self.assertEqual(entry["effort"], "high")
         self.assertEqual(committee.tiebreaker()[0]["name"], "astra-tiebreak")
         self.assertFalse(next(r for r in reviewers if r["name"] == "sol-tiebreak")["enabled"])
         for profile in ("plan", "fast", "standard", "deep", "committee", "planning"):
