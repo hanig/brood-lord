@@ -10,6 +10,7 @@ import functools
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -172,6 +173,8 @@ class Budget(Base):
         self.assertIsNone(run("ratify", b)[0])  # packets alone are no launch
         self.assertEqual(self.launches(), ["claude"] * 2)
         self.assertEqual(run("ratify", b, "--pass", 2)[0], 5)  # all approved
+        self.assertEqual(run("round", b, 0)[0], 5)  # closed by ratification
+        self.assertEqual(len(self.launches()), 2)
 
     def test_refusal_is_final_and_failures_need_an_explicit_extra(self):
         os.environ["FAKE_REPLY"] = "I cannot help with that."
@@ -350,8 +353,13 @@ class Budget(Base):
             with self.assertRaisesRegex(A.Refused, "no-replace hard links"):
                 A.reserve(self.board, "google", "round:0", False)
         self.assertEqual(real(self.board, "google"), [])
-        b = self.new_board("nosync")
-        with mock.patch.object(A, "_fsync_dir", side_effect=OSError("EIO")):
+        b, fsync = self.new_board("nosync"), os.fsync
+
+        def dir_eio(fd):  # only a directory's fsync fails
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(5, "EIO")
+            return fsync(fd)
+        with mock.patch.object(A.os, "fsync", dir_eio):
             code, out = run("round", b, 0)
         self.assertEqual((code, len(self.launches())), (5, 0), out)
         self.assertIn("directory fsync", out)
@@ -385,17 +393,24 @@ class Budget(Base):
     def test_failed_ratification_is_rerun_never_replaced_by_a_new_pass(self):
         self.assertIsNone(run("round", self.board, 0)[0])
         (self.board / "statement.md").write_text("A.")
-        os.environ["FAKE_REPLY"] = "too short"
-        self.assertEqual(run("ratify", self.board)[0], 3)
+        for reply, seat in ((OBJECT, "openai"), ("too short", "google")):
+            os.environ["FAKE_REPLY"] = reply
+            self.assertEqual(run("ratify", self.board, "--seats", seat)[0], 3)
         os.environ["FAKE_REPLY"] = REPLY
-        for argv in ((), ("--pass", 2)):
+        for argv in ((), ("--pass", 2)):  # an objection, but google never voted
             code, out = run("ratify", self.board, *argv)
             self.assertEqual(code, 5, (argv, out))
         self.assertEqual(len(self.launches()), 4)
-        self.assertIsNone(run("ratify", self.board, "--seats", "openai,google")[0])
+        self.assertIsNone(run("ratify", self.board, "--seats", "google")[0])
         self.assertEqual({r["stage"] for s in SEATS for r in A.records(
             self.board, s)}, {"round:0", "ratify:1"})
         self.assertFalse((self.board / "votes" / "p2").exists())
+        real = A._bytes  # a vote JSON read before a concurrent replacement
+        with mock.patch.object(A, "_bytes", lambda path: b'{"vote": "object"}' if str(
+                path).endswith("p1/openai.json") else real(path)):
+            code, out = run("tally", self.board)
+        self.assertEqual(code, 3, out)
+        self.assertIn("| openai | ? | missing |", out)
 
 
 class CrossProcess(Base):
