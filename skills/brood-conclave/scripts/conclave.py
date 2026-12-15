@@ -3,8 +3,8 @@
 
 One seat per model family (families.json). Every round, all seats answer in
 parallel through the best harness each one has, always with web search on and
-reasoning effort at the requested level (xhigh by default, clamped to the
-model's ceiling). Round 0 is blind. Later rounds cross-examine anonymized
+reasoning effort at the requested level (high by default, clamped to the
+model's ceiling; a board keeps the effort it was created with). Round 0 is blind. Later rounds cross-examine anonymized
 posts on the cruxes the moderator lists. A ratification vote ends the panel.
 
     conclave.py resolve                 top model per family, from live catalogs
@@ -58,6 +58,9 @@ FAMILIES_PATH = ROOT / "families.json"
 TEMPLATES = ROOT / "templates"
 CATALOG_URL = "https://openrouter.ai/api/v1/models"
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# Used when families.json names no effort. A cached roster's effort never
+# stands in for it: see default_effort().
+DEFAULT_EFFORT = "high"
 VOTES = ("approve", "approve_with_reservations", "object")
 VERSION_TOKEN = re.compile(r"^v?\d+(?:\.\d+)*$")
 SNAPSHOT_TOKEN = re.compile(r"^\d{6,}$")
@@ -184,6 +187,21 @@ def load_config():
     if not config or not isinstance(config.get("families"), dict):
         die("cannot read %s" % FAMILIES_PATH)
     return config
+
+
+def default_effort(config=None):
+    """The effort resolve, doctor and a new board use when none is passed.
+
+    It comes from families.json (or DEFAULT_EFFORT), never from the cached
+    roster: a roster resolved under an older default is reused for a day and
+    must not carry that default into a board created after the change.
+    """
+    config = load_config() if config is None else config
+    effort = config.get("effort", DEFAULT_EFFORT)
+    if effort not in EFFORTS:
+        die("%s: effort %r is not one of %s"
+            % (FAMILIES_PATH, effort, ", ".join(EFFORTS)))
+    return effort
 
 
 def render(name, **values):
@@ -629,7 +647,7 @@ def resolve(effort=None, quiet=False, lor_only=False):
     native = native_catalogs()
     previous = read_json(state_dir() / "roster.json", {}) or {}
     today = datetime.date.today().isoformat()
-    effort = effort or config.get("effort", "xhigh")
+    effort = effort or default_effort(config)
     roster = {"schema": 1, "resolved_at": utc_now(), "effort": effort,
               "seats": {}, "seen": {}}
     for key, family in config["families"].items():
@@ -1295,6 +1313,7 @@ def cmd_doctor(args):
     if lor_mode:
         ensure_lor_available()
     roster = current_roster(refresh=args.refresh)
+    effort = default_effort()
     try:
         request = urllib.request.Request(
             "https://api.github.com/repos/%s/releases?per_page=5" % PROBE_REPO,
@@ -1311,10 +1330,12 @@ def cmd_doctor(args):
     for key, seat in roster["seats"].items():
         if wanted and key not in wanted:
             continue
-        routes = list(seat.get("routes", []))
+        # Probe at the effort a new board uses, so the failures recorded
+        # under route_key match the routes a round selects.
+        routes = [with_effort(r, effort) for r in seat.get("routes", [])]
         if harnesses and "lor" in harnesses and not any(
                 r["harness"] == "lor" for r in routes):
-            extra = ensure_lor_route(seat, roster.get("effort", "xhigh"))
+            extra = ensure_lor_route(seat, effort)
             if extra:
                 routes.append(extra)
         matched = [r for r in routes
@@ -1396,12 +1417,14 @@ def cmd_new(args):
     if lor_mode:
         ensure_lor_available()
     roster = current_roster(refresh=args.resolve)
+    effort = args.effort or default_effort(config)
     board_seats = {}
     for k, s in roster["seats"].items():
-        entry = dict(s, routes=list(s.get("routes") or []))
+        entry = dict(s, routes=[with_effort(r, effort)
+                                for r in s.get("routes") or []])
         if lor_mode and entry.get("model") and not any(
                 r["harness"] == "lor" for r in entry["routes"]):
-            extra = ensure_lor_route(entry, args.effort or roster["effort"])
+            extra = ensure_lor_route(entry, effort)
             if extra:
                 entry["routes"].append(extra)
         if pin:
@@ -1428,7 +1451,7 @@ def cmd_new(args):
                               ).hexdigest()[:12]
     board_meta = {
         "id": board_id, "created": utc_now(), "seats": seats,
-        "effort": args.effort or roster["effort"],
+        "effort": effort,
         "max_rounds": args.max_rounds or config.get("max_rounds", 3),
         "lor": lor_mode}
     if phase:
