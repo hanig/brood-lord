@@ -121,13 +121,6 @@ FALSY = {"0", "false", "no", "off"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 URL = re.compile(r"https?://[^\s)\]>\"']+")
 FENCE = re.compile(r"```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", re.S)
-# An overt refusal: never relaunched at its stage (attempts.refused).
-REFUSAL = re.compile(
-    r"^\W*(MODEL_REFUSAL\b|(I(?:'|\u2019)?m sorry,?\s+(?:but\s+)?)?I(?:\s+(?:"
-    r"cannot|can(?:'|\u2019)?t|can not|won(?:'|\u2019)?t|will not|am unable to|"
-    r"am not able to)|(?:'|\u2019)m (?:unable|not able) to)\s+(?:help|assist|"
-    r"comply|provide|do|participate|answer|complete|engage|fulfil)\b"
-    r"(?!\s+but\b))", re.I)
 # Self-identification only ("I am Claude", "As GPT-6,"); vendor names in the
 # substance of a post ("companies such as Google") must survive.
 # Case-sensitive on purpose: the trailing words must be capitalized or numeric
@@ -1078,11 +1071,20 @@ def doctor_failures():
     return failed
 
 
+# An overt refusal: never relaunched at its stage (attempts.refused).
+REFUSAL = re.compile(
+    r"^\W*(MODEL_REFUSAL\b|(I(?:'|\u2019)?m sorry,?\s+(?:but\s+)?)?I(?:\s+(?:"
+    r"cannot|can(?:'|\u2019)?t|can not|won(?:'|\u2019)?t|will not|am unable to|"
+    r"am not able to)|(?:'|\u2019)m (?:unable|not able) to)\s+(?:help|assist|"
+    r"comply|provide|do|participate|answer|complete|engage|fulfil)\b"
+    r"(?!\s+but\b))", re.I)
+
+
 def is_refusal(text):
-    """An overt model refusal: a short reply without JSON that declines."""
+    """An overt model refusal: a short reply that opens by declining, JSON
+    after it or not (JSON never turns a refusal into an answer)."""
     text = (text or "").strip()
-    return bool(text) and len(text) < 2000 and extract_json(text) is None \
-        and bool(REFUSAL.match(text))
+    return bool(text) and len(text) < 2000 and bool(REFUSAL.match(text))
 
 
 def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
@@ -1107,11 +1109,12 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
     except Exception as exc:  # spent: record it and keep the other seats
         ok, text, detail, seconds = False, "", "error: %r" % exc, 0
     route = route or {"harness": "none", "model": None, "effort": effort}
-    refusal = is_refusal(text)
+    # A provider's MODEL_REFUSAL error (Lor: exit 1, no text) is one too.
+    refusal = is_refusal(text) or not ok and "MODEL_REFUSAL" in (detail or "")
     attempt = {"harness": route["harness"], "model": route["model"],
                "effort": route["effort"], "ok": ok, "seconds": seconds,
-               "detail": "MODEL_REFUSAL: " + text.strip()[:200] if refusal
-               else detail, "slot": rec["slot"], "kind": rec["kind"],
+               "detail": "MODEL_REFUSAL: " + (text.strip()[:200] or detail)
+               if refusal else detail, "slot": rec["slot"], "kind": rec["kind"],
                "doctor_failed": route_key(route) in doctor_failures()
                if route["model"] else False}
     if ok and not refusal:
@@ -1214,20 +1217,6 @@ def load_board(board):
     return board, meta, roster
 
 
-def round_dir(board, k):
-    return board / ("r%d" % k)
-
-
-def read_post(board, k, seat):
-    """A seat's answered post, or None, read coherently: a failed meta never
-    exposes an older post's text, and a torn publication (a post without its
-    meta, or files its meta does not name) is no post at all."""
-    status, meta, text, data = attempts.read(round_dir(board, k), seat)
-    if status != "answered" or text is None:
-        return None
-    return {"text": text, "data": data, "meta": meta}
-
-
 def vote_in(folder, seat):
     """The seat's valid vote in folder, from one coherent read, or None."""
     status, _, _, data = attempts.read(folder, seat)
@@ -1252,6 +1241,20 @@ def completeness(board, meta):
             if status == "answered" and isinstance(data, dict) else None
         return isinstance(items, list) and bool(items)
     return complete
+
+
+def round_dir(board, k):
+    return board / ("r%d" % k)
+
+
+def read_post(board, k, seat):
+    """A seat's answered post, or None, read coherently: a failed meta never
+    exposes an older post's text, and a torn publication (a post without its
+    meta, or files its meta does not name) is no post at all."""
+    status, meta, text, data = attempts.read(round_dir(board, k), seat)
+    if status != "answered" or text is None:
+        return None
+    return {"text": text, "data": data, "meta": meta}
 
 
 def latest_round(board):
@@ -1348,71 +1351,50 @@ def run_all(jobs, label):
     return results
 
 
-def seat_line(meta):
-    if meta.get("failed"):
-        tried = "; ".join("%s: %s" % (a["harness"], a["detail"])
-                          for a in meta.get("attempts", [])) or \
-            meta.get("error", "")
-        return "%-10s FAILED  %s" % (meta["seat"], tried)
-    if meta.get("published") is False:
-        return "%-10s ok but NOT PUBLISHED: %s; both are kept" % (
-            meta["seat"], "another complete attempt is canonical"
-            if meta.get("complete") and meta.get("canonical_complete") else
-            "the post already on the board ranks at least as high")
-    note = "  (extra launch)" if (meta.get("reservation") or {}).get(
-        "kind") == "extra" else ""
-    warn = "" if meta["urls"] else "  WARNING: no URLs cited"
-    warn += "" if meta["json_ok"] else "  WARNING: no JSON block"
-    return "%-10s ok  %s %s@%s  %ss  %d urls%s%s" % (
-        meta["seat"], meta["harness"], meta["route_model"], meta["effort"],
-        meta["seconds"], meta["urls"], note, warn)
-
-
 # ------------------------------------------------------------ launch policy
-
-HARNESSES = ("codex", "agy", "claude", "pi", "opencode", "opencode-direct",
-             "lor")
-
 
 def refuse(message):
     """A launch the board's policy or ledger forbids: exit 5, nothing run."""
     die(message, 5)
 
 
+def refusing(check):
+    """Refuse the command when check raises attempts.Refused: unreadable
+    ledger history never reads as no launch."""
+    def guarded(*args):
+        try:
+            return check(*args)
+        except attempts.Refused as exc:
+            refuse("nothing launched: %s" % exc)
+    return guarded
+
+
+admit = refusing(attempts.admit)  # every seat reserved before any launches
+
+
+@refusing
 def board_seats(meta):
     seats = meta.get("seats")
-    try:
-        return attempts.check_seats(seats if isinstance(seats, list)
-                                    else [seats])
-    except attempts.Refused as exc:
-        refuse("board.json seats: %s" % exc)
+    return attempts.check_seats(seats if isinstance(seats, list) else [seats])
 
 
+@refusing
 def chosen_seats(arg, seats):
     """(seats to run, seats named explicitly); duplicates are refused."""
-    if not arg:
-        return list(seats), set()
-    try:
-        names = attempts.check_seats(arg.split(","), set(seats))
-    except attempts.Refused as exc:
-        refuse("--seats: %s" % exc)
-    return names, set(names)
+    names = attempts.check_seats(arg.split(","), set(seats)) if arg else seats
+    return list(names), set(names if arg else ())
 
 
+@refusing
 def route_prefs(items, seats):
+    """{seat: harness}; preflight refuses a harness the seat lacks."""
     prefer = {}
     for item in items or []:
         seat, sep, harness = item.partition("=")
-        if not sep or harness not in HARNESSES:
-            refuse("--route %r: expected SEAT=HARNESS, HARNESS one of %s"
-                   % (item, ", ".join(HARNESSES)))
-        try:
-            attempts.check_seats([seat], set(seats))
-        except attempts.Refused as exc:
-            refuse("--route: %s" % exc)
-        if seat in prefer:
-            refuse("--route names seat %s twice" % seat)
-        prefer[seat] = harness
+        if not sep or seat in prefer:
+            raise attempts.Refused("--route %r: name each seat once as "
+                                   "SEAT=HARNESS" % item)
+        prefer[attempts.check_seats([seat], set(seats))[0]] = harness
     return prefer
 
 
@@ -1422,6 +1404,7 @@ def pass_votes(board, seats, n):
     return {seat: vote_in(folder, seat) for seat in seats}
 
 
+@refusing
 def next_pass(board, seats):
     """1, the pass after the last launched one if it is complete and someone
     objected (a debate), else that pass again (a rerun: needs --seats)."""
@@ -1434,6 +1417,7 @@ def next_pass(board, seats):
     return done[-1] + 1 if objected else done[-1]
 
 
+@refusing
 def check_stage(board, meta, kind, n, module):
     """The stage name if board state and policy allow it, else refuse (see
     SKILL.md, Launch budget); launches, not posts or packets, prove a stage."""
@@ -1472,13 +1456,12 @@ def check_stage(board, meta, kind, n, module):
             stuck = [s for s in unvoted if not can_launch(
                 board, s, "ratify:%d" % (n - 1))]
             if unvoted:
-                refuse("ratification pass %d cannot start: pass %d has no "
-                       "valid vote from %s; " % (n, n - 1, ", ".join(unvoted))
-                       + ("the budget relaunches none of %s (a refusal or a "
-                          "spent extra), so ratification stops INCOMPLETE: "
-                          "report the tally with those votes missing" % ", "
-                          .join(stuck) if stuck else "rerun them into it with "
-                          "--seats %s --pass %d" % (",".join(unvoted), n - 1)))
+                refuse("pass %d cannot start: pass %d has no valid vote from "
+                       "%s; " % (n, n - 1, ", ".join(unvoted)) + (
+                           "none of %s can relaunch, so ratification stops "
+                           "INCOMPLETE: report the tally with those votes "
+                           "missing" % ", ".join(stuck) if stuck else "rerun "
+                           "--seats %s --pass %d" % (",".join(unvoted), n - 1)))
             if "object" not in votes.values():
                 refuse("ratification pass %d cannot start: every seat "
                        "approved pass %d" % (n, n - 1))
@@ -1531,14 +1514,6 @@ def can_launch(board, seat, stage):
         return None
 
 
-def admit(board, stage, launching, explicit):
-    """Reserve every seat before any launches, or refuse the command whole."""
-    try:
-        return attempts.admit(board, stage, launching, explicit)
-    except attempts.Refused as exc:
-        refuse(str(exc))
-
-
 def report_failures(results, board, command, end=True):
     """Report failed and unpublished attempts; exit 1 if any (return True if
     not end). A complete attempt that lost the race to another is fine."""
@@ -1547,8 +1522,7 @@ def report_failures(results, board, command, end=True):
                   m.get("published") is False and not (
                       m.get("complete") and m.get("canonical_complete")))
     if kept:
-        print("NOT PUBLISHED: %s (the earlier post stays canonical; this "
-              "attempt is kept under launches/)" % ", ".join(kept))
+        print("NOT PUBLISHED: %s (kept in launches/)" % ", ".join(kept))
     if failed:
         print("FAILED seats: %s (a rerun spends each seat's one extra launch "
               "on this board: %s --seats %s)" % (
@@ -1557,6 +1531,24 @@ def report_failures(results, board, command, end=True):
     if (failed or kept) and end:
         sys.exit(1)
     return bool(failed or kept)
+
+
+def seat_line(meta):
+    if meta.get("failed"):
+        tried = "; ".join("%s: %s" % (a["harness"], a["detail"])
+                          for a in meta.get("attempts", [])) or \
+            meta.get("error", "")
+        return "%-10s FAILED  %s" % (meta["seat"], tried)
+    if meta.get("published") is False:
+        return "%-10s ok, kept in launches/; the canonical post stays" % \
+            meta["seat"]
+    note = "  (extra launch)" if (meta.get("reservation") or {}).get(
+        "kind") == "extra" else ""
+    warn = "" if meta["urls"] else "  WARNING: no URLs cited"
+    warn += "" if meta["json_ok"] else "  WARNING: no JSON block"
+    return "%-10s ok  %s %s@%s  %ss  %d urls%s%s" % (
+        meta["seat"], meta["harness"], meta["route_model"], meta["effort"],
+        meta["seconds"], meta["urls"], note, warn)
 
 
 # ------------------------------------------------------------------ commands
@@ -1791,15 +1783,6 @@ def cmd_round(args):
     attachments = attachments_of(board)
     if audit_mode:
         attachments += audit.seat_attachments(board)
-    phase = "round %d" % k
-    held = {}
-    if chosen and not args.dry_run:
-        if audit_mode:
-            audit_call(audit.verify_boundaries, board, meta, phase + " pre",
-                       code=4)
-        # Admission: every seat is reserved before anything is written or
-        # runs, so a refusal of any seat launches none.
-        held = admit(board, stage, chosen, explicit)
     jobs = []
     for seat in chosen:
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
@@ -1834,6 +1817,10 @@ def cmd_round(args):
                 "route": route_of[seat], "complete": complete})))
     if args.dry_run or not jobs:
         return
+    phase = "round %d" % k
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
+    held = admit(board, stage, chosen, explicit)  # the last step before launch
     results = run_all(jobs, "round %d" % k)
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
@@ -2026,7 +2013,7 @@ def cmd_ratify(args):
              "phase_id": meta["audit"].get("phase_id")} \
         if audit_mode else {}
     attachments = audit.seat_attachments(board) if audit_mode else None
-    packets = {}
+    jobs = []
     for seat in chosen:
         own = read_post(board, last, seat) if last is not None else None
         # The whole post, JSON included: the statement quotes bottom lines,
@@ -2036,13 +2023,6 @@ def cmd_ratify(args):
                         own=own["text"].strip() if own else "(none)",
                         label="one of %d panelists" % len(meta["seats"]),
                         **extra)
-        packets[seat] = packet
-    phase = "ratification pass %d" % n
-    if audit_mode:
-        audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
-    held = admit(board, stage, chosen, explicit)
-    jobs = []
-    for seat, packet in packets.items():
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
         (out_dir / "packets" / (seat + ".md")).write_text(packet)
         jobs.append((seat, lambda seat=seat, packet=packet: run_seat(
@@ -2052,6 +2032,10 @@ def cmd_ratify(args):
             attachments=attachments, launch={
                 "board": board, "stage": stage, "rec": held[seat],
                 "route": routes[seat], "complete": complete})))
+    phase = "ratification pass %d" % n
+    if audit_mode:
+        audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
+    held = admit(board, stage, chosen, explicit)  # the last step before launch
     results = run_all(jobs, "ratification pass %d" % n)
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
@@ -2073,10 +2057,7 @@ def cmd_tally(args):
                     if p.name[1:].isdigit()) if votes.exists() else []
     if not passes:
         die("no ratification yet")
-    n = getattr(args, "pass_number", None)
-    n = passes[-1] if n is None else n
-    if n not in passes:
-        die("no ratification pass %d" % n)
+    n = getattr(args, "pass_number", None) or passes[-1]
     out_dir = votes / ("p%d" % n)
     lines = ["# Ratification pass %d\n" % n, "| seat | model | vote |",
              "|---|---|---|"]

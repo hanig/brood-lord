@@ -544,8 +544,85 @@ def finding_problems(finding, index):
     return problems
 
 
+REQUIRED_ROUND0 = ("round 0 post is", "failed the read challenge",
+                   "inspected_scope", "uninspected_note", "checklist")
+
+
+def _round0(board, meta, seat, folder):
+    return seat_round0(board, seat, _index(board), meta["audit"]["read_challenge"],
+                       folder)
+
+
+def round_gaps(board, meta, k, seat, folder=None, round0=_round0):
+    """Required evidence a seat's round-k post (or an attempt in folder)
+    lacks: round-0 checks, or a valid stance on every crux of round k."""
+    folder = Path(folder) if folder else Path(board) / ("r%d" % k)
+    if k == 0:
+        return [e for e in round0(board, meta, seat, folder)["errors"]
+                if e.startswith(REQUIRED_ROUND0)]
+    status, data = _post_status(folder, seat, "positions")
+    if status != "answered":
+        return ["round %d post is %s" % (k, status)]
+    cruxes = (_read_json(Path(board) / ("r%d-cruxes.json" % k)) or {})
+    cruxes = cruxes.get("cruxes") if isinstance(cruxes, dict) else None
+    ids = [str(c["id"]) for c in cruxes if isinstance(c, dict) and _text(c.get("id"))] \
+        if isinstance(cruxes, list) else []
+    took = {str(p.get("crux")) for p in data["positions"] if isinstance(p, dict) and
+            str(p.get("stance", "")).strip().lower() in STANCES}
+    missing = [c for c in ids if c not in took] if ids else \
+        ["(r%d-cruxes.json lists none)" % k]
+    return ["round %d post takes no valid stance on crux %s" % (k, ", ".join(missing))] \
+        if missing else []
+
+
+def evidence_gaps(board, meta, upto, ratify=False, round0=_round0):
+    """Required evidence missing from rounds 0..upto."""
+    return ["%s: %s" % (seat, gap) for k in range(upto + 1)
+            for seat in meta.get("seats") or []
+            for gap in round_gaps(board, meta, k, seat, None, round0)]
+
+
+def _raised(data, k):
+    raw = data.get("findings" if k == "0" else "new_findings") \
+        if isinstance(data, dict) else None
+    return raw if isinstance(raw, list) else []
+
+
+def _same(finding):
+    return json.dumps({k: v for k, v in finding.items() if k != "id"} if
+                      isinstance(finding, dict) else finding, sort_keys=True)
+
+
+def unexamined(board, meta):
+    """Findings any attempt (even failed, unbound or competing) or replaced
+    legacy post wrote that its canonical post omits (literally, "id" aside),
+    and unreadable posts: no verdict may be clean over them."""
+    out = []
+    for seat in meta.get("seats") or []:
+        try:
+            past = attempts.history(board, seat, unbound=True)
+        except attempts.Refused as exc:
+            past, out = [], out + ["%s: %s" % (seat, exc)]
+        for stage, slot, folder in past:
+            kind, k = stage.split(":")
+            _, cmeta, _, cdata = attempts.read(attempts.stage_dir(board, stage), seat)
+            bound = (cmeta or {}).get("reservation")
+            if kind != "round" or slot is not None and isinstance(bound, dict) \
+                    and bound.get("slot") == slot:
+                continue
+            have, where = {_same(f) for f in _raised(cdata, k)}, Path(folder).relative_to(board)
+            data, problem = attempts.evidence(folder, seat)
+            out += ["%s: %s holds %s, so it was never examined" % (seat, where, problem)
+                    ] if problem else []
+            out += ["%s: %s raised finding %s, which the canonical round %s post "
+                    "omits, so it was never examined" % (
+                        seat, where, f.get("id") if isinstance(f, dict) else f, k)
+                    for f in _raised(data, k) if _same(f) not in have]
+    return out
+
+
 def _post_status(folder, seat, key):
-    """(status, data) of one seat's post in a folder, read coherently."""
+    """(status, data) of one seat's post in a round or vote folder."""
     status, meta, _, data = attempts.read(folder, seat)
     if status != "answered":
         return status, meta
@@ -555,7 +632,7 @@ def _post_status(folder, seat, key):
 
 
 def seat_round0(board, seat, index, challenge, folder=None):
-    """Validation of one seat's round-0 post (or of an attempt's, in folder)."""
+    """Validation of one seat's round-0 post."""
     folder = Path(folder) if folder else Path(board) / "r0"
     status, data = _post_status(folder, seat, "findings")
     meta = _read_json(folder / (seat + ".meta.json"))
@@ -620,81 +697,6 @@ def round0_report(board, meta):
     index = _index(board)
     return [seat_round0(board, seat, index, meta["audit"]["read_challenge"])
             for seat in meta.get("seats") or []]
-
-
-REQUIRED_ROUND0 = ("round 0 post is", "failed the read challenge",
-                   "inspected_scope", "uninspected_note", "checklist")
-
-
-def _round0(board, meta, seat, folder):
-    return seat_round0(board, seat, _index(board), meta["audit"]["read_challenge"],
-                       folder)
-
-
-def round_gaps(board, meta, k, seat, folder=None, round0=_round0):
-    """Required evidence a seat's round-k post (or an attempt in folder)
-    lacks: round-0 checks, or a valid stance on every crux of round k."""
-    folder = Path(folder) if folder else Path(board) / ("r%d" % k)
-    if k == 0:
-        return [e for e in round0(board, meta, seat, folder)["errors"]
-                if e.startswith(REQUIRED_ROUND0)]
-    status, data = _post_status(folder, seat, "positions")
-    if status != "answered":
-        return ["round %d post is %s" % (k, status)]
-    cruxes = (_read_json(Path(board) / ("r%d-cruxes.json" % k)) or {})
-    cruxes = cruxes.get("cruxes") if isinstance(cruxes, dict) else None
-    ids = [str(c["id"]) for c in cruxes if isinstance(c, dict) and _text(c.get("id"))] \
-        if isinstance(cruxes, list) else []
-    took = {str(p.get("crux")) for p in data["positions"] if isinstance(p, dict) and
-            str(p.get("stance", "")).strip().lower() in STANCES}
-    missing = [c for c in ids if c not in took] if ids else \
-        ["(r%d-cruxes.json lists none)" % k]
-    return ["round %d post takes no valid stance on crux %s" % (k, ", ".join(missing))] \
-        if missing else []
-
-
-def evidence_gaps(board, meta, upto, ratify=False, round0=_round0):
-    """Required evidence missing from rounds 0..upto."""
-    return ["%s: %s" % (seat, gap) for k in range(upto + 1)
-            for seat in meta.get("seats") or []
-            for gap in round_gaps(board, meta, k, seat, None, round0)]
-
-
-def _raised(data, k):
-    raw = data.get("findings" if k == "0" else "new_findings") \
-        if isinstance(data, dict) else None
-    return raw if isinstance(raw, list) else []
-
-
-def _same(finding):
-    return json.dumps({k: v for k, v in finding.items() if k != "id"} if
-                      isinstance(finding, dict) else finding, sort_keys=True)
-
-
-def unexamined(board, meta):
-    """Findings an attempt or a replaced legacy post raised that the seat's
-    canonical post omits: unexamined, so no verdict may be clean over them."""
-    out = []
-    for seat in meta.get("seats") or []:
-        try:
-            past = attempts.history(board, seat)
-        except attempts.Refused as exc:
-            past, out = [], out + ["%s: %s" % (seat, exc)]
-        for stage, slot, folder in past:
-            kind, k = stage.split(":")
-            _, cmeta, _, cdata = attempts.read(attempts.stage_dir(board, stage), seat)
-            bound = (cmeta or {}).get("reservation")
-            if kind != "round" or slot is not None and isinstance(bound, dict) \
-                    and bound.get("slot") == slot:
-                continue
-            have = {_same(f) for f in _raised(cdata, k)}
-            out += ["%s: %s raised finding %s, which the canonical round %s post "
-                    "omits, so it was never examined" % (
-                        seat, Path(folder).relative_to(board), f.get("id") if
-                        isinstance(f, dict) else f, k)
-                    for f in _raised(attempts.read(folder, seat)[3], k)
-                    if _same(f) not in have]
-    return out
 
 
 def all_findings(board, meta, rows, rounds):

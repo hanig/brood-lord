@@ -913,6 +913,23 @@ def checklist_problems(checklist, findings, index):
     return stances, errors
 
 
+def _round0(board, meta, seat, folder):
+    return seat_round0(board, seat, audit._index(board), meta["audit"]["read_challenges"],
+                       folder)
+
+
+def round_gaps(board, meta, k, seat, folder=None):
+    return audit.round_gaps(board, meta, k, seat, folder, _round0)
+
+
+def evidence_gaps(board, meta, upto, ratify=False):
+    """As audit.evidence_gaps; ratification also needs no unverifiable item."""
+    return audit.evidence_gaps(board, meta, upto, ratify, _round0) + [
+        "%s: checklist %s is unverifiable" % (r["seat"], item)
+        for r in (round0_report(board, meta) if ratify else [])
+        for item, stance in r["checklist"].items() if stance == "unverifiable"]
+
+
 def seat_round0(board, seat, index, challenges, folder=None):
     folder = Path(folder) if folder else Path(board) / "r0"
     status, data = audit._post_status(folder, seat, "findings")
@@ -951,23 +968,6 @@ def round0_report(board, meta):
     index = audit._index(board)
     return [seat_round0(board, s, index, meta["audit"]["read_challenges"])
             for s in meta.get("seats") or []]
-
-
-def _round0(board, meta, seat, folder):
-    return seat_round0(board, seat, audit._index(board), meta["audit"]["read_challenges"],
-                       folder)
-
-
-def round_gaps(board, meta, k, seat, folder=None):
-    return audit.round_gaps(board, meta, k, seat, folder, _round0)
-
-
-def evidence_gaps(board, meta, upto, ratify=False):
-    """As audit.evidence_gaps; ratification also needs no unverifiable item."""
-    return audit.evidence_gaps(board, meta, upto, ratify, _round0) + [
-        "%s: checklist %s is unverifiable" % (r["seat"], item)
-        for r in (round0_report(board, meta) if ratify else [])
-        for item, stance in r["checklist"].items() if stance == "unverifiable"]
 
 
 def print_round0_digest(board, meta):

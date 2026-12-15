@@ -1339,7 +1339,6 @@ class Status(Base):
         self.assertEqual(code, 1)
         self.assertIn("differs from a fresh recomputation", out)
 
-
     def transport(self, calls, reply):
         """A fake run_route: one launch per call; reply(seat) is a post or None."""
         def fake(route, packet, images, workdir, *args, **kw):
@@ -1388,6 +1387,44 @@ class Status(Base):
             self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0, True),
                              ["s1: checklist driver_wiring is unverifiable"])
             self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0), [])
+
+    def test_findings_in_failed_legacy_or_interrupted_posts_are_never_lost(self):
+        self.build()
+        failing = dict(self.answer()["checklist"], design_and_counts={
+            "status": "fail", "citations": ["spec/PLAN.md:3"]})
+        found = self.answer(findings=[finding()], checklist=failing)
+        (self.board / "r0").mkdir()  # an old failed run left a post with F1
+        for name, body in (("s1.json", found), ("s1.md", "old"), ("s1.meta.json", {
+                "failed": True, "attempts": [{}]})):
+            (self.board / "r0" / name).write_text(json.dumps(body))
+        calls, real = [], C.attempts._write
+
+        def interrupted(path, data, sync=False):  # killed before these metas
+            if Path(path).name in ("s2.meta.json", "s3.meta.json"):
+                raise KeyboardInterrupt
+            return real(path, data, sync)
+        replies = {"s2": found, "s3": None}
+        fake = self.transport(calls, lambda seat: replies.get(seat, self.answer()))
+        (self.board / "statement.md").write_text("No defect found.")
+        board = str(self.board)
+        with mock.patch.object(C, "run_route", fake):
+            with mock.patch.object(C.attempts, "_write", interrupted), \
+                    self.assertRaises(KeyboardInterrupt):
+                run(["round", board, "0", "--seats", ",".join(SEATS)])
+            os.unlink(str(C.attempts.attempt_dir(self.board, "s3", 0) / "s3.md"))  # no outputs
+            replies.clear()
+            self.assertIsNone(run(["round", board, "0", "--seats", "s2,s3", "--force"])[0])
+            self.assertIsNone(run(["ratify", board])[0])
+        self.assertEqual(self.verdict()["status_reasons"], ["%s: launches/%s raised finding F1, "
+                         "which the canonical round 0 post omits, so it was never examined" % s
+                         for s in (("s1", "s1/legacy-round-0"), ("s2", "s2/0000"))])
+        for files, bad in (({}, 0), ({"s.md": ""}, 1), ({"s.md": "", "s.meta.json": "{}"}, 0),
+                           ({"s.json": "{bad"}, 1)):
+            folder = Path(tempfile.mkdtemp(dir=str(self.root)))
+            for name, text in files.items():
+                (folder / name).write_text(text)
+            self.assertEqual(C.attempts.evidence(folder, "s")[1], bad and
+                             "a post whose JSON cannot be read" or None, files)
 
 
 class Fixtures(unittest.TestCase):

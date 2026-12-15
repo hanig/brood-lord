@@ -106,12 +106,11 @@ class Base(unittest.TestCase):
     def files(self, board, folder="r0", seat="openai"):
         return {p.name: p.read_bytes() for p in Path(board, folder).glob(seat + ".*")}
 
-    def sub(self, *argv, wrapper=None, env=None):
+    def sub(self, *argv, wrapper=None):
         cmd = [sys.executable] + (["-c", wrapper, str(SCRIPTS)] if wrapper else
                                   [str(SCRIPTS / "conclave.py")])
-        return subprocess.Popen(cmd + [str(a) for a in argv], env=dict(
-            os.environ, **(env or {})), stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True)
+        return subprocess.Popen(cmd + [str(a) for a in argv], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
 
     def finish(self, proc):
         out, _ = proc.communicate(timeout=120)
@@ -135,10 +134,7 @@ class Budget(Base):
         (b / "statement.md").write_text("A.")
         self.expect(None, "ratify", b, reply=OBJECT)  # an objection: a real debate
         self.expect(None, "ratify", b, reply=REPLY)  # so pass 2 is a new stage
-        (b / "r3-cruxes.json").write_text(CRUX)
-        for argv in (("round", b, 3), ("ratify", b), ("ratify", b, "--pass", 3),
-                     ("round", b, 2, "--seats", "google", "--force"),
-                     ("ratify", b, "--seats", "google", "--pass", 1)):
+        for argv in (("ratify", b), ("ratify", b, "--seats", "google", "--pass", 1)):
             self.expect(5, *argv)
         self.assertEqual(self.launches(), ["claude"] * 11)
         stages = [("round:%d" % k, "stage") for k in range(3)]
@@ -175,13 +171,18 @@ class Budget(Base):
         self.assertEqual(len(self.launches()), 4)
 
     def test_refusal_is_final_and_failures_need_an_explicit_extra(self):
-        self.expect(1, "round", self.board, 0, reply=NO)
+        self.expect(1, "round", self.board, 0, reply=NO + "\n```json\n{}\n```\n")
         self.assertEqual(self.launches(), ["claude", "claude"])  # never agy
         self.assertIsNone(C.read_post(self.board, 0, "openai"))
         for extra in ((), ("--route", "openai=agy")):
             out = self.expect(5, "round", self.board, 0, "--seats", "openai", *extra,
                               reply=REPLY)
             self.assertIn("MODEL_REFUSAL", out)
+        lor = self.new_board("lor")  # Lor's failure path: no text, error detail
+        with mock.patch.object(C, "run_route", return_value=(
+                False, "", "exit 1: finish, error: MODEL_REFUSAL", 0)):
+            self.expect(1, "round", lor, 0, "--seats", "openai")
+        self.assertIn("refused round:0", self.expect(5, "round", lor, 0, "--seats", "openai"))
         b = self.new_board("b2")
         self.expect(1, "round", b, 0, reply="too short")
         self.assertIn("--seats openai", self.expect(5, "round", b, 0))
@@ -256,22 +257,25 @@ class Budget(Base):
 
     def test_malformed_gapped_or_ambiguous_ledgers_fail_closed(self):
         b = self.board
-        self.expect(None, "round", b, 0)
+        self.expect(None, "round", b, 0, "--seats", "openai")
+        self.expect(1, "round", b, 0, "--seats", "google", reply="too short")
         (b / "statement.md").write_text("A.")
-        ledger = A.seat_dir(b, "openai")
-        for name, body in (("0001.json", "{not json"),
-                           ("0002.json", (ledger / "0000.json").read_text())):
+        self.expect(3, "ratify", b, "--seats", "openai", reply=REPLY)  # closes round 0
+        ledger = A.seat_dir(b, "openai")  # only openai's ledger shows it
+        for name, body in (("0002.json", "{not json"),
+                           ("0003.json", (ledger / "0000.json").read_text())):
             (ledger / name).write_text(body)
-            if name == "0002.json":
-                (ledger / "0001.json").unlink()
-            self.assertIn("refusing to guess", self.expect(5, "ratify", b))
+            if name == "0003.json":
+                (ledger / "0002.json").unlink()
+            for argv in (("round", b, 0, "--seats", "google", "--force"), ("ratify", b)):
+                self.assertIn("refusing to guess", self.expect(5, *argv))
         fresh = self.new_board("fresh")
         (fresh / "r0").mkdir()
         (fresh / "r0" / "google.meta.json").write_text("{truncated")
         out = self.expect(5, "round", fresh, 0, "--seats", "google", "--force")
         self.assertIn("ambiguous legacy evidence", out)
-        self.assertEqual(len(self.launches()), 2)
-        self.assertFalse((b / "votes").exists())
+        self.assertEqual(len(self.launches()), 3)
+        self.assertFalse((b / "votes" / "p2").exists())
 
     def test_torn_publication_reads_as_missing_and_blocks_a_relaunch(self):
         b = self.board
@@ -431,6 +435,11 @@ class CrossProcess(Base):
 
     def test_crashes_before_and_after_spawn_spend_the_launch(self):
         b = self.board
+        (b / "r0").write_text("")  # blocks r0/packets: fails before admission
+        with self.assertRaises(OSError):
+            run("round", b, 0)
+        (b / "r0").unlink()
+        self.assertFalse((b / "launches").exists())
         code, out = self.finish(self.sub("round", b, 0, "--seats",
                                          "openai", wrapper=CRASH))
         self.assertEqual((code, self.launches()), (9, []), out)

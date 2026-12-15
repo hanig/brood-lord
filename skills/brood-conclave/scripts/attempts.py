@@ -1,16 +1,9 @@
-"""brood-conclave launch ledger: one durable budget per board and seat.
-
-Each launch (a round in any mode, or a ratification pass) is reserved before
-its harness starts and spent whatever happens next: one per stage, plus ONE
-operator-named extra per seat per board; no retries, and an overt refusal is
-never relaunched at its stage. Under BOARD/launches/<seat>/: NNNN.json is a
-reservation, hard-linked (no replace) from a complete fsynced record; NNNN.void
-withdraws one its command never launched; NNNN/ holds that attempt, meta last;
-legacy-<kind>-<n>/ keeps a pre-ledger post before anything replaces it. A
-canonical post is a copy of one attempt, meta FIRST (naming the files'
-digests), so a torn copy reads as missing; a complete one is final.
-Prerequisite: atomic no-replace hard links and directory fsync on coherent
-POSIX storage; any error refuses. Deletion or forgery is out of scope.
+"""brood-conclave launch ledger: one durable budget per board and seat
+(SKILL.md, Launch budget). Under BOARD/launches/<seat>/: NNNN.json reserves a
+launch (a no-replace hard link of a synced record), NNNN.void withdraws one
+never launched, NNNN/ holds the attempt (meta last), legacy-<kind>-<n>/ keeps
+a pre-ledger post. A canonical post copies one attempt, meta FIRST (naming
+the files' digests), so a torn copy reads as missing.
 """
 
 import datetime
@@ -66,8 +59,8 @@ def _fsync_dir(folder):
 
 
 def _sync_up(board, folder):
-    """fsync folder and every parent up to board, whoever created them: a
-    racer may have made a directory and not synced its entry yet."""
+    """fsync folder and its parents up to board (a racer may have made one
+    and not synced it)."""
     folder, board = Path(folder), Path(board)
     while True:
         _fsync_dir(folder)
@@ -125,8 +118,8 @@ def attempt_dir(board, seat, slot):
 
 
 def records(board, seat):
-    """The seat's reservations in slot order, each with 'void' set; a
-    malformed or gapped ledger is refused rather than guessed at."""
+    """The seat's reservations in slot order, 'void' set; a malformed or
+    gapped ledger is refused."""
     folder = seat_dir(board, seat)
     if not folder.is_dir():
         if os.path.lexists(str(folder)):
@@ -170,10 +163,10 @@ def _mtime(path):
 
 
 def legacy(board, seat):
-    """{stage: (launches, why)} visible in pre-ledger artifacts; packets are
-    not launches. Old metas list every route tried. The old CLI wrote log and
-    post before the meta, so a post without a meta, or a post or log newer
-    than it, is an interrupted retry: ambiguous, so the extra is spent."""
+    """{stage: (launches, why)} in pre-ledger artifacts (packets are not
+    launches): each route an old meta lists. The old CLI wrote the meta
+    last, so a post without one, or a post or log newer than it, is an
+    interrupted retry: ambiguous, so the extra is spent."""
     out = {}
     for stage, folder in _legacy_stages(board):
         count, why = 0, ""
@@ -204,8 +197,8 @@ def legacy(board, seat):
 
 
 def usage(board, seat, recs=None):
-    """{stage: (launches, why)} from the ledger plus legacy artifacts. The
-    legacy count a stage had is frozen into its first reservation."""
+    """{stage: (launches, why)}: ledger plus legacy (frozen into a stage's
+    first reservation)."""
     recs = records(board, seat) if recs is None else recs
     out, counted = legacy(board, seat), {}
     for rec in recs:
@@ -245,8 +238,7 @@ def plan(board, seat, stage, explicit, recs=None):
 
 
 def reserve(board, seat, stage, explicit):
-    """Durably reserve the next launch of seat at stage before it starts.
-    Any storage error refuses: a launch never runs on an undurable record."""
+    """Durably reserve seat's next launch at stage; storage errors refuse."""
     folder = seat_dir(board, seat)
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -279,8 +271,7 @@ def reserve(board, seat, stage, explicit):
 
 
 def void(board, rec):
-    """Withdraw a reservation its command never launched; a lost void leaves
-    the slot spent (the safe side)."""
+    """Withdraw a reservation never launched; if this fails it stays spent."""
     folder = seat_dir(board, rec["seat"])
     try:
         _write(folder / ("%04d.void" % rec["slot"]), rec["token"].encode(),
@@ -293,8 +284,7 @@ def void(board, rec):
 
 def preserve(board, seat, stage):
     """Copy an unbound (pre-ledger) canonical post, synced and whole, to
-    launches/<seat>/legacy-<kind>-<n>/ before anything can replace it; a
-    bound post is already a copy of an attempt. Errors propagate."""
+    legacy-<kind>-<n>/ before anything replaces it. Errors propagate."""
     canon, home = stage_dir(board, stage), seat_dir(board, seat)
     names = [n for n in (seat + ".md", seat + ".json", seat + ".meta.json")
              if os.path.lexists(str(canon / n))]
@@ -317,8 +307,8 @@ def preserve(board, seat, stage):
 
 
 def admit(board, stage, seats, explicit):
-    """Keep legacy posts, then reserve every seat before any launches, or
-    withdraw them and refuse."""
+    """Keep legacy posts, then reserve every seat, or withdraw and refuse.
+    Reservations are per seat: an interrupted admission keeps those made."""
     held = {}
     try:
         for seat in seats:
@@ -338,14 +328,9 @@ def admit(board, stage, seats, explicit):
 
 
 def launched(board, seats, stage):
-    """Whether any seat has launched stage (ledger or legacy evidence)."""
-    for seat in seats:
-        try:
-            if usage(board, seat).get(stage, (0, ""))[0]:
-                return True
-        except Refused:
-            continue
-    return False
+    """Whether any seat launched stage (ledger or legacy evidence); a ledger
+    it cannot read raises Refused, never reads as no launch."""
+    return any(usage(board, seat).get(stage, (0, ""))[0] for seat in seats)
 
 
 def record_attempt(board, rec, meta, text=None, data=None):
@@ -366,9 +351,9 @@ def record_attempt(board, rec, meta, text=None, data=None):
 
 
 def read(folder, seat):
-    """(status, meta, text, data), each file read once: the bytes returned
-    are the bytes checked against the meta's digests. status: 'missing'
-    (absent or torn), 'failed' or 'answered'. A legacy meta has no digests."""
+    """(status, meta, text, data), each file read once and checked against
+    the meta's digests (a legacy meta has none). status: 'missing' (absent
+    or torn), 'failed' or 'answered'. Positive authority."""
     folder = Path(folder)
     meta = _read(folder / (seat + ".meta.json"))
     if not isinstance(meta, dict) or not meta:
@@ -384,9 +369,22 @@ def read(folder, seat):
         text.decode("utf-8", "replace"), _parse(blob)
 
 
+def evidence(folder, seat):
+    """(JSON, problem) a post wrote whatever its meta says: findings to
+    examine, never credit. Unreadable JSON, or a post with neither JSON nor
+    a readable meta, is a problem."""
+    folder, path = Path(folder), Path(folder) / (seat + ".json")
+    data = _read(path)
+    if os.path.lexists(str(path)) and data is None or not os.path.lexists(
+            str(path)) and os.path.lexists(str(folder / (seat + ".md"))) and \
+            not isinstance(_read(folder / (seat + ".meta.json")), dict):
+        return None, "a post whose JSON cannot be read"
+    return data, None
+
+
 def _rank(folder, seat, complete):
-    """(complete, answered, has JSON, -slot): the earliest attempt wins a tie,
-    and a legacy post (slot -1) wins over the ledger's."""
+    """(complete, answered, has JSON, -slot): earliest wins a tie, a legacy
+    post (slot -1) first."""
     status, meta, _, data = read(folder, seat)
     if status == "missing":
         return None
@@ -419,24 +417,25 @@ def publish(board, stage, src, seat):
             os.unlink(str(dst / (seat + ext)))  # never pair a stale file
 
 
-def history(board, seat, recs=None):
-    """[(stage, slot, folder)]: every attempt bound to its reservation, then
-    each preserved legacy post (slot None)."""
+def history(board, seat, recs=None, unbound=False):
+    """[(stage, slot, folder)]: every attempt bound to its reservation (with
+    unbound, every attempt folder: negative evidence only), then each
+    preserved legacy post (slot None)."""
     out = []
     for rec in records(board, seat) if recs is None else recs:
         folder = attempt_dir(board, seat, rec["slot"])
         meta = _read(folder / (seat + ".meta.json"))
         bound = meta.get("reservation") if isinstance(meta, dict) else None
-        if not rec["void"] and isinstance(bound, dict) and \
-                bound.get("token") == rec["token"]:
+        if unbound and folder.exists() or not rec["void"] and \
+                isinstance(bound, dict) and bound.get("token") == rec["token"]:
             out.append((rec["stage"], rec["slot"], folder))
     return out + [(p.name[7:].replace("-", ":", 1), None, p) for p in
                   sorted(seat_dir(board, seat).glob("legacy-*"))]
 
 
 def settle(board, seat, stage, complete, recs=None):
-    """Publish the best attempt at stage; return the canonical rank. A
-    complete canonical post is final; else rank decides (_rank)."""
+    """Publish the best attempt at stage unless the canonical post is
+    complete (final); return the canonical rank."""
     def done(folder):
         return complete(stage, seat, folder)
     current = _rank(stage_dir(board, stage), seat, done)
@@ -455,7 +454,8 @@ def settle(board, seat, stage, complete, recs=None):
 
 
 def settle_board(board, seats, complete):
-    """Finish interrupted publications; a malformed ledger is skipped."""
+    """Finish interrupted publications (reads only: a bad ledger is
+    skipped; launches refuse it)."""
     for seat in seats:
         try:
             recs = records(board, seat)

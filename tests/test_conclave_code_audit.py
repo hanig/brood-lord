@@ -23,7 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "completion_audit"
 sys.path.insert(0, str(ROOT / "skills" / "brood-conclave" / "scripts"))
 
-import attempts  # noqa: E402
 import audit  # noqa: E402
 import conclave as C  # noqa: E402
 
@@ -78,16 +77,11 @@ def post(board, k, seat, data=None, failed=False, sub="r%d"):
 
 
 def forget_round0(board):
-    """Reset round 0 so the next round launches each seat: fake posts (legacy
-    launches), the ledger and fake votes (which close round 0)."""
-    for seat in SEATS:
-        for ext in (".md", ".json", ".meta.json"):
-            path = Path(board) / "r0" / (seat + ext)
-            if path.exists():
-                path.unlink()
+    """Forget round 0's posts (legacy launches), ledger and votes."""
+    for path in Path(board, "r0").glob("*.*"):
+        path.unlink()
     for name in ("launches", "votes"):
-        if (Path(board) / name).is_dir():
-            shutil.rmtree(str(Path(board) / name))
+        shutil.rmtree(str(Path(board) / name), ignore_errors=True)
 
 
 def challenge_answer(board, challenge):
@@ -441,7 +435,7 @@ class Budget(Base):
         replies = {"google": self.answer(read_challenge_line="no")}
         calls, fake = fake_transport(lambda seat, packet: replies.get(seat, self.answer()))
         b = str(self.board)
-        held = attempts.reserve(self.board, "openai", "round:0", False)  # in flight
+        held = C.attempts.reserve(self.board, "openai", "round:0", False)  # in flight
         with mock.patch.object(C, "run_route", fake):
             self.assertIsNone(run(["round", b, "0", "--seats", ",".join(SEATS)])[0])
             kept = (self.board / "r0" / "openai.json").read_bytes()
