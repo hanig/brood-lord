@@ -1201,6 +1201,12 @@ class TestDeclaredExecutionInputs(Base):
     def test_worktree_driver_reference_input_and_both_pass_end_to_end(self):
         v = self.build()
         self.check(v, "PASS")
+        with mock.patch.dict(os.environ, GIT_DIR=str(self.tmp / "missing"), GIT_WORK_TREE="/"):
+            # Ambient Git redirection never chooses the repository a worktree check reads.
+            self.assertEqual(PA._linked_worktree(str(self.W), self.H, [str(self.R / "scripts")]),
+                             (str(self.R), None))
+        self.check(dict(v, status="hold_rework", status_reasons=["bug"], confirmed_bugs=[bug()]),
+                   "STALE", "evidence must be in")  # Only a pass can use the exceptions.
         (self.W / "untracked.log").write_text("untracked files do not dirty W\n")
         self.check(v, "PASS")
         spaced = self.tmp / "worktrees" / "exec two"
@@ -1358,6 +1364,10 @@ class TestDeclaredExecutionInputs(Base):
                 self.units[1]["inputs"].__setitem__(0, str(link)), gmt()[0].update(path=str(link)),
                 v["pinned_binary_artifacts"][0].update(path=str(link)))],
             "receipted result artifacts": [lambda v: v.update(pinned_artifacts=[])],
+            "conflicting sizes or digests": [lambda v: (
+                self.units[2]["inputs"].append(str(self.G)), gmt("run2").append(dict(
+                    gmt()[0], sha256="0" * 64)), v["pinned_binary_artifacts"].append(dict(
+                        v["pinned_binary_artifacts"][0], sha256="0" * 64)))],
         }
         for text, mutations in cases.items():
             for n, mutate in enumerate(mutations):
@@ -1366,6 +1376,10 @@ class TestDeclaredExecutionInputs(Base):
                     mutate(v)
                     self.check(self.seal(v), "INVALID", text, *self.LARGE)
         v = self.build(worktree=False, refs=1, runs=2)
+        self.check(v, "INVALID", "the run1 receipt is outside the allowed roots", "--root",
+                   self.tmp / "other-runs", *self.LARGE)
+        (self.project / "plan.json").write_text("{}")
+        self.check(v, "INVALID", "no verified live plan pin", *self.LARGE)
         v["plan_sha256"] = None
         v["pinned_specs"].pop()
         self.check(v, "INVALID", "no verified live plan pin", *self.LARGE)
