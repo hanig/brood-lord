@@ -267,30 +267,50 @@ def _challenge_span(line, seed, short=False):
     padded line never yields a blank range. Any start may be used. A seeded window that
     fits inside the line comes first, so a dense line gets a full-width slice; otherwise
     the earliest qualifying start in the tail, whose slice holds every later start's.
-    Linear in the line's length."""
-    n, width = len(line), CHALLENGE_MAX_CODE_POINTS
-    space = [c.isspace() for c in line]
-    mark = [_is_mark(c) for c in line] + [False]
-    dense = [0]
-    for blank in space:
-        dense.append(dense[-1] + (not blank))
-    last_end, ends = -1, []  # ends[i]: the largest valid exclusive end <= i
-    for i in range(n + 1):
-        if i and not space[i - 1] and not mark[i]:
-            last_end = i
-        ends.append(last_end)
-    spans = [(s, ends[min(s + width, n)]) for s in range(n)
-             if not space[s] and not mark[s] and ends[min(s + width, n)] > s]
-    if not spans:
-        return None
-    need = CHALLENGE_MIN_CHARS
+    Linear in the line's length, in two streaming passes (count, then pick the seeded
+    window) whose scratch memory is constant: no per-code-point list, no list of spans."""
+    need, best, tail = CHALLENGE_MIN_CHARS, 0, None
+    fitting = [0] * (need + 1)  # fitting[k]: fitting windows holding min(count, need) == k
+    for start, end, count, fits in _candidate_spans(line):
+        best = max(best, count)
+        if fits:
+            fitting[min(count, need)] += 1
+        elif tail is None:
+            tail = (start, end, count)
     if short:
-        need = min(need, max(dense[e] - dense[s] for s, e in spans))
-    spans = [(s, e) for s, e in spans if dense[e] - dense[s] >= need]
-    full = [(s, e) for s, e in spans if s + width <= n]
-    if full:
-        return full[seed % len(full)]
-    return spans[0] if spans else None  # tail starts share one end, so the first is widest
+        need = min(need, best)
+    total = sum(fitting[need:])
+    if total:
+        pick = seed % total
+        for start, end, count, fits in _candidate_spans(line):
+            if fits and count >= need:
+                if not pick:
+                    return start, end
+                pick -= 1
+    # Tail starts share one end, so the first holds the most and is the widest.
+    return tail[:2] if tail and tail[2] >= need else None
+
+
+def _candidate_spans(line):
+    """Yield (start, end, non-space count, fits) for every usable start, in order: `end`
+    is the largest valid exclusive end at most CHALLENGE_MAX_CODE_POINTS past `start`,
+    and `fits` says that whole window lies inside the line. Two pointers over the string
+    itself, each code point classified at most twice; scratch memory is constant."""
+    n, width = len(line), CHALLENGE_MAX_CODE_POINTS
+    lead = dense_lead = dense_start = 0
+    last_end, dense_end = -1, 0  # the largest valid end <= lead, and non-spaces before it
+    for start in range(n):
+        target = min(start + width, n)
+        while lead < target:
+            blank = line[lead].isspace()
+            lead += 1
+            dense_lead += not blank
+            if not blank and (lead == n or not _is_mark(line[lead])):
+                last_end, dense_end = lead, dense_lead
+        blank = line[start].isspace()
+        if not blank and last_end > start and not _is_mark(line[start]):
+            yield start, last_end, dense_end - dense_start, start + width <= n
+        dense_start += not blank
 
 
 def choose_challenge(snap, files, board_id, tree_sha):

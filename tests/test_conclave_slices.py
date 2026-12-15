@@ -7,17 +7,23 @@ slice, hashlib), independently of audit.py. Property checks use random.Random(SE
 SEED = 20261214 over 200 seeds per line and a fixed list of line shapes. Mark checks use
 unicodedata.category, so marks of combining class zero (Mc U+093E, Mn U+FE0F, Me U+20DD)
 count as well as ordinary combining marks. No grapheme-cluster claim is made or tested.
+Selection is compared with a slow reference: exhaustively over " a\u0301" up to length 6
+with patched bounds (width 1-4, minimum 1-3), and on 12 random.Random(SEED) lines at the
+real bounds. Scratch memory is measured with tracemalloc on one 56,000-code-point line.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import random
 import sys
 import tempfile
+import tracemalloc
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "brood-conclave" / "scripts"))
@@ -45,6 +51,29 @@ def is_mark(char):
 
 def sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def reference_span(line, seed, short, width, need):
+    """A slow independent statement of the selection rule: for each usable start, scan ends
+    downward from the window edge; then the seeded fitting window, else the first tail."""
+    def usable_end(e):
+        return not line[e - 1].isspace() and (e == len(line) or not any_mark(line[e]))
+    spans = []
+    for s in range(len(line)):
+        if line[s].isspace() or any_mark(line[s]):
+            continue
+        e = next((e for e in range(min(s + width, len(line)), s, -1) if usable_end(e)), None)
+        if e is not None:
+            spans.append((s, e, sum(not c.isspace() for c in line[s:e]), s + width <= len(line)))
+    if short and spans:
+        need = min(need, max(span[2] for span in spans))
+    kept = [span for span in spans if span[2] >= need]
+    full = [span[:2] for span in kept if span[3]]
+    return full[seed % len(full)] if full else (kept[0][:2] if kept else None)
+
+
+def any_mark(char):
+    return is_mark(char) or unicodedata.combining(char) != 0
 
 
 class Slices(unittest.TestCase):
@@ -236,6 +265,36 @@ class Slices(unittest.TestCase):
         part = dict(whole, start=0, end=320, expected_sha256=sha(line[:320]))
         for challenge, answer in ((whole, "\ud800"), (part, "\ud800" * 320)):
             self.assertFalse(audit.challenge_passed(challenge, answer))
+
+    def test_selection_matches_independent_reference(self):
+        # Exhaustive over a three-letter alphabet up to length 6 with small patched bounds,
+        # then random.Random(SEED) lines at the real bounds.
+        cases = [("".join(t), w, m) for k in range(7) for t in itertools.product(" a\u0301", repeat=k)
+                 for w in (1, 2, 3, 4) for m in (1, 2, 3)]
+        rng = random.Random(SEED)
+        alphabet = "  \tab\u00e9\U0001f600\u0301\u093e\ufe0f"
+        cases += [("".join(rng.choice(alphabet) for _ in range(rng.randrange(321, 700))), WIDTH, MIN)
+                  for _ in range(12)]
+        cases += [(" " * 400 + "ab" * 6 + " " * 9, WIDTH, MIN), ("a" + " " * 330 + "b" * 11, WIDTH, MIN)]
+        for line, width, need in cases:
+            with mock.patch.object(audit, "CHALLENGE_MAX_CODE_POINTS", width), \
+                    mock.patch.object(audit, "CHALLENGE_MIN_CHARS", need):
+                for short in (False, True):
+                    for seed in (0, 1, 7, 2 ** 255 + 3):
+                        self.assertEqual(audit._challenge_span(line, seed, short),
+                                         reference_span(line, seed, short, width, need),
+                                         (line[:40], width, need, short, seed))
+
+    def test_selection_scratch_memory_does_not_grow_with_the_line(self):
+        # The reviewed revision kept per-code-point lists and every span: about 237 MiB
+        # traced for one 1,000,000-code-point line, and several MiB for this one.
+        line = "".join("k%05d:" % i for i in range(8000))  # 56,000 code points, dense
+        span = audit._challenge_span(line, 3)  # warm caches outside the trace
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.assertEqual(audit._challenge_span(line, 3), span)
+        self.assertEqual(audit._challenge_span(line, 3, short=True), span)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 16 * WIDTH)
 
     def test_request_names_offsets_but_never_text_or_digest(self):
         data = ("k" * 50 + "".join("v%04d" % i for i in range(200)) + "\n").encode("utf-8")
