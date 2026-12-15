@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "phase_audit"
 sys.path.insert(0, str(ROOT / "skills" / "brood-conclave" / "scripts"))
 
-import attempts  # noqa: E402
 import audit  # noqa: E402
 import conclave as C  # noqa: E402
 import phase_audit as P  # noqa: E402
@@ -1341,68 +1340,54 @@ class Status(Base):
         self.assertIn("differs from a fresh recomputation", out)
 
 
-    def test_unparsed_post_blocks_ratify_until_a_rerun_answers(self):
-        self.build()
-        calls, bare = [], {"s2"}
-
+    def transport(self, calls, reply):
+        """A fake run_route: one launch per call; reply(seat) is a post or None."""
         def fake(route, packet, images, workdir, *args, **kw):
             seat = Path(workdir).parts[-3]  # launches/<seat>/<slot>/work
             calls.append(seat)
-            body = "" if seat in bare else "```json\n%s\n```" % json.dumps(
-                {"vote": "approve"} if "approve_with_reservations" in packet else self.answer())
-            return True, "x" * 200 + "\n" + body, "", 0
-        (self.board / "statement.md").write_text("No defect found.")
-        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [{"id": "C1"}]}))
-        with mock.patch.object(C, "run_route", fake):
-            self.assertIsNone(run(["round", str(self.board), "0"])[0])
-            self.assertEqual(run(["round", str(self.board), "1", "--dry-run"])[0], 5)
-            self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0),
-                             ["s2: round 0 post is unparsed"])
-            self.assertEqual(run(["ratify", str(self.board)])[0], 5)
-            bare.clear()
-            self.assertIsNone(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0])
-            # A dry run writes r1/ but launches nothing, so ratify needs round 0 only.
-            self.assertIsNone(run(["round", str(self.board), "1", "--dry-run"])[0])
-            self.assertIsNone(run(["ratify", str(self.board)])[0])
-            self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2", "--force"])[0], 5)
-        self.assertEqual(len(calls), 9)
-        self.assertEqual(self.verdict()["status"], "pass")
+            data = {"vote": "approve"} if "approve_with_reservations" in packet else reply(seat)
+            return True, "x" * 200 + ("" if data is None else "\n```json\n%s\n```" %
+                                      json.dumps(data)), "", 0
+        return fake
 
-    def test_missing_checklist_blocks_ratify_and_complete_findings_are_final(self):
+    def test_gaps_block_launches_and_no_finding_vanishes(self):
         self.build()
         failing = dict(self.answer()["checklist"], design_and_counts={
             "status": "fail", "citations": ["spec/PLAN.md:3"]})
-        replies = {"s1": self.answer(checklist={}),
+        del failing["driver_wiring"]  # a genuine finding in an incomplete post
+        replies = {"s1": self.answer(checklist={}), "s3": None,  # s3: unparsed
                    "s2": self.answer(findings=[finding()], checklist=failing)}
         calls = []
-
-        def fake(route, packet, images, workdir, *args, **kw):
-            seat = Path(workdir).parts[-3]  # launches/<seat>/<slot>/work
-            calls.append(seat)
-            return True, "x" * 200 + "\n```json\n%s\n```" % json.dumps(
-                {"vote": "approve"} if "approve_with_reservations" in packet else
-                replies.get(seat, self.answer())), "", 0
+        fake = self.transport(calls, lambda seat: replies.get(seat, self.answer()))
         (self.board / "statement.md").write_text("No defect found.")
+        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [{"id": "C1"}]}))
+        board = str(self.board)
         with mock.patch.object(C, "run_route", fake):
-            self.assertIsNone(run(["round", str(self.board), "0"])[0])
-            self.assertEqual(run(["ratify", str(self.board)])[0], 5)
-            self.assertTrue(all(g.startswith("s1: checklist ") for g in
-                                P.evidence_gaps(self.board, self.meta(), 0)))
-            self.assertEqual(run(["round", str(self.board), "0", "--seats", "s2",
-                                  "--force"])[0], 5)
-            replies["s2"] = self.answer()  # a clean rerun that raced in anyway
-            board, meta, roster = C.load_board(self.board)
-            held = attempts.reserve(board, "s2", "round:0", True)
-            self.assertFalse(C.run_seat("s2", roster["seats"]["s2"], "p", [], None, 60,
-                                        "high", launch={
-                                            "board": board, "stage": "round:0", "rec": held,
-                                            "route": {"harness": "claude", "model": "m",
-                                                      "effort": "high"},
-                                            "complete": C.completeness(board, meta)})["published"])
-        self.assertEqual(len(calls), 5)  # no ratifier was spawned
-        rows = {r["seat"]: r for r in P.round0_report(self.board, self.meta())}
-        self.assertEqual([i["origin"] for i in rows["s2"]["findings"]], ["s2:F1"])
-        self.assertNotEqual(self.verdict()["status"], "pass")
+            self.assertIsNone(run(["round", board, "0"])[0])
+            for argv in (["round", board, "1", "--dry-run"], ["ratify", board]):
+                self.assertEqual(run(argv)[0], 5, argv)
+            self.assertEqual(len(calls), 4)  # no ratifier was spawned
+            gaps = P.evidence_gaps(self.board, self.meta(), 0)
+            self.assertIn("s3: round 0 post is unparsed", gaps)
+            self.assertTrue(all(g.startswith(("s1: checklist ", "s2: checklist driver_wiring",
+                                              "s3: round 0 post is unparsed")) for g in gaps))
+            replies.clear()  # clean reruns fill the gaps; s2's finding stays in launches/
+            self.assertIsNone(run(["round", board, "0", "--seats", "s1,s2,s3", "--force"])[0])
+            # A dry run writes r1/ but launches nothing, so ratify needs round 0 only.
+            self.assertIsNone(run(["round", board, "1", "--dry-run"])[0])
+            self.assertIsNone(run(["ratify", board])[0])
+            self.assertEqual(run(["round", board, "0", "--seats", "s2", "--force"])[0], 5)
+        self.assertEqual(len(calls), 11)
+        self.assertEqual(self.verdict()["status_reasons"], [
+            "s2: launches/s2/0000 raised finding F1, which the canonical round 0 post omits, "
+            "so it was never examined"])
+        with mock.patch.object(audit, "unexamined", return_value=[]):
+            self.assertEqual(self.verdict()["status"], "pass")  # positive control
+        unverifiable = [{"seat": "s1", "checklist": {"driver_wiring": "unverifiable"}}]
+        with mock.patch.object(P, "round0_report", return_value=unverifiable):
+            self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0, True),
+                             ["s1: checklist driver_wiring is unverifiable"])
+            self.assertEqual(P.evidence_gaps(self.board, self.meta(), 0), [])
 
 
 class Fixtures(unittest.TestCase):

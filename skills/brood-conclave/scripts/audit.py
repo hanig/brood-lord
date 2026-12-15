@@ -545,8 +545,7 @@ def finding_problems(finding, index):
 
 
 def _post_status(folder, seat, key):
-    """(status, data) of one seat's post in a round or vote folder, read
-    coherently; a torn publication is missing, never a stale success."""
+    """(status, data) of one seat's post in a folder, read coherently."""
     status, meta, _, data = attempts.read(folder, seat)
     if status != "answered":
         return status, meta
@@ -633,10 +632,8 @@ def _round0(board, meta, seat, folder):
 
 
 def round_gaps(board, meta, k, seat, folder=None, round0=_round0):
-    """Required evidence one seat's round-k post (or an attempt's, in folder)
-    lacks; [] when complete. A parsed round-0 post still lacks it when it
-    fails the read challenge, the scope or the checklist; a later post needs
-    a valid stance on every crux of r<k>-cruxes.json."""
+    """Required evidence a seat's round-k post (or an attempt in folder)
+    lacks: round-0 checks, or a valid stance on every crux of round k."""
     folder = Path(folder) if folder else Path(board) / ("r%d" % k)
     if k == 0:
         return [e for e in round0(board, meta, seat, folder)["errors"]
@@ -656,12 +653,48 @@ def round_gaps(board, meta, k, seat, folder=None, round0=_round0):
         if missing else []
 
 
-def evidence_gaps(board, meta, upto, round0=_round0):
-    """Required evidence missing from rounds 0..upto, so nothing later may
-    launch."""
+def evidence_gaps(board, meta, upto, ratify=False, round0=_round0):
+    """Required evidence missing from rounds 0..upto."""
     return ["%s: %s" % (seat, gap) for k in range(upto + 1)
             for seat in meta.get("seats") or []
             for gap in round_gaps(board, meta, k, seat, None, round0)]
+
+
+def _raised(data, k):
+    raw = data.get("findings" if k == "0" else "new_findings") \
+        if isinstance(data, dict) else None
+    return raw if isinstance(raw, list) else []
+
+
+def _same(finding):
+    return json.dumps({k: v for k, v in finding.items() if k != "id"} if
+                      isinstance(finding, dict) else finding, sort_keys=True)
+
+
+def unexamined(board, meta):
+    """Findings an attempt or a replaced legacy post raised that the seat's
+    canonical post omits: unexamined, so no verdict may be clean over them."""
+    out = []
+    for seat in meta.get("seats") or []:
+        try:
+            past = attempts.history(board, seat)
+        except attempts.Refused as exc:
+            past, out = [], out + ["%s: %s" % (seat, exc)]
+        for stage, slot, folder in past:
+            kind, k = stage.split(":")
+            _, cmeta, _, cdata = attempts.read(attempts.stage_dir(board, stage), seat)
+            bound = (cmeta or {}).get("reservation")
+            if kind != "round" or slot is not None and isinstance(bound, dict) \
+                    and bound.get("slot") == slot:
+                continue
+            have = {_same(f) for f in _raised(cdata, k)}
+            out += ["%s: %s raised finding %s, which the canonical round %s post "
+                    "omits, so it was never examined" % (
+                        seat, Path(folder).relative_to(board), f.get("id") if
+                        isinstance(f, dict) else f, k)
+                    for f in _raised(attempts.read(folder, seat)[3], k)
+                    if _same(f) not in have]
+    return out
 
 
 def all_findings(board, meta, rows, rounds):
@@ -813,7 +846,7 @@ def compute_verdict(board):
     for row in rows:
         reasons += ["%s: %s" % (row["seat"], e) for e in row["errors"]]
     findings, errors = all_findings(board, meta, rows, rounds)
-    reasons += errors
+    reasons += errors + unexamined(board, meta)
     if findings and not rounds:
         reasons.append("round 0 reported %d findings but no "
                        "cross-examination round ran" % len(findings))

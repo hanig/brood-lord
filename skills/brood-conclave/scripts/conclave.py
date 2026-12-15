@@ -18,10 +18,6 @@ posts on the cruxes the moderator lists. A ratification vote ends the panel.
     conclave.py tally BOARD             summarize the votes
     conclave.py export BOARD            full transcript with real model names
 
-Every seat launch is reserved first in the board's launch ledger
-(attempts.py): one per stage, one operator-named extra per seat per board,
-no automatic retry or route fallback.
-
 No model id is written in this file: lines live in families.json and ids come
 from the catalogs. Standard library only.
 
@@ -1092,10 +1088,9 @@ def is_refusal(text):
 def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
              prefer=None, lor_only=False, board_dir=None, attachments=None,
              launch=None):
-    """Launch the seat once, on its admitted route and reservation
-    (launch["rec"], already spent). Nothing falls through or retries; the
-    outputs stay in the attempt's ledger directory and are published only if
-    they rank above the canonical post."""
+    """Launch the seat once on its admitted route and spent reservation
+    (launch["rec"]); no fallback or retry. Outputs stay in the ledger and are
+    published only if they rank above the canonical post."""
     board, rec = Path(launch["board"]), launch["rec"]
     route = launch.get("route")
     folder = attempts.attempt_dir(board, seat_key, rec["slot"])
@@ -1233,21 +1228,29 @@ def read_post(board, k, seat):
     return {"text": text, "data": data, "meta": meta}
 
 
+def vote_in(folder, seat):
+    """The seat's valid vote in folder, from one coherent read, or None."""
+    status, _, _, data = attempts.read(folder, seat)
+    vote = data.get("vote") if status == "answered" and \
+        isinstance(data, dict) else None
+    return vote if vote in VOTES else None
+
+
 def completeness(board, meta):
-    """complete(stage, seat, folder): a valid vote; an audit round post with
-    no evidence gap; a general round post with its JSON block."""
+    """complete(stage, seat, folder): a valid vote; an audit post with no
+    evidence gap; else JSON with the claims or positions its template asks."""
     module = audit_for(meta)
 
     def complete(stage, seat, folder):
         kind, n = stage.split(":")
-        status, _, _, data = attempts.read(folder, seat)
-        if status != "answered" or not isinstance(data, dict):
-            return False
         if kind == "ratify":
-            return data.get("vote") in VOTES
+            return vote_in(folder, seat) is not None
         if module.is_audit(meta):
             return not module.round_gaps(board, meta, int(n), seat, folder)
-        return True
+        status, _, _, data = attempts.read(folder, seat)
+        items = data.get("positions" if int(n) else "claims") \
+            if status == "answered" and isinstance(data, dict) else None
+        return isinstance(items, list) and bool(items)
     return complete
 
 
@@ -1413,30 +1416,27 @@ def route_prefs(items, seats):
     return prefer
 
 
-def pass_votes(board, seats, n, complete):
-    """{seat: vote or None} of ratification pass n's canonical votes."""
+def pass_votes(board, seats, n):
+    """{seat: valid vote or None} of ratification pass n's canonical votes."""
     folder = attempts.stage_dir(board, "ratify:%d" % n)
-    return {seat: attempts.read(folder, seat)[3].get("vote")
-            if complete("ratify:%d" % n, seat, folder) else None
-            for seat in seats}
+    return {seat: vote_in(folder, seat) for seat in seats}
 
 
-def next_pass(board, seats, complete):
+def next_pass(board, seats):
     """1, the pass after the last launched one if it is complete and someone
     objected (a debate), else that pass again (a rerun: needs --seats)."""
     done = [p for p in range(1, attempts.MAX_RATIFY_PASSES + 1)
             if attempts.launched(board, seats, "ratify:%d" % p)]
     if not done:
         return 1
-    votes = pass_votes(board, seats, done[-1], complete)
+    votes = pass_votes(board, seats, done[-1])
     objected = all(votes.values()) and "object" in votes.values()
     return done[-1] + 1 if objected else done[-1]
 
 
-def check_stage(board, meta, kind, n, module, complete):
-    """The stage name if board state and policy allow it; else refuse (see
-    SKILL.md, Launch budget). Launches, not posts or packets, prove a stage
-    ran, and a failed or interrupted pass is rerun, never replaced by pass 2."""
+def check_stage(board, meta, kind, n, module):
+    """The stage name if board state and policy allow it, else refuse (see
+    SKILL.md, Launch budget); launches, not posts or packets, prove a stage."""
     seats = meta["seats"]
     passes = [p for p in range(1, attempts.MAX_RATIFY_PASSES + 1)
               if attempts.launched(board, seats, "ratify:%d" % p)]
@@ -1464,20 +1464,28 @@ def check_stage(board, meta, kind, n, module, complete):
         if n > 1 and (n - 1) not in passes:
             refuse("ratification pass %d cannot start: pass %d was never "
                    "launched" % (n, n - 1))
+        if not attempts.launched(board, seats, "round:0"):
+            refuse("ratification cannot start: round 0 was never launched")
         if n > 1:
-            votes = pass_votes(board, seats, n - 1, complete)
-            if not all(votes.values()):
+            votes = pass_votes(board, seats, n - 1)
+            unvoted = [s for s, v in votes.items() if not v]
+            stuck = [s for s in unvoted if not can_launch(
+                board, s, "ratify:%d" % (n - 1))]
+            if unvoted:
                 refuse("ratification pass %d cannot start: pass %d has no "
-                       "valid vote from %s; rerun them into it with --seats "
-                       "SEAT --pass %d" % (n, n - 1, ", ".join(
-                           s for s, v in votes.items() if not v), n - 1))
+                       "valid vote from %s; " % (n, n - 1, ", ".join(unvoted))
+                       + ("the budget relaunches none of %s (a refusal or a "
+                          "spent extra), so ratification stops INCOMPLETE: "
+                          "report the tally with those votes missing" % ", "
+                          .join(stuck) if stuck else "rerun them into it with "
+                          "--seats %s --pass %d" % (",".join(unvoted), n - 1)))
             if "object" not in votes.values():
                 refuse("ratification pass %d cannot start: every seat "
                        "approved pass %d" % (n, n - 1))
         upto = next((j for j in range(latest_round(board) or 0, 0, -1) if
                      attempts.launched(board, seats, "round:%d" % j)), 0)
     if module.is_audit(meta) and upto >= 0:
-        gaps = module.evidence_gaps(board, meta, upto)
+        gaps = module.evidence_gaps(board, meta, upto, kind == "ratify")
         if gaps:
             refuse("required audit evidence is missing, so %s %d cannot "
                    "launch:\n  %s" % (kind, n, "\n  ".join(gaps)))
@@ -1486,11 +1494,17 @@ def check_stage(board, meta, kind, n, module, complete):
 
 def preflight(board, roster, launching, stage, explicit, prefer, effort,
               lor_only, complete):
-    """{seat: route}, or refuse the whole command before anything is written:
-    a complete post is final, and the ledger and routes must allow each."""
+    """{seat: route}, or refuse the whole command: each seat's attempts
+    settle (or refuse), a complete post is final, ledger and route allow."""
     problems, routes = [], {}
     for seat in launching:
-        if complete(stage, seat, attempts.stage_dir(board, stage)):
+        try:
+            rank = attempts.settle(board, seat, stage, complete)
+        except (OSError, attempts.Refused) as exc:
+            problems.append("cannot settle seat %s's %s attempts: %s" % (
+                seat, stage, exc))
+            continue
+        if rank and rank[0]:
             problems.append("seat %s already has a complete %s post; it is "
                             "final, so a rerun cannot replace it" % (seat, stage))
             continue
@@ -1508,6 +1522,13 @@ def preflight(board, roster, launching, stage, explicit, prefer, effort,
     if problems:
         refuse("nothing launched:\n  " + "\n  ".join(problems))
     return routes
+
+
+def can_launch(board, seat, stage):
+    try:
+        return attempts.plan(board, seat, stage, True)
+    except attempts.Refused:
+        return None
 
 
 def admit(board, stage, launching, explicit):
@@ -1730,13 +1751,7 @@ def cmd_round(args):
     audit = audit_for(meta)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
     complete = completeness(board, meta)
-    stage = check_stage(board, meta, "round", k, audit, complete)
-    if k:
-        cruxes = read_json(board / ("r%d-cruxes.json" % k))
-        if not cruxes or not cruxes.get("cruxes"):
-            die("write %s first (see SKILL.md, step 5)" %
-                (board / ("r%d-cruxes.json" % k)))
-    effort = args.effort or meta["effort"]
+    stage = check_stage(board, meta, "round", k, audit)
     launching = []
     for seat in chosen:
         if read_post(board, k, seat) and not args.force:
@@ -1745,8 +1760,8 @@ def cmd_round(args):
         else:
             launching.append(seat)
     route_of = {} if args.dry_run else preflight(
-        board, roster, launching, stage, explicit, prefer, effort, lor_mode,
-        complete)
+        board, roster, launching, stage, explicit, prefer,
+        args.effort or meta["effort"], lor_mode, complete)
     chosen = launching
     extra = audit.packet_values(board, meta) if audit_mode else {}
     if k == 0:
@@ -1754,7 +1769,11 @@ def cmd_round(args):
                              "round0.md",
                              n=str(len(seats)), brief=brief, **extra)
                    for s in chosen}
-    elif chosen:
+    else:
+        cruxes = read_json(board / ("r%d-cruxes.json" % k))
+        if not cruxes or not cruxes.get("cruxes"):
+            die("write %s first (see SKILL.md, step 5)" %
+                (board / ("r%d-cruxes.json" % k)))
         posts = {s: read_post(board, k - 1, s) for s in seats}
         missing = [s for s, p in posts.items() if p is None]
         if missing:
@@ -1762,6 +1781,8 @@ def cmd_round(args):
                   % (k - 1, ", ".join(missing)))
         labels = assign_labels(meta["id"], k, seats)
         red = red_team_seat(k, seats)
+        write_json(out_dir / "labels.json", {"labels": labels,
+                                             "red_team": red})
         shown = audit.crux_view(cruxes["cruxes"]) if audit_mode \
             else cruxes["cruxes"]
         packets = {s: crossexam_packet(s, k, brief, shown, posts, labels, red,
@@ -1779,16 +1800,14 @@ def cmd_round(args):
         # Admission: every seat is reserved before anything is written or
         # runs, so a refusal of any seat launches none.
         held = admit(board, stage, chosen, explicit)
-    if k and chosen:
-        write_json(out_dir / "labels.json", {"labels": labels,
-                                             "red_team": red})
     jobs = []
     for seat in chosen:
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
         (out_dir / "packets" / (seat + ".md")).write_text(packets[seat])
         if args.dry_run:
-            routes = select_routes(roster["seats"][seat], effort,
-                                   prefer.get(seat), lor_only=lor_mode)
+            routes = select_routes(
+                roster["seats"][seat], args.effort or meta["effort"],
+                prefer.get(seat), lor_only=lor_mode)
             if not routes:
                 print("  %-10s NO ROUTE" % seat)
                 continue
@@ -1808,7 +1827,7 @@ def cmd_round(args):
             continue
         jobs.append((seat, lambda seat=seat: run_seat(
             seat, roster["seats"][seat], packets[seat], images,
-            out_dir, args.timeout * 60, effort,
+            out_dir, args.timeout * 60, args.effort or meta["effort"],
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
             attachments=attachments, launch={
                 "board": board, "stage": stage, "rec": held[seat],
@@ -1993,16 +2012,15 @@ def cmd_ratify(args):
     seats = board_seats(meta)
     chosen, explicit = chosen_seats(args.seats, seats)
     prefer = route_prefs(args.route, seats)
-    complete = completeness(board, meta)
-    n = next_pass(board, seats, complete) if args.pass_number is None \
+    n = next_pass(board, seats) if args.pass_number is None \
         else args.pass_number
     out_dir = board / "votes" / ("p%d" % n)
     last = latest_round(board)
     audit = audit_for(meta)
-    stage = check_stage(board, meta, "ratify", n, audit, complete)
-    effort = args.effort or meta["effort"]
-    routes = preflight(board, roster, chosen, stage, explicit, prefer, effort,
-                       lor_mode, complete)
+    stage = check_stage(board, meta, "ratify", n, audit)
+    complete = completeness(board, meta)
+    routes = preflight(board, roster, chosen, stage, explicit, prefer,
+                       args.effort or meta["effort"], lor_mode, complete)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
     extra = {"dispositions": audit_call(audit.dispositions_text, board),
              "phase_id": meta["audit"].get("phase_id")} \
@@ -2013,11 +2031,12 @@ def cmd_ratify(args):
         own = read_post(board, last, seat) if last is not None else None
         # The whole post, JSON included: the statement quotes bottom lines,
         # and a seat must see its own to check the quote.
-        packets[seat] = render(
-            audit_mode + "ratify.md" if audit_mode else "ratify.md",
-            statement=statement.read_text(),
-            own=own["text"].strip() if own else "(none)",
-            label="one of %d panelists" % len(meta["seats"]), **extra)
+        packet = render(audit_mode + "ratify.md" if audit_mode else "ratify.md",
+                        statement=statement.read_text(),
+                        own=own["text"].strip() if own else "(none)",
+                        label="one of %d panelists" % len(meta["seats"]),
+                        **extra)
+        packets[seat] = packet
     phase = "ratification pass %d" % n
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
@@ -2028,7 +2047,7 @@ def cmd_ratify(args):
         (out_dir / "packets" / (seat + ".md")).write_text(packet)
         jobs.append((seat, lambda seat=seat, packet=packet: run_seat(
             seat, roster["seats"][seat], packet, [], out_dir,
-            args.timeout * 60, effort,
+            args.timeout * 60, args.effort or meta["effort"],
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
             attachments=attachments, launch={
                 "board": board, "stage": stage, "rec": held[seat],
