@@ -1,23 +1,16 @@
 """brood-conclave launch ledger: one durable budget per board and seat.
 
-Every seat launch on a board (a round in any mode, or a ratification pass) is
-reserved here before its harness starts, and a reservation is spent whether
-the launch answers, fails, crashes or never reports back. Each stage a seat
-legitimately takes part in gets one launch; beyond those, a seat has ONE
-operator-triggered extra launch across the whole board. Nothing retries.
-
-Layout under BOARD/launches/<seat>/:
-  NNNN.json   reservation NNNN, published by a no-replace hard link of a
-              complete staged record, so contenders for one seat serialize on
-              the slot number and different seats never share a directory;
-  NNNN/       that attempt: packet, work directory, log and outputs. Its
-              <seat>.meta.json is written last and marks it complete.
-The canonical post in r<k>/ or votes/p<n>/ is a copy of one complete attempt,
-bound to its reservation by slot, token and digests; its meta is copied last.
-
-Prerequisite: atomic no-replace hard links on coherent POSIX storage. Any
-link() error other than "exists" refuses the launch. Deleting or forging
-ledger files is outside what this protects against.
+Each launch (a round in any mode, or a ratification pass) is reserved before
+its harness starts and is spent whatever happens next: one per stage, plus
+ONE operator-named extra per seat per board. Nothing retries, and an overt
+refusal is never relaunched at its stage. Under BOARD/launches/<seat>/:
+NNNN.json is a reservation, hard-linked (no replace) from a complete fsynced
+record, so contenders serialize per seat only; NNNN.void withdraws one its
+own command never launched; NNNN/ holds that attempt, its meta written last.
+A canonical post is a copy of one attempt, meta FIRST (naming the files'
+digests), so a torn copy reads as missing; a complete one is final.
+Prerequisite: atomic no-replace hard links and directory fsync on coherent
+POSIX storage; any error refuses. Deletion or forgery is out of scope.
 """
 
 import datetime
@@ -34,25 +27,57 @@ SEAT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 STAGE = re.compile(r"^(round|ratify):(\d+)$")
 SLOT = re.compile(r"^(\d{4})\.json$")
 KINDS = ("stage", "extra")
-AMBIGUOUS = 1 + EXTRA_LAUNCHES  # an unreadable legacy record spends the extra
+AMBIGUOUS = 1 + EXTRA_LAUNCHES  # ambiguous legacy evidence spends the extra
 
 
 class Refused(Exception):
-    """A launch this ledger will not reserve; nothing was launched or written."""
+    """A launch this ledger will not reserve; nothing was launched."""
+
+
+def _bytes(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+def _parse(raw):
+    try:
+        return json.loads(raw) if raw is not None else None
+    except ValueError:
+        return None
 
 
 def _read(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return None
+    return _parse(_bytes(path))
 
 
-def _sha(path):
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _fsync_dir(folder):
+    """Make a directory's entries durable; errors propagate (fail closed)."""
+    fd = os.open(str(folder), os.O_RDONLY)
     try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except OSError:
-        return None
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _mkdirs(path):
+    """mkdir -p that syncs each parent whose entry it (or a racer) created."""
+    path, missing = Path(path), []
+    while not path.is_dir():
+        missing.append(path)
+        path = path.parent
+    for folder in reversed(missing):
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            if not folder.is_dir():
+                raise
+        _fsync_dir(folder.parent)
 
 
 def _write(path, data, sync=False):
@@ -69,19 +94,6 @@ def _write(path, data, sync=False):
 
 def _dump(data):
     return (json.dumps(data, indent=2) + "\n").encode()
-
-
-def _fsync_dir(folder):
-    try:
-        fd = os.open(str(folder), os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 def stage_dir(board, stage):
@@ -117,8 +129,8 @@ def attempt_dir(board, seat, slot):
 
 
 def records(board, seat):
-    """The seat's reservations in slot order; a malformed or gapped ledger is
-    refused rather than guessed at."""
+    """The seat's reservations in slot order, each with 'void' set; a
+    malformed or gapped ledger is refused rather than guessed at."""
     folder = seat_dir(board, seat)
     if not folder.is_dir():
         if os.path.lexists(str(folder)):
@@ -140,7 +152,8 @@ def records(board, seat):
                 isinstance(rec.get("token"), str) and rec["token"]):
             raise Refused("malformed launch record %s; refusing to guess the "
                           "seat's budget" % slots[n])
-        out.append(rec)
+        void = _bytes(folder / ("%04d.void" % n))
+        out.append(dict(rec, void=void == rec["token"].encode()))
     return out
 
 
@@ -153,14 +166,27 @@ def _legacy_stages(board):
     return found
 
 
+def _mtime(path):
+    try:
+        return os.lstat(str(path)).st_mtime_ns
+    except OSError:
+        return -1
+
+
 def legacy(board, seat):
-    """{stage: (launches, why)} visible in pre-ledger artifacts. A meta bound
-    to a reservation belongs to the ledger; packets alone (dry runs) are not
-    launches. Old metas list every route tried, each a launch."""
+    """{stage: (launches, why)} visible in pre-ledger artifacts; packets are
+    not launches. Old metas list every route tried. The old CLI wrote log and
+    post before the meta, so a post without a meta, or a post or log newer
+    than it, is an interrupted retry: ambiguous, so the extra is spent."""
     out = {}
     for stage, folder in _legacy_stages(board):
         count, why = 0, ""
         path = folder / (seat + ".meta.json")
+        logs = list((folder / "logs").glob(seat + ".*.log"))
+        work = folder / "work" / seat
+        posts = [p for p in (folder / (seat + ".md"), folder / (seat + ".json"))
+                 if os.path.lexists(str(p))]
+        traces = posts + logs + ([work] if os.path.lexists(str(work)) else [])
         if os.path.lexists(str(path)):
             meta = _read(path)
             if not isinstance(meta, dict):
@@ -169,8 +195,13 @@ def legacy(board, seat):
                 tried = meta.get("attempts")
                 count = max(1, len([a for a in tried if isinstance(a, dict)])
                             if isinstance(tried, list) else 1)
-        logs = list((folder / "logs").glob(seat + ".*.log"))
-        count = max(count, len(logs), int((folder / "work" / seat).exists()))
+                if any(_mtime(p) > _mtime(path) for p in traces):
+                    count, why = AMBIGUOUS, "%s is older than the post or " \
+                        "log beside it (an interrupted retry)" % path
+        elif posts:
+            count, why = AMBIGUOUS, "%s has no meta (an interrupted launch)" \
+                % posts[0]
+        count = max(count, len(logs), int(os.path.lexists(str(work))))
         if count:
             out[stage] = (count, why)
     return out
@@ -182,17 +213,34 @@ def usage(board, seat, recs=None):
     recs = records(board, seat) if recs is None else recs
     out, counted = legacy(board, seat), {}
     for rec in recs:
-        counted[rec["stage"]] = counted.get(rec["stage"], rec["legacy"]) + 1
+        if not rec["void"]:
+            counted[rec["stage"]] = counted.get(rec["stage"], rec["legacy"]) + 1
     out.update((stage, (n, "")) for stage, n in counted.items())
     return out
 
 
+def refused(board, seat, stage, recs):
+    """Whether an attempt at stage recorded an overt model refusal."""
+    for rec in recs:
+        meta = _read(attempt_dir(board, seat, rec["slot"]) /
+                     (seat + ".meta.json"))
+        if rec["stage"] == stage and not rec["void"] and \
+                isinstance(meta, dict) and meta.get("refusal") and \
+                (meta.get("reservation") or {}).get("token") == rec["token"]:
+            return True
+    return False
+
+
 def plan(board, seat, stage, explicit, recs=None):
     """'stage' or 'extra' for one more launch of seat at stage, or Refused."""
+    recs = records(board, seat) if recs is None else recs
     used = usage(board, seat, recs)
-    launched = used.get(stage, (0, ""))[0]
-    if not launched:
+    if not used.get(stage, (0, ""))[0]:
         return "stage"
+    if refused(board, seat, stage, recs):
+        raise Refused(
+            "seat %s refused %s (MODEL_REFUSAL); the request is unchanged, so "
+            "no route relaunches it. Nothing was launched." % (seat, stage))
     extras = sum(max(0, n - 1) for n, _ in used.values())
     why = "; ".join("%s: %s" % (s, w) for s, (_, w) in sorted(used.items())
                     if w)
@@ -214,36 +262,64 @@ def plan(board, seat, stage, explicit, recs=None):
 
 
 def reserve(board, seat, stage, explicit):
-    """Durably reserve the next launch of seat at stage before it starts."""
+    """Durably reserve the next launch of seat at stage before it starts.
+    Any storage error refuses: a launch never runs on an undurable record."""
     folder = seat_dir(board, seat)
-    folder.mkdir(parents=True, exist_ok=True)
-    for _ in range(64):
-        recs = records(board, seat)
-        kind = plan(board, seat, stage, explicit, recs)
-        old = 0 if any(r["stage"] == stage for r in recs) else \
-            legacy(board, seat).get(stage, (0, ""))[0]
-        rec = {"schema": 1, "seat": seat, "slot": len(recs), "stage": stage,
-               "kind": kind, "legacy": old, "token": secrets.token_hex(8),
-               "pid": os.getpid(), "reserved_at": datetime.datetime.now(
-                   datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-        staged = folder / (".%04d.%s.tmp" % (rec["slot"], rec["token"]))
-        _write(staged, _dump(rec), sync=True)
-        try:
-            os.link(str(staged), str(folder / ("%04d.json" % rec["slot"])))
-        except FileExistsError:
-            continue  # a contender took this slot: re-read and re-plan
-        except OSError as exc:
-            raise Refused("cannot reserve atomically in %s (%s): launches need "
-                          "no-replace hard links on coherent POSIX storage"
-                          % (folder, exc))
-        finally:
+    try:
+        _mkdirs(folder)
+        for _ in range(64):
+            recs = records(board, seat)
+            kind = plan(board, seat, stage, explicit, recs)
+            old = 0 if any(r["stage"] == stage and not r["void"]
+                           for r in recs) else \
+                legacy(board, seat).get(stage, (0, ""))[0]
+            rec = {"schema": 1, "seat": seat, "slot": len(recs),
+                   "stage": stage, "kind": kind, "legacy": old,
+                   "token": secrets.token_hex(8), "pid": os.getpid(),
+                   "reserved_at": datetime.datetime.now(
+                       datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            staged = folder / (".%04d.%s.tmp" % (rec["slot"], rec["token"]))
+            _write(staged, _dump(rec), sync=True)
             try:
+                os.link(str(staged), str(folder / ("%04d.json" % rec["slot"])))
+            except FileExistsError:
+                continue  # a contender took this slot: re-read and re-plan
+            finally:
                 staged.unlink()
-            except OSError:
-                pass
-        _fsync_dir(folder)
-        return rec
+            _fsync_dir(folder)
+            return dict(rec, void=False)
+    except OSError as exc:
+        raise Refused("cannot reserve durably in %s (%s): launches need "
+                      "no-replace hard links and directory fsync on coherent "
+                      "POSIX storage; nothing was launched" % (folder, exc))
     raise Refused("could not reserve a slot in %s under contention" % folder)
+
+
+def void(board, rec):
+    """Withdraw a reservation its command never launched; a lost void leaves
+    the slot spent (the safe side)."""
+    folder = seat_dir(board, rec["seat"])
+    try:
+        _write(folder / ("%04d.void" % rec["slot"]), rec["token"].encode(),
+               sync=True)
+        _fsync_dir(folder)
+        return True
+    except OSError:
+        return False
+
+
+def admit(board, stage, seats, explicit):
+    """Reserve every seat before any launches, or withdraw them and refuse."""
+    held = {}
+    try:
+        for seat in seats:
+            held[seat] = reserve(board, seat, stage, seat in explicit)
+    except Refused as exc:
+        kept = [s for s, rec in held.items() if not void(board, rec)]
+        raise Refused("%s\nnothing was launched%s" % (
+            exc, "; the reservations of %s could not be withdrawn and stay "
+            "spent" % ", ".join(kept) if kept else ""))
+    return held
 
 
 def launched(board, seats, stage):
@@ -263,40 +339,51 @@ def record_attempt(board, rec, meta, text=None, data=None):
     meta = dict(meta, reservation={k: rec[k] for k in
                                    ("slot", "stage", "kind", "token")})
     if text is not None:
-        _write(folder / (seat + ".md"), text.encode())
-        meta["post_sha256"] = _sha(folder / (seat + ".md"))
-        meta["json_sha256"] = None
+        raw = text.encode()
+        _write(folder / (seat + ".md"), raw)
+        meta["post_sha256"], meta["json_sha256"] = _digest(raw), None
         if data is not None:
-            _write(folder / (seat + ".json"), _dump(data))
-            meta["json_sha256"] = _sha(folder / (seat + ".json"))
+            raw = _dump(data)
+            _write(folder / (seat + ".json"), raw)
+            meta["json_sha256"] = _digest(raw)
     _write(folder / (seat + ".meta.json"), _dump(meta))
     return meta
 
 
-def intact(folder, seat, meta):
-    """False when a bound post's files are not the ones its meta names: an
-    interrupted or interleaved publication never reads as a success."""
-    if not isinstance(meta, dict) or meta.get("failed") or \
-            "post_sha256" not in meta:
-        return True
-    return _sha(Path(folder) / (seat + ".md")) == meta["post_sha256"] and \
-        _sha(Path(folder) / (seat + ".json")) == meta.get("json_sha256")
+def read(folder, seat):
+    """(status, meta, text, data), each file read once: the bytes returned
+    are the bytes checked against the meta's digests. status: 'missing'
+    (absent or torn), 'failed' or 'answered'. A legacy meta has no digests."""
+    folder = Path(folder)
+    meta = _read(folder / (seat + ".meta.json"))
+    if not isinstance(meta, dict) or not meta:
+        return "missing", None, None, None
+    if meta.get("failed"):
+        return "failed", meta, None, None
+    text, blob = _bytes(folder / (seat + ".md")), _bytes(folder / (seat + ".json"))
+    if ("reservation" in meta or "post_sha256" in meta) and (
+            text is None or _digest(text) != meta.get("post_sha256") or
+            _digest(blob) != meta.get("json_sha256")):
+        return "missing", meta, None, None
+    return "answered", meta, None if text is None else \
+        text.decode("utf-8", "replace"), _parse(blob)
 
 
-def _rank(folder, seat):
-    """(answered, has JSON, slot) of a post, or None if absent or torn."""
-    meta = _read(Path(folder) / (seat + ".meta.json"))
-    if not isinstance(meta, dict):
+def _rank(folder, seat, complete):
+    """(complete, answered, has JSON, -slot): the earliest attempt wins a tie,
+    and a legacy post (slot -1) wins over the ledger's."""
+    status, meta, _, data = read(folder, seat)
+    if status == "missing":
         return None
     slot = (meta.get("reservation") or {}).get("slot", -1)
-    slot = slot if isinstance(slot, int) else -1
-    if meta.get("failed"):
-        return (False, False, slot)
-    if not intact(folder, seat, meta) or \
-            not (Path(folder) / (seat + ".md")).is_file():
-        return None
-    return (True, isinstance(_read(Path(folder) / (seat + ".json")), dict),
-            slot)
+    slot = -1 if not isinstance(slot, int) or isinstance(slot, bool) else slot
+    if status == "failed":
+        return (False, False, False, -slot)
+    return (bool(complete(folder)), True, isinstance(data, dict), -slot)
+
+
+def slot_of(rank):
+    return None if rank is None or rank[3] > 0 else -rank[3]
 
 
 def _copy(src, dst):
@@ -304,42 +391,48 @@ def _copy(src, dst):
 
 
 def publish(src, dst, seat):
-    """Copy an attempt into the canonical post: JSON, post, then meta last."""
-    dst.mkdir(parents=True, exist_ok=True)
-    if not (_read(src / (seat + ".meta.json")) or {}).get("failed"):
-        if (src / (seat + ".json")).is_file():
-            _copy(src / (seat + ".json"), dst / (seat + ".json"))
-        elif os.path.lexists(str(dst / (seat + ".json"))):
-            os.unlink(str(dst / (seat + ".json")))  # never pair a stale JSON
-        _copy(src / (seat + ".md"), dst / (seat + ".md"))
+    """Copy an attempt into the canonical post, meta first (see module doc)."""
+    status = read(src, seat)[0]
+    _mkdirs(dst)
     _copy(src / (seat + ".meta.json"), dst / (seat + ".meta.json"))
+    for ext in (".json", ".md"):
+        if status == "answered" and (src / (seat + ext)).is_file():
+            _copy(src / (seat + ext), dst / (seat + ext))
+        elif os.path.lexists(str(dst / (seat + ext))):
+            os.unlink(str(dst / (seat + ext)))  # never pair a stale file
 
 
-def settle(board, seat, stage, recs=None):
-    """Make the canonical post the best complete attempt at stage: answered
-    over failed, with JSON over without, then the later slot. A prior post
-    that ranks higher stays, so a worse rerun loses no findings. Returns the
-    slot now canonical, or None."""
+def settle(board, seat, stage, complete, recs=None):
+    """Publish the best attempt at stage and return the canonical rank. A
+    complete canonical post (complete(stage, seat, folder)) is final; else
+    complete beats incomplete, answered failed, JSON none, then the earliest,
+    so no rerun displaces evidence: it can only fill a gap."""
     recs = records(board, seat) if recs is None else recs
+
+    def done(folder):
+        return complete(stage, seat, folder)
+    canon = stage_dir(board, stage)
+    current = _rank(canon, seat, done)
+    if current and current[0]:
+        return current
     best = None
     for rec in recs:
         folder = attempt_dir(board, seat, rec["slot"])
         bound = (_read(folder / (seat + ".meta.json")) or {}).get("reservation")
-        if rec["stage"] != stage or not isinstance(bound, dict) or \
-                bound.get("token") != rec["token"]:
+        if rec["stage"] != stage or rec["void"] or not isinstance(bound, dict) \
+                or bound.get("token") != rec["token"]:
             continue
-        rank = _rank(folder, seat)
-        if rank and rank[2] == rec["slot"] and (best is None or rank > best[0]):
+        rank = _rank(folder, seat, done)
+        if rank and slot_of(rank) == rec["slot"] and (
+                best is None or rank > best[0]):
             best = (rank, folder)
-    canon = stage_dir(board, stage)
-    current = _rank(canon, seat)
     if best and (current is None or best[0] > current):
         publish(best[1], canon, seat)
-        return best[0][2]
-    return current[2] if current and current[2] >= 0 else None
+        return best[0]
+    return current
 
 
-def settle_board(board, seats):
+def settle_board(board, seats, complete):
     """Finish any interrupted publication; malformed ledgers are left for the
     next launch to refuse."""
     for seat in seats:
@@ -347,5 +440,5 @@ def settle_board(board, seats):
             recs = records(board, seat)
         except Refused:
             continue
-        for stage in sorted({r["stage"] for r in recs}):
-            settle(board, seat, stage, recs)
+        for stage in sorted({r["stage"] for r in recs if not r["void"]}):
+            settle(board, seat, stage, complete, recs)
