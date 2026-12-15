@@ -952,6 +952,10 @@ def round0_report(board, meta):
             for s in meta.get("seats") or []]
 
 
+def evidence_gaps(board, meta, upto):
+    return audit.evidence_gaps(board, meta, upto, round0_report)
+
+
 def print_round0_digest(board, meta):
     rows, prov = round0_report(board, meta), provenance(board, meta["audit"])
     print("# Round 0 phase-audit digest (moderator only: real names)\n")
