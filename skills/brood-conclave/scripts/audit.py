@@ -15,6 +15,8 @@ import subprocess
 import unicodedata
 from pathlib import Path
 
+import attempts
+
 SCHEMA_VERSION = 1
 MIN_SEATS = 4
 STATUSES = ("incomplete", "critical_bugs_found", "unresolved_dispute", "clean")
@@ -550,6 +552,8 @@ def _post_status(folder, seat, key):
         return "missing", meta
     if meta.get("failed"):
         return "failed", meta
+    if not attempts.intact(folder, seat, meta):
+        return "missing", meta  # torn publication: never a stale success
     if not isinstance(data, dict) or not isinstance(data.get(key), list):
         return "unparsed", meta
     return "answered", data
@@ -620,6 +624,26 @@ def round0_report(board, meta):
     index = _index(board)
     return [seat_round0(board, seat, index, meta["audit"]["read_challenge"])
             for seat in meta.get("seats") or []]
+
+
+REQUIRED_ROUND0 = ("round 0 post is", "failed the read challenge",
+                   "inspected_scope", "uninspected_note")
+
+
+def evidence_gaps(board, meta, upto, report=None):
+    """Required evidence missing from rounds 0..upto, so nothing later may
+    launch. A parsed round-0 post still misses it when it fails the read
+    challenge or the scope; a later round needs every seat's positions."""
+    gaps = ["%s: %s" % (row["seat"], e) for row in
+            (report or round0_report)(board, meta) for e in row["errors"]
+            if e.startswith(REQUIRED_ROUND0)]
+    for k in range(1, upto + 1):
+        for seat in meta.get("seats") or []:
+            status = _post_status(Path(board) / ("r%d" % k), seat,
+                                  "positions")[0]
+            if status != "answered":
+                gaps.append("%s: round %d post is %s" % (seat, k, status))
+    return gaps
 
 
 def all_findings(board, meta, rows, rounds):

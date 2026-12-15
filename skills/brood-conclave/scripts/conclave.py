@@ -49,6 +49,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import attempts
 import audit
 import phase_audit
 
@@ -1071,46 +1072,64 @@ def doctor_failures():
 
 
 def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
-             prefer=None, lor_only=False, board_dir=None, attachments=None):
-    """Try the seat's routes in order until one answers; write post + meta."""
+             prefer=None, lor_only=False, board_dir=None, attachments=None,
+             launch=None):
+    """Launch the seat once, on its first route, inside a reservation.
+
+    Nothing falls through to another route or retries: a failed or refused
+    answer is the attempt's result. The reservation is spent before the
+    harness starts; the attempt's outputs stay in its own ledger directory
+    and become the canonical post only if they rank above the one there.
+    """
     ordered = select_routes(seat, effort, prefer=prefer, lor_only=lor_only)
-    failed = doctor_failures()
-    attempts = []
-    for route in ordered:
-        work = out_dir / "work" / seat_key
+    if not ordered:
+        return {"seat": seat_key, "failed": True, "attempts": [],
+                "error": "no route (nothing launched)"}
+    route = ordered[0]
+    board = Path(launch["board"])
+    try:
+        rec = attempts.reserve(board, seat_key, launch["stage"],
+                               launch["explicit"])
+    except attempts.Refused as exc:
+        return {"seat": seat_key, "failed": True, "attempts": [],
+                "error": "refused: %s" % exc}
+    folder = attempts.attempt_dir(board, seat_key, rec["slot"])
+    folder.mkdir(parents=True)
+    (folder / "packet.md").write_text(packet)
+    work = folder / "work"
+    try:
         ok, text, detail, seconds = run_route(
             route, packet, images, work, timeout,
-            out_dir / "logs" / ("%s.%s.log" % (seat_key, route["harness"])),
+            folder / ("%s.log" % route["harness"]),
             board_dir=board_dir, attachments=attachments)
-        attempts.append({"harness": route["harness"], "model": route["model"],
-                         "effort": route["effort"], "ok": ok,
-                         "seconds": seconds, "detail": detail,
-                         "doctor_failed": route_key(route) in failed})
-        if ok:
-            (out_dir / (seat_key + ".md")).write_text(text)
-            parsed = extract_json(text)
-            if parsed is not None:
-                write_json(out_dir / (seat_key + ".json"), parsed)
-            meta = {"seat": seat_key, "model": seat["model"],
-                    "name": seat.get("name"), "harness": route["harness"],
-                    "route_model": route["model"], "effort": route["effort"],
-                    "seconds": seconds, "urls": len(set(URL.findall(text))),
-                    "json_ok": parsed is not None,
-                    "images_passed": bool(images) and
-                    route["harness"] != "agy",
-                    "attempts": attempts, "finished": utc_now()}
-            if route["harness"] == "lor":
-                sess = read_json(work / "session.json") or {}
-                if sess.get("session_id"):
-                    meta["lor_session_id"] = sess["session_id"]
-                if "cost_usd" in sess:
-                    meta["cost_usd"] = sess["cost_usd"]
-            write_json(out_dir / (seat_key + ".meta.json"), meta)
-            return meta
-    meta = {"seat": seat_key, "model": seat["model"], "failed": True,
-            "attempts": attempts, "finished": utc_now()}
-    write_json(out_dir / (seat_key + ".meta.json"), meta)
-    return meta
+    except Exception as exc:  # spent: record it and keep the other seats
+        ok, text, detail, seconds = False, "", "error: %r" % exc, 0
+    attempt = {"harness": route["harness"], "model": route["model"],
+               "effort": route["effort"], "ok": ok, "seconds": seconds,
+               "detail": detail, "slot": rec["slot"], "kind": rec["kind"],
+               "doctor_failed": route_key(route) in doctor_failures()}
+    if ok:
+        parsed = extract_json(text)
+        meta = {"seat": seat_key, "model": seat["model"],
+                "name": seat.get("name"), "harness": route["harness"],
+                "route_model": route["model"], "effort": route["effort"],
+                "seconds": seconds, "urls": len(set(URL.findall(text))),
+                "json_ok": parsed is not None,
+                "images_passed": bool(images) and route["harness"] != "agy",
+                "attempts": [attempt], "finished": utc_now()}
+        if route["harness"] == "lor":
+            sess = read_json(work / "session.json") or {}
+            if sess.get("session_id"):
+                meta["lor_session_id"] = sess["session_id"]
+            if "cost_usd" in sess:
+                meta["cost_usd"] = sess["cost_usd"]
+        meta = attempts.record_attempt(board, rec, meta, text, parsed)
+    else:
+        meta = attempts.record_attempt(board, rec, {
+            "seat": seat_key, "model": seat["model"], "failed": True,
+            "attempts": [attempt], "finished": utc_now()})
+    canonical = attempts.settle(board, seat_key, launch["stage"])
+    return dict(meta, published=canonical == rec["slot"])
 
 
 # ------------------------------------------------------------- posts parsing
@@ -1174,6 +1193,13 @@ def load_board(board):
     roster = read_json(board / "roster.json")
     if not meta or not roster:
         die("%s is not a conclave board (run new first)" % board)
+    try:  # finish a publication an interrupted command left behind
+        attempts.settle_board(board, [s for s in meta.get("seats") or []
+                                      if isinstance(s, str) and
+                                      attempts.SEAT_NAME.match(s)])
+    except OSError as exc:
+        print("conclave: warning: cannot settle %s: %s" % (board, exc),
+              file=sys.stderr)
     return board, meta, roster
 
 
@@ -1182,12 +1208,16 @@ def round_dir(board, k):
 
 
 def read_post(board, k, seat):
-    path = round_dir(board, k) / (seat + ".md")
-    if not path.exists():
+    """A seat's answered post, or None. A failed meta never exposes an older
+    post's text, and a torn publication is no post at all."""
+    folder = round_dir(board, k)
+    meta = read_json(folder / (seat + ".meta.json"))
+    if not (folder / (seat + ".md")).exists() or (
+            isinstance(meta, dict) and meta.get("failed")) or \
+            not attempts.intact(folder, seat, meta):
         return None
-    return {"text": path.read_text(),
-            "data": read_json(round_dir(board, k) / (seat + ".json")),
-            "meta": read_json(round_dir(board, k) / (seat + ".meta.json"))}
+    return {"text": (folder / (seat + ".md")).read_text(),
+            "data": read_json(folder / (seat + ".json")), "meta": meta}
 
 
 def latest_round(board):
@@ -1290,6 +1320,10 @@ def seat_line(meta):
                           for a in meta.get("attempts", [])) or \
             meta.get("error", "")
         return "%-10s FAILED  %s" % (meta["seat"], tried)
+    if meta.get("published") is False:
+        return "%-10s ok but NOT PUBLISHED: the post already on the board " \
+            "ranks higher (it has a JSON block or is newer); both are kept" \
+            % meta["seat"]
     fallback = [a for a in meta["attempts"] if not a["ok"]]
     note = ""
     if fallback:
@@ -1300,6 +1334,124 @@ def seat_line(meta):
     return "%-10s ok  %s %s@%s  %ss  %d urls%s%s" % (
         meta["seat"], meta["harness"], meta["route_model"], meta["effort"],
         meta["seconds"], meta["urls"], note, warn)
+
+
+# ------------------------------------------------------------ launch policy
+
+HARNESSES = ("codex", "agy", "claude", "pi", "opencode", "opencode-direct",
+             "lor")
+
+
+def refuse(message):
+    """A launch the board's policy or ledger forbids: exit 5, nothing run."""
+    die(message, 5)
+
+
+def board_seats(meta):
+    seats = meta.get("seats")
+    try:
+        return attempts.check_seats(seats if isinstance(seats, list)
+                                    else [seats])
+    except attempts.Refused as exc:
+        refuse("board.json seats: %s" % exc)
+
+
+def chosen_seats(arg, seats):
+    """(seats to run, seats named explicitly); duplicates are refused."""
+    if not arg:
+        return list(seats), set()
+    try:
+        names = attempts.check_seats(arg.split(","), set(seats))
+    except attempts.Refused as exc:
+        refuse("--seats: %s" % exc)
+    return names, set(names)
+
+
+def route_prefs(items, seats):
+    prefer = {}
+    for item in items or []:
+        seat, sep, harness = item.partition("=")
+        if not sep or harness not in HARNESSES:
+            refuse("--route %r: expected SEAT=HARNESS, HARNESS one of %s"
+                   % (item, ", ".join(HARNESSES)))
+        try:
+            attempts.check_seats([seat], set(seats))
+        except attempts.Refused as exc:
+            refuse("--route: %s" % exc)
+        if seat in prefer:
+            refuse("--route names seat %s twice" % seat)
+        prefer[seat] = harness
+    return prefer
+
+
+def check_stage(board, meta, kind, n, module):
+    """The stage name if board state and policy allow it; else refuse.
+
+    Rounds run 0..max_rounds in order, ratification passes 1..2 in order, and
+    an audit board launches nothing past a round whose required evidence is
+    missing: a post whose JSON parsed but missed the read challenge or the
+    scope is missing evidence too. Launches, not posts, prove a stage ran."""
+    seats = meta["seats"]
+    if kind == "round":
+        limit = meta.get("max_rounds", 3)
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            refuse("board.json max_rounds %r is not an integer" % (limit,))
+        if not 0 <= n <= limit:
+            refuse("round %d is outside this board's rounds 0..%d" % (n, limit))
+        if n and not attempts.launched(board, seats, "round:%d" % (n - 1)):
+            refuse("round %d cannot start: round %d was never launched"
+                   % (n, n - 1))
+        upto = n - 1
+    else:
+        if not 1 <= n <= attempts.MAX_RATIFY_PASSES:
+            refuse("ratification pass %d is outside passes 1..%d"
+                   % (n, attempts.MAX_RATIFY_PASSES))
+        if n > 1 and not attempts.launched(board, seats, "ratify:%d" % (n - 1)):
+            refuse("ratification pass %d cannot start: pass %d was never "
+                   "launched" % (n, n - 1))
+        upto = latest_round(board) or 0
+    if module.is_audit(meta) and upto >= 0:
+        gaps = module.evidence_gaps(board, meta, upto)
+        if gaps:
+            refuse("required audit evidence is missing, so %s %d cannot "
+                   "launch:\n  %s" % (kind, n, "\n  ".join(gaps)))
+    return "%s:%d" % (kind, n)
+
+
+def preflight(board, roster, launching, stage, explicit, prefer, effort,
+              lor_only):
+    """Refuse the whole command, before anything is written or launched,
+    when any seat's launch would be refused."""
+    problems = []
+    for seat in launching:
+        try:
+            attempts.plan(board, seat, stage, seat in explicit)
+        except attempts.Refused as exc:
+            problems.append(str(exc))
+        if prefer.get(seat):
+            routes = select_routes(roster["seats"][seat], effort,
+                                   prefer[seat], lor_only=lor_only)
+            if not routes or routes[0]["harness"] != prefer[seat]:
+                problems.append("seat %s has no %s route on this board"
+                                % (seat, prefer[seat]))
+    if problems:
+        refuse("nothing launched:\n  " + "\n  ".join(problems))
+
+
+def report_failures(results, board, command):
+    failed = sorted(s for s, m in results.items() if m.get("failed"))
+    kept = sorted(s for s, m in results.items() if not m.get("failed") and
+                  m.get("published") is False)
+    if kept:
+        print("NOT PUBLISHED: %s (the earlier post stays canonical; this "
+              "attempt is kept under launches/)" % ", ".join(kept))
+    if failed:
+        print("FAILED seats: %s (a rerun spends each seat's one extra launch "
+              "on this board: %s --seats %s)" % (
+                  ", ".join(failed), command % shlex.quote(str(board)),
+                  ",".join(failed)))
+    if failed or kept:
+        sys.exit(1)
 
 
 # ------------------------------------------------------------------ commands
@@ -1432,7 +1584,10 @@ def cmd_new(args):
             entry["skipped"] = list(entry.get("skipped") or []) + blind
         board_seats[k] = entry
     if args.seats:
-        seats = args.seats.split(",")
+        try:
+            seats = attempts.check_seats(args.seats.split(","))
+        except attempts.Refused as exc:
+            die("--seats: %s" % exc)
     elif lor_mode:
         seats = [k for k, s in board_seats.items()
                  if any(r["harness"] == "lor" for r in s.get("routes", []))]
@@ -1485,22 +1640,36 @@ def cmd_round(args):
     k = args.round
     out_dir = round_dir(board, k)
     brief = (board / "brief.md").read_text()
-    seats = meta["seats"]
-    chosen = args.seats.split(",") if args.seats else seats
-    prefer = dict(item.split("=", 1) for item in args.route or [])
+    seats = board_seats(meta)
+    chosen, explicit = chosen_seats(args.seats, seats)
+    prefer = route_prefs(args.route, seats)
     audit = audit_for(meta)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
+    stage = check_stage(board, meta, "round", k, audit)
+    if k:
+        cruxes = read_json(board / ("r%d-cruxes.json" % k))
+        if not cruxes or not cruxes.get("cruxes"):
+            die("write %s first (see SKILL.md, step 5)" %
+                (board / ("r%d-cruxes.json" % k)))
+    effort = args.effort or meta["effort"]
+    launching = []
+    for seat in chosen:
+        if read_post(board, k, seat) and not args.force:
+            print("  %-10s already posted in round %d (use --force to rerun)"
+                  % (seat, k))
+        else:
+            launching.append(seat)
+    if not args.dry_run:
+        preflight(board, roster, launching, stage, explicit, prefer, effort,
+                  lor_mode)
+    chosen = launching
     extra = audit.packet_values(board, meta) if audit_mode else {}
     if k == 0:
         packets = {s: render(audit_mode + "round0.md" if audit_mode else
                              "round0.md",
                              n=str(len(seats)), brief=brief, **extra)
                    for s in chosen}
-    else:
-        cruxes = read_json(board / ("r%d-cruxes.json" % k))
-        if not cruxes or not cruxes.get("cruxes"):
-            die("write %s first (see SKILL.md, step 5)" %
-                (board / ("r%d-cruxes.json" % k)))
+    elif chosen:
         posts = {s: read_post(board, k - 1, s) for s in seats}
         missing = [s for s, p in posts.items() if p is None]
         if missing:
@@ -1520,16 +1689,11 @@ def cmd_round(args):
         attachments += audit.seat_attachments(board)
     jobs = []
     for seat in chosen:
-        if (out_dir / (seat + ".md")).exists() and not args.force:
-            print("  %-10s already posted in round %d (use --force to rerun)"
-                  % (seat, k))
-            continue
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
         (out_dir / "packets" / (seat + ".md")).write_text(packets[seat])
         if args.dry_run:
-            routes = select_routes(
-                roster["seats"][seat], args.effort or meta["effort"],
-                prefer.get(seat), lor_only=lor_mode)
+            routes = select_routes(roster["seats"][seat], effort,
+                                   prefer.get(seat), lor_only=lor_mode)
             if not routes:
                 print("  %-10s NO ROUTE" % seat)
                 continue
@@ -1549,9 +1713,11 @@ def cmd_round(args):
             continue
         jobs.append((seat, lambda seat=seat: run_seat(
             seat, roster["seats"][seat], packets[seat], images,
-            out_dir, args.timeout * 60, args.effort or meta["effort"],
+            out_dir, args.timeout * 60, effort,
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
-            attachments=attachments)))
+            attachments=attachments, launch={
+                "board": board, "stage": stage,
+                "explicit": seat in explicit})))
     if args.dry_run or not jobs:
         return
     phase = "round %d" % k
@@ -1560,12 +1726,7 @@ def cmd_round(args):
     results = run_all(jobs, "round %d" % k)
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
-    failed = [s for s, m in results.items() if m.get("failed")]
-    if failed:
-        print("FAILED seats: %s (rerun: conclave.py round %s %d --seats %s)"
-              % (", ".join(failed), shlex.quote(str(board)), k,
-                 ",".join(failed)))
-        sys.exit(1)
+    report_failures(results, board, "conclave.py round %%s %d" % k)
     print("next: conclave.py digest %s %d" % (shlex.quote(str(board)), k))
 
 
@@ -1737,15 +1898,20 @@ def cmd_ratify(args):
     statement = board / "statement.md"
     if not statement.exists():
         die("write %s first" % statement)
+    seats = board_seats(meta)
+    chosen, explicit = chosen_seats(args.seats, seats)
+    prefer = route_prefs(args.route, seats)
     votes = board / "votes"
     passes = [int(p.name[1:]) for p in votes.glob("p*")
               if p.name[1:].isdigit()] if votes.exists() else []
     n = args.pass_number or (max(passes) + 1 if passes else 1)
     out_dir = votes / ("p%d" % n)
     last = latest_round(board)
-    chosen = args.seats.split(",") if args.seats else meta["seats"]
-    prefer = dict(item.split("=", 1) for item in args.route or [])
     audit = audit_for(meta)
+    stage = check_stage(board, meta, "ratify", n, audit)
+    effort = args.effort or meta["effort"]
+    preflight(board, roster, chosen, stage, explicit, prefer, effort,
+              lor_mode)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
     extra = {"dispositions": audit_call(audit.dispositions_text, board),
              "phase_id": meta["audit"].get("phase_id")} \
@@ -1765,15 +1931,22 @@ def cmd_ratify(args):
         (out_dir / "packets" / (seat + ".md")).write_text(packet)
         jobs.append((seat, lambda seat=seat, packet=packet: run_seat(
             seat, roster["seats"][seat], packet, [], out_dir,
-            args.timeout * 60, args.effort or meta["effort"],
+            args.timeout * 60, effort,
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
-            attachments=attachments)))
+            attachments=attachments, launch={
+                "board": board, "stage": stage,
+                "explicit": seat in explicit})))
     phase = "ratification pass %d" % n
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
-    run_all(jobs, "ratification pass %d" % n)
+    results = run_all(jobs, "ratification pass %d" % n)
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " post", code=4)
+    kept = sorted(s for s, m in results.items() if not m.get("failed") and
+                  m.get("published") is False)
+    if kept:
+        print("NOT PUBLISHED: %s (the earlier vote stays canonical)"
+              % ", ".join(kept))
     args.pass_number = n
     cmd_tally(args)
 
@@ -1795,6 +1968,8 @@ def cmd_tally(args):
         if not isinstance(data, dict):
             data = {}
         m = read_json(out_dir / (seat + ".meta.json")) or {}
+        if not isinstance(m, dict) or not attempts.intact(out_dir, seat, m):
+            m = {}  # a torn publication is no vote
         if not m:
             vote = "missing"
         elif m.get("failed"):
