@@ -962,8 +962,12 @@ def round_gaps(board, meta, k, seat, folder=None):
     return audit.round_gaps(board, meta, k, seat, folder, _round0)
 
 
-def evidence_gaps(board, meta, upto):
-    return audit.evidence_gaps(board, meta, upto, _round0)
+def evidence_gaps(board, meta, upto, ratify=False):
+    """As audit.evidence_gaps; ratification also needs no unverifiable item."""
+    return audit.evidence_gaps(board, meta, upto, ratify, _round0) + [
+        "%s: checklist %s is unverifiable" % (r["seat"], item)
+        for r in (round0_report(board, meta) if ratify else [])
+        for item, stance in r["checklist"].items() if stance == "unverifiable"]
 
 
 def print_round0_digest(board, meta):
@@ -1037,7 +1041,7 @@ def compute_verdict(board):
     rows = round0_report(board, meta)
     reasons += ["%s: %s" % (row["seat"], e) for row in rows for e in row["errors"]]
     findings, errors = all_findings(board, meta, rows, rounds)
-    reasons += errors + (["round 0 reported %d findings but no cross-examination ran"
+    reasons += errors + audit.unexamined(board, meta) + (["round 0 reported %d findings but no cross-examination ran"
                           % len(findings)] if findings and not rounds else [])
     reasons += ["%s: round %d post is %s" % (s, rounds[-1], st) for s, st in (
         (s, audit._post_status(board / ("r%d" % rounds[-1]), s, "positions")[0])

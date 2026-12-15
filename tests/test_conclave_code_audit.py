@@ -78,10 +78,8 @@ def post(board, k, seat, data=None, failed=False, sub="r%d"):
 
 
 def forget_round0(board):
-    """Reset round 0 of this synthetic board so the next round launches each
-    seat: the fake posts (an unbound meta counts as a legacy launch), the
-    launch ledger the CLI reserved before calling the fake run_seat, and fake
-    votes (a ratification launch closes round 0)."""
+    """Reset round 0 so the next round launches each seat: fake posts (legacy
+    launches), the ledger and fake votes (which close round 0)."""
     for seat in SEATS:
         for ext in (".md", ".json", ".meta.json"):
             path = Path(board) / "r0" / (seat + ext)
@@ -400,7 +398,7 @@ class Boundaries(Base):
 
 
 def fake_transport(reply):
-    """A fake run_route: each call is one launch, answered by reply(seat, packet)."""
+    """A fake run_route: one launch per call, answered by reply(seat, packet)."""
     calls = []
 
     def fake(route, packet, images, workdir, *args, **kw):
@@ -421,49 +419,50 @@ class Budget(Base):
                 return {"vote": "approve"}
             return self.answer(**({"read_challenge_line": "no"} if seat in wrong else {}))
         calls, fake = fake_transport(reply)
-        (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [
-            {"id": "C1", "statement": "F1 is real", "origin_finding_ids": ["openai:F1"]}]}))
         (self.board / "statement.md").write_text("No defect found.")
+        b = str(self.board)
         with mock.patch.object(C, "run_route", fake):
-            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertIsNone(run(["round", b, "0"])[0])
             self.assertTrue(C.read_post(self.board, 0, "google")["meta"]["json_ok"])
             self.assertEqual(audit.evidence_gaps(self.board, self.meta(), 0),
                              ["google: failed the read challenge"])
-            for argv in (["round", str(self.board), "1"], ["ratify", str(self.board)]):
+            for argv in (["round", b, "1"], ["ratify", b]):
                 self.assertEqual(run(argv)[0], 5, argv)
             wrong.clear()
-            self.assertIsNone(run(["round", str(self.board), "0", "--seats", "google",
-                                   "--force"])[0])
-            self.assertIsNone(run(["ratify", str(self.board)])[0])
-            code = run(["ratify", str(self.board), "--seats", "google", "--pass", "1"])[0]
+            self.assertIsNone(run(["round", b, "0", "--seats", "google", "--force"])[0])
+            self.assertIsNone(run(["ratify", b])[0])
+            code = run(["ratify", b, "--seats", "google", "--pass", "1"])[0]
         self.assertEqual(code, 5)  # google's one extra went to round 0
         self.assertEqual(sorted(calls), sorted(SEATS * 2 + ["google"]))
         self.assertEqual(self.verdict()["status"], "clean")
 
-    def test_complete_findings_are_final_and_a_gap_needs_real_evidence(self):
+    def test_complete_posts_are_final_and_no_finding_vanishes(self):
         self.assertIsNone(self.new()[0])
-        replies = {"openai": self.answer(findings=[finding()]),
-                   "google": self.answer(read_challenge_line="no")}
+        replies = {"google": self.answer(read_challenge_line="no")}
         calls, fake = fake_transport(lambda seat, packet: replies.get(seat, self.answer()))
+        b = str(self.board)
+        held = attempts.reserve(self.board, "openai", "round:0", False)  # in flight
         with mock.patch.object(C, "run_route", fake):
-            self.assertIsNone(run(["round", str(self.board), "0"])[0])
+            self.assertIsNone(run(["round", b, "0", "--seats", ",".join(SEATS)])[0])
             kept = (self.board / "r0" / "openai.json").read_bytes()
-            self.assertEqual(run(["round", str(self.board), "0", "--seats", "openai",
-                                  "--force"])[0], 5)  # complete, so final
-            replies.update(openai=self.answer(), google={})
+            self.assertEqual(run(["round", b, "0", "--seats", "openai", "--force"])[0],
+                             5)  # complete, so final
+            replies.update(openai=self.answer(findings=[finding()]), google={})
             board, meta, roster = C.load_board(self.board)
-            held = attempts.reserve(board, "openai", "round:0", True)  # raced in
             result = C.run_seat("openai", roster["seats"]["openai"], "p", [], None, 60,
                                 "high", launch={"board": board, "stage": "round:0",
                                                 "rec": held, "route": {"harness": "claude",
                                                 "model": "m", "effort": "high"},
                                                 "complete": C.completeness(board, meta)})
-            self.assertFalse(result["published"])
-            code, out = run(["round", str(self.board), "0", "--seats", "google", "--force"])
+            self.assertEqual((result["published"], result["complete"]), (False, True))
+            self.assertFalse(C.report_failures({"openai": result}, board, "%s", end=False))
+            code, out = run(["round", b, "0", "--seats", "google", "--force"])
         self.assertEqual(code, 1, out)
         self.assertIn("NOT PUBLISHED: google", out)
         self.assertEqual((self.board / "r0" / "openai.json").read_bytes(), kept)
-        self.assertIn("openai:F1", "\n".join(self.verdict()["incomplete_reasons"]))
+        self.assertIn("openai: launches/openai/0000 raised finding F1, which the canonical "
+                      "round 0 post omits, so it was never examined",
+                      self.verdict()["incomplete_reasons"])
         self.assertEqual(audit.evidence_gaps(self.board, self.meta(), 0),
                          ["google: failed the read challenge"])
         (self.board / "r1-cruxes.json").write_text(json.dumps({"cruxes": [{"id": "C1"}]}))
