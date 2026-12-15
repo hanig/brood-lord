@@ -116,7 +116,7 @@ class Base(unittest.TestCase):
 
 class Budget(Base):
     def test_distinct_stage_debate_then_one_extra_then_exhaustion(self):
-        b = self.board
+        b = self.new_board("debate", "--max-rounds", "2")
         self.assertIsNone(run("round", b, 0)[0])
         for k in (1, 2):
             (b / ("r%d-cruxes.json" % k)).write_text(json.dumps(CRUX))
@@ -124,6 +124,9 @@ class Budget(Base):
         (b / "statement.md").write_text("A.")
         self.assertIsNone(run("ratify", b)[0])
         self.assertIsNone(run("ratify", b)[0])
+        (b / "r3-cruxes.json").write_text(json.dumps(CRUX))
+        self.assertEqual(run("round", b, 3)[0], 5)  # past max_rounds
+        self.assertEqual(run("ratify", b)[0], 5)  # a third pass
         self.assertEqual(self.launches(), ["claude"] * 10)
         for seat in SEATS:
             recs = A.records(b, seat)
@@ -160,6 +163,7 @@ class Budget(Base):
                       "openai=agy"),
                      ("round", b, 0, "--route", "openai"),
                      ("round", b, 0, "--route", "openai=bogus"),
+                     ("round", b, 0, "--route", "openai=codex"),
                      ("round", b, 0, "--route", "nobody=agy")):
             self.assertEqual(run(*argv)[0], 5, argv)
         self.assertEqual(run("new", self.root / "b2", "--brief", self.root /
