@@ -116,12 +116,36 @@ def ancestor_problem(state, pred, pu, attempt):
     problem = W.validate_pinned_head(U.run, facts, head)
     if problem:
         return f"predecessor {pred!r} judged head: {problem}"
-    if (SS._occupies_live_resources(pu, us) or SPS.retained(us, attempt_dir)
-            or us.get("bind_pending") or us.get("launch_recovery_pending")
-            or us.get("launch_recovery_problem")
-            or us.get("host_judgment")):
+    if _held(pu, us):
         return f"predecessor {pred!r} has live, retained or unresolved resources"
     return None
+
+
+def _held(u, us):
+    return (SS._occupies_live_resources(u, us)
+            or SPS.retained(us, us.get("attempt_dir"))
+            or any(us.get(k) for k in ("bind_pending", "launch_recovery_pending",
+                                        "launch_recovery_problem", "host_judgment")))
+
+
+def _rivals(units, sus, pins, uid, ancestors):
+    """Unresolved recorded descendants of `uid`'s ancestors, through any
+    number of resolved links and historical forks; the writer and its own
+    ancestors are never their own rivals. Cycle-safe."""
+    children = {}
+    for s, p in pins:
+        children.setdefault(p, set()).add(s)
+    todo, seen, out = list(ancestors), {uid, *ancestors}, set()
+    while todo:
+        for s in children.get(todo.pop(), ()):
+            if s not in seen:
+                seen.add(s)
+                todo.append(s)
+                us = sus.get(s)
+                if (not isinstance(us, dict) or us.get("state") not in RESOLVED
+                        or _held(units.get(s) or {}, us)):
+                    out.add(s)
+    return sorted(out)
 
 
 def _recorded_pins(state):
@@ -172,13 +196,13 @@ def launch_problem(units, state, uid):
     if edge is None:
         return None
     recovery = ATTEMPTED if own else UNATTEMPTED
-    # A recorded successor of the same predecessor keeps its place until
-    # its work resolves, whatever the plan now says.
-    rivals = sorted({s for s, p in pins if s != uid and p == edge.get("unit")
-                     and (not isinstance(sus.get(s), dict)
-                          or sus[s].get("state") not in RESOLVED
-                          or SS._occupies_live_resources(units.get(s) or {}, sus[s])
-                          or SPS.retained(sus[s], sus[s].get("attempt_dir")))})
+    # Any recorded descendant of an ancestor keeps its place until its work
+    # resolves, whatever the plan now says.
+    ancestors, e = [], edge
+    while e is not None and e.get("unit") not in (uid, *ancestors):
+        ancestors.append(e.get("unit"))
+        e = _edge(units.get(e.get("unit")))
+    rivals = _rivals(units, sus, pins, uid, ancestors)
     if rivals:
         return (f"{uid!r} cannot continue {edge.get('unit')!r}: recorded "
                 f"successor {', '.join(map(repr, rivals))} is unresolved. "

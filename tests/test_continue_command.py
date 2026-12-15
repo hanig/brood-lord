@@ -880,6 +880,58 @@ class ScopedContinuationTests(unittest.TestCase):
         state["units"]["new"]["attempt_launch_intents"]["n1"]["continues"] = "?"
         self.assertIn("continued by 'new'", SCN.launch_problem(units, state, "old"))
 
+    def test_recorded_descendant_rival_table(self):
+        import swarm_continues as SCN
+        held = {"terminal_decision": {"retains_live_resources": True}}
+        # Recorded writers {unit: (state, pinned units, extra)}, never in the plan.
+        for chain, rec, blocked in [
+                (False, {}, None), (True, {}, None),  # READY_FOR_PR ancestors admit
+                (False, {"b": ("DONE", "old"), "c": ("RUNNING", "b")}, "'c'"),
+                (False, {"b": ("RUNNING", "old"), "c": ("DONE", "b")}, "'b'"),
+                (False, {"b": ("DONE", "old"), "c": ("DONE", "b")}, None),
+                (False, {"b": ("DONE", "old"), "c": ("FAILED", "b"),
+                         "e": ("RUNNING", "c")}, "'e'"),
+                (False, {"b": ("DONE", "old"), "c": ("ABANDONED", "b", held)}, "'c'"),
+                (False, {"b": ("DONE", "old", {"launch_recovery_problem": "x"})}, "'b'"),
+                (False, {"b": ("DONE", "old", {"attempt_provider_stops": {
+                    "b0": {"phase": "retained"}}})}, "'b'"),
+                (False, {"b": ("DONE", "old", "c"), "c": ("DONE", "b")}, None),  # cycle
+                (False, {"p": ("DONE", "q"), "q": ("RUNNING", "p")}, None),  # unrelated
+                (False, {"d": ("ALLOCATED", "old")}, None),  # the writer's own recovery
+                (True, {"x": ("RUNNING", "old")}, "'x'"),  # fork above the parent
+                (True, {"x": ("DONE", "old"), "y": ("RUNNING", "x")}, "'y'"),
+                (True, {"x": ("DONE", "old"), "y": ("DONE", "x")}, None)]:
+            with self.subTest(chain=chain, rec=rec):
+                units = {"old": self.unit, "u": dict(self.unit, id="u", write_scopes=["z"])}
+                state = self.guard()[1]
+                parent = "old"
+                if chain:  # old -> mid (READY_FOR_PR, launched) -> d
+                    parent, units["mid"] = "mid", dict(self.units()["new"], id="mid")
+                    state["units"]["mid"] = dict(
+                        copy.deepcopy(self.us), attempt_dir=str(self.tmp / "m1"),
+                        attempt_produced_heads={"m1": self.head},
+                        attempt_launch_facts={"m1": dict(self.us["attempt_launch_facts"]["a1"],
+                                                         unit_id="mid", attempt_id="m1")},
+                        attempt_launch_intents={"m1": dict(self.intent, unit_id="mid",
+                                                           attempt_id="m1", continues=EDGE)})
+                pin = {"unit": parent, "attempt": "m1" if chain else "a1"}
+                units["d"] = dict(units["old"], id="d", continues=pin)
+                for uid, (st, *pins) in rec.items():
+                    extra = pins.pop() if isinstance(pins[-1], dict) else {}
+                    intents = {f"{uid}{i}": dict(self.intent, unit_id=uid, continues=(
+                        pin if p == parent else {"unit": p, "attempt": "?"}))
+                        for i, p in enumerate(pins)}
+                    state["units"][uid] = dict(state=st, attempt_dir=str(self.tmp / (uid + "0")),
+                                               attempt_launch_intents=intents, **extra)
+                before = copy.deepcopy(state)
+                problem = SCN.launch_problem(units, state, "d")
+                self.assertEqual(state, before)
+                self.assertIsNone(SCN.launch_problem(units, state, "u"))
+                if blocked is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertRegex(problem or "", "recorded successor " + blocked + " is")
+
     def test_no_launch_path_submits_while_guard_refuses(self):
         import swarm_advance as SADV
         import unit as U
