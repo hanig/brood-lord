@@ -1,35 +1,29 @@
 """Execution-class placement for the conclave's `claude` and `codex` CLI calls.
 
-On a constrained host (a Slurm login node, or an interactive `sh_agent`
-agent-host allocation) the heavy Node CLIs must not run locally. When
-`use_slurm_offload()` holds, subscriptions.py hands the exact argv to
-`run_cli_via_slurm()`, which follows brood-review-gate's review_slurm.py
-(reimplemented here: a skill never imports another skill):
+On a constrained host the heavy Node CLIs must not run locally:
+subscriptions.py hands the exact argv to `run_cli_via_slurm()`, which follows
+brood-review-gate's review_slurm.py (reimplemented; a skill never imports
+another skill). Staging is a fresh private 0700 directory under shared state;
+`sbatch --parsable --export=NONE --no-requeue` runs from an environment without
+`LOR_*` or billing variables; the job runs commands under `env -i` with a
+minimal non-secret environment, runs the caller's login preflight (exit status
+included) and visibility check first, and is cancelled with its staging
+removed on every exit path, including SIGTERM (`cancel_active_jobs`). A unique
+job name is registered before sbatch starts, so a job accepted before its ID
+is known is cancelled by name; a `<id>;<cluster>` ID is polled and cancelled on
+that cluster. Queue wait does not count against the call timeout, which runs
+from the job's `cli_started` marker; the preflight is bounded from `started`
+and a job that never starts by BROOD_CONCLAVE_SLURM_QUEUE_SECONDS.
 
-- staging is a fresh private 0700 directory under SHARED state
-  (`$XDG_STATE_HOME` or `~/.local/state`, never /tmp, which is node-local);
-  override with BROOD_CONCLAVE_SLURM_STAGE_DIR;
-- `sbatch --parsable --export=NONE --no-requeue` from an environment without
-  any `LOR_*` or billing variable; the job runs every command under `env -i`
-  with HOME, USER, a sanitized PATH, LANG, LC_ALL, a node-local TMPDIR and the
-  managed non-secret overrides only; staged files hold argv and prompt, never
-  a secret;
-- the job first runs the caller's preflight (the subscription login check and
-  that the working directory and every read path are visible on the compute
-  node); a refusal ends the job before the CLI starts;
-- the job is cancelled and its staging removed on every exit path, including
-  timeout, interruption and SIGTERM (`cancel_active_jobs`).
-
-Placement: off/force/auto from BROOD_CONCLAVE_SLURM. auto offloads when
-sbatch, squeue and scancel are on PATH and this process is outside any Slurm
-job, or inside an agent-host job (`SLURM_JOB_NAME=sh_agent`, or a pty plus
-`LOR_SESSION_ID`). Any other Slurm job (batch work, an interactive compute
-allocation, or a conclave job, marked by its job-name prefix and
-BROOD_CONCLAVE_SLURM_JOB) runs locally and never submits again.
-
-Declared limits: the board, the stage root and the CLIs with their
-subscription logins must be visible from compute nodes; SIGKILL skips
-`scancel`, so `--time` bounds an orphan. Standard library only.
+Placement (BROOD_CONCLAVE_SLURM=off|force|auto): auto offloads on a constrained
+host, i.e. outside any Slurm job with any of sbatch, squeue or scancel on PATH
+(a login node), or inside an agent-host job (`SLURM_JOB_NAME=sh_agent`, or a
+pty plus `LOR_SESSION_ID`). A constrained host missing a tool reports offload
+unavailable and never runs the CLI locally. Other Slurm jobs, including a
+conclave job (job-name prefix, BROOD_CONCLAVE_SLURM_JOB), run locally and never
+submit again. Declared limits: the board, the stage root and the CLIs with
+their logins must be visible from compute nodes; SIGKILL skips `scancel`, so
+`--time` bounds an orphan. Standard library only.
 """
 
 import math
@@ -61,10 +55,12 @@ SQUEUE_SECONDS = 10.0
 GRACE_SECONDS = 15.0
 COMMAND_TIMEOUT = 30.0
 PROBE_SECONDS = 5.0
+PREFLIGHT_SECONDS = 60.0
+QUEUE_FACTOR, QUEUE_FLOOR = 3, 600.0  # default queue-wait cap: max(3 x timeout, 10 min)
 TIME_MARGIN_MINUTES = 5
-_JOB_ID = re.compile(r"^([0-9]+)(?:;[A-Za-z0-9_.-]+)?$")
+_JOB_ID = re.compile(r"^([0-9]+)(?:;([A-Za-z0-9_.-]+))?$")
 _QOS = re.compile(r"(?:^|\s)QoS=(\S+)")
-_ACTIVE, _STAGES = {}, set()
+_ACTIVE, _STAGES = {}, set()  # stage -> job record (registered before sbatch); stages
 _LOCK = threading.RLock()  # reentrant: the SIGTERM handler may interrupt a holder
 
 
@@ -119,16 +115,18 @@ def is_agent_host_job(environ=None):
 
 
 def use_slurm_offload(environ=None):
-    """Whether claude/codex calls run as Slurm jobs. A conclave job never submits."""
+    """Whether claude/codex calls run as Slurm jobs. A conclave job never submits.
+    True on a constrained host even when a tool is missing: run_cli_via_slurm
+    then reports offload unavailable instead of the CLI running here."""
     env = _env(environ)
     if own_job(env) or mode(env) == "off":
         return False
-    if mode(env) == "force":
+    if mode(env) == "force" or is_agent_host_job(env):
         return True
-    if in_slurm_job(env) and not is_agent_host_job(env):
+    if in_slurm_job(env):
         return False
     found = tools(env)
-    return all(found[name] for name in TOOLS)
+    return any(found[name] for name in TOOLS)
 
 
 def tools_problem(environ=None):
@@ -217,6 +215,7 @@ def batch_script(cmd, stage, runtime, cwd, preflight=None, visible=None):
         "trap 'rm -rf \"$tmp\"' EXIT",
         "trap 'exit 143' TERM INT HUP",
         'run() { env -i %s %s=1 TMPDIR="$tmp" "$@"; }' % (words, MARKER_ENV),
+        ': > "$stage/started"',
     ]
     if visible:
         lines += [
@@ -233,13 +232,15 @@ def batch_script(cmd, stage, runtime, cwd, preflight=None, visible=None):
         lines += [
             'run %s < /dev/null > "$stage/preflight.txt" 2> "$stage/preflight.err"'
             % " ".join(q(str(a)) for a in pre_argv),
-            "if ! ( %s ); then" % gate,
+            'pre_rc=$?; printf \'%s\\n\' "$pre_rc" > "$stage/preflight.rc"',
+            'if [ "$pre_rc" -ne 0 ] || ! ( %s ); then' % gate,
             '  echo "brood-conclave: compute-node preflight refused the subscription '
             'login; CLI not started" > "$stage/stderr.txt"',
             '  : > "$stage/stdout.txt"; finish %d; exit %d'
             % (PREFLIGHT_REFUSED_RC, PREFLIGHT_REFUSED_RC),
             "fi"]
-    lines += ['run %s < "$stage/stdin.txt" > "$stage/stdout.txt" 2> "$stage/stderr.txt"'
+    lines += [': > "$stage/cli_started"',
+              'run %s < "$stage/stdin.txt" > "$stage/stdout.txt" 2> "$stage/stderr.txt"'
               % " ".join(q(str(a)) for a in cmd), 'finish "$?"', ""]
     return "\n".join(lines)
 
@@ -285,12 +286,34 @@ def auto_batch_partition(found, env, cwd, run_env):
                                     for qos in _QOS.findall(out)) else None
 
 
-def sbatch_argv(sbatch, name, stage, seconds, environ=None, partition=None):
-    env = _env(environ)
+def extra_clusters(environ=None):
+    """The --clusters/-M value in BROOD_CONCLAVE_SLURM_EXTRA_ARGS, else None."""
+    try:
+        words = shlex.split(setting(_env(environ), "EXTRA_ARGS", ""))
+    except ValueError:
+        return None
+    for i, word in enumerate(words):
+        if word.startswith("--clusters="):
+            return word.split("=", 1)[1] or None
+        if word in ("-M", "--clusters"):
+            return words[i + 1] if i + 1 < len(words) else None
+        if word.startswith("-M"):
+            return word[2:]
+    return None
+
+
+def job_name(name):
+    """A unique job name: cancellable before sbatch prints the job ID."""
     name = re.sub(r"[^A-Za-z0-9._-]", "-", str(name or "call"))[:40] or "call"
-    minutes = int(math.ceil(float(seconds) / 60.0)) + TIME_MARGIN_MINUTES
+    return "%s%s-%s" % (JOB_PREFIX, name, secrets.token_hex(6))
+
+
+def sbatch_argv(sbatch, name, stage, seconds, environ=None, partition=None):
+    """name is the full job name from job_name()."""
+    env = _env(environ)
+    minutes = int(math.ceil((float(seconds) + PREFLIGHT_SECONDS) / 60.0)) + TIME_MARGIN_MINUTES
     argv = [sbatch, "--parsable", "--export=NONE", "--no-requeue",
-            "--job-name=%s%s" % (JOB_PREFIX, name),
+            "--job-name=%s" % name,
             "--cpus-per-task=%s" % setting(env, "CPUS", DEFAULTS["CPUS"]),
             "--mem=%s" % setting(env, "MEM", DEFAULTS["MEM"]),
             "--time=%s" % setting(env, "TIME", str(minutes)),
@@ -314,9 +337,14 @@ def _call(argv, env, cwd, seconds=COMMAND_TIMEOUT):
 
 
 def parse_job_id(stdout):
+    """(job_id, cluster or None) from `sbatch --parsable`; (None, None) if unreadable."""
     first = (stdout or "").strip().splitlines()[:1]
     match = _JOB_ID.match(first[0].strip()) if first else None
-    return match.group(1) if match else None
+    return (match.group(1), match.group(2)) if match else (None, None)
+
+
+def _on(cluster):
+    return ["--clusters=%s" % cluster] if cluster else []
 
 
 def _read(path):
@@ -326,17 +354,19 @@ def _read(path):
         return None
 
 
-def _job_gone(found, job_id, env, cwd):
+def _job_gone(found, job_id, cluster, env, cwd):
     """Only an answered query reads as gone; a failed squeue never ends a call."""
-    rc, out, err = _call([found["squeue"], "-h", "-j", job_id, "-o", "%T"], env, cwd)
+    rc, out, err = _call([found["squeue"]] + _on(cluster) + ["-h", "-j", job_id, "-o", "%T"],
+                         env, cwd)
     return (rc == 0 and not out.strip()) or (
         rc is not None and rc != 0 and "invalid job id" in err.lower())
 
 
-def _sacct_state(found, job_id, env, cwd):
+def _sacct_state(found, job_id, cluster, env, cwd):
     if not found.get("sacct"):
         return "unknown"
-    _, out, _ = _call([found["sacct"], "-n", "-X", "-P", "-j", job_id, "-o", "State"], env, cwd)
+    _, out, _ = _call([found["sacct"]] + _on(cluster) + ["-n", "-X", "-P", "-j", job_id,
+                                                         "-o", "State"], env, cwd)
     return out.strip().splitlines()[0].strip() if out.strip() else "unknown"
 
 
@@ -357,21 +387,31 @@ def _release(stage):
             _STAGES.discard(stage)
 
 
-def _cancel(found, job_id, env, cwd):
-    _call([found["scancel"], job_id], env, cwd, seconds=10.0)
+def _cancel(job, cwd):
+    """scancel by job ID, or by the unique job name while the ID is unknown;
+    a still-running sbatch is killed first so it cannot submit afterwards."""
+    proc = job.get("proc")
+    if job.get("job_id") is None and proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    target = [job["job_id"]] if job.get("job_id") else ["--name=%s" % job["name"]]
+    _call([job["found"]["scancel"]] + _on(job.get("cluster")) + target, job["env"], cwd,
+          seconds=10.0)
 
 
 def cancel_active_jobs():
-    """scancel every unfinished job and remove every tracked staging directory,
-    including one whose sbatch has not returned. Idempotent; never raises."""
+    """scancel every registered job (by name if sbatch has not printed its ID)
+    and remove every tracked staging directory. Idempotent; never raises."""
     with _LOCK:
         active, stages = list(_ACTIVE.items()), set(_STAGES)
         _ACTIVE.clear()
         _STAGES.clear()
-    for job_id, (found, env, stage) in active:
+    for stage, job in active:
         stages.add(stage)
         try:
-            _cancel(found, job_id, env, str(stage.parent))
+            _cancel(job, str(stage.parent))
         except Exception:
             pass
     for stage in stages:
@@ -392,8 +432,9 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
         return None, None, None, problem, None
     found = tools(env)
     sub_env = submission_env(strip_key, env)
-    end = time.monotonic() + float(seconds)
-    stage = job_id = None
+    seconds = float(seconds)
+    queue = float(setting(env, "QUEUE_SECONDS", max(QUEUE_FACTOR * seconds, QUEUE_FLOOR)))
+    stage = job = None
     try:
         try:
             stage = _private_dir(stage_root(env))
@@ -409,36 +450,51 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
                 type(exc).__name__, exc), None
         partition = None if explicit_partition(env) else auto_batch_partition(
             found, env, str(stage), sub_env)
-        rc, out, err = _call(sbatch_argv(found["sbatch"], name, stage, seconds, env, partition),
-                             sub_env, str(stage),
-                             min(COMMAND_TIMEOUT, max(1.0, end - time.monotonic())))
-        job_id = parse_job_id(out) if rc == 0 else None
+        name = job_name(name)
+        job = {"found": found, "env": sub_env, "name": name, "job_id": None,
+               "cluster": extra_clusters(env), "proc": None}
+        with _LOCK:  # registered before sbatch starts, so SIGTERM can cancel by name
+            if stage not in _STAGES:
+                job = None
+                return None, None, None, "slurm call cancelled: shutdown before submission", None
+            _ACTIVE[stage] = job
+        rc, out, err = _submit(job, sbatch_argv(found["sbatch"], name, stage, seconds, env,
+                                                partition), str(stage))
+        job_id, cluster = parse_job_id(out) if rc == 0 else (None, None)
+        with _LOCK:
+            shutting_down = _ACTIVE.get(stage) is not job
+            if job_id:
+                job.update(job_id=job_id, cluster=cluster or job["cluster"])
         if not job_id:
             return None, None, None, "sbatch submission failed: %s" % (
                 (err or out or "exit %s" % rc).strip()[:300]), None
-        with _LOCK:
-            shutting_down = stage not in _STAGES
-            if not shutting_down:
-                _ACTIVE[job_id] = (found, sub_env, stage)
         if shutting_down:
             return None, None, None, "slurm job %s cancelled: shutdown during submission" \
                 % job_id, job_id
-        next_squeue, gone_at = 0.0, None
+        cluster = job["cluster"]
+        next_squeue, gone_at, started, cli_at = 0.0, None, None, None
+        limit, why = time.monotonic() + queue, "did not start within %.1fs" % queue
         while True:
             raw = _read(stage / "rc.txt")
             if raw is not None:
                 break
             now = time.monotonic()
-            if now >= end:
-                return None, None, None, "slurm job %s timed out after %.1fs" % (
-                    job_id, float(seconds)), job_id
+            if started is None and os.path.exists(str(stage / "started")):
+                started = now
+                limit, why = now + PREFLIGHT_SECONDS, "preflight exceeded %.1fs" \
+                    % PREFLIGHT_SECONDS
+            if cli_at is None and os.path.exists(str(stage / "cli_started")):
+                cli_at = now
+                limit, why = now + seconds, "timed out after %.1fs" % seconds
+            if now >= limit:
+                return None, None, None, "slurm job %s %s" % (job_id, why), job_id
             if gone_at is None and now >= next_squeue:
                 next_squeue = now + SQUEUE_SECONDS
-                if _job_gone(found, job_id, sub_env, str(stage)):
+                if _job_gone(found, job_id, cluster, sub_env, str(stage)):
                     gone_at = now
             if gone_at is not None and now - gone_at >= GRACE_SECONDS:
                 return None, None, None, "slurm job %s ended (%s) without writing rc.txt" % (
-                    job_id, _sacct_state(found, job_id, sub_env, str(stage))), job_id
+                    job_id, _sacct_state(found, job_id, cluster, sub_env, str(stage))), job_id
             time.sleep(POLL_SECONDS)
         try:
             cli_rc = int(raw.strip())
@@ -448,15 +504,42 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
         if cli_rc in (UNSEEN_RC, PREFLIGHT_REFUSED_RC) and stderr.startswith("brood-conclave:"):
             return None, None, None, "slurm job %s: %s" % (job_id, stderr.strip()[:300]), job_id
         if preflight is not None and preflight_check is not None:
-            why = preflight_check(_read(stage / "preflight.txt") or "",
-                                  _read(stage / "preflight.err") or "")
+            try:
+                pre_rc = int((_read(stage / "preflight.rc") or "").strip())
+            except ValueError:
+                pre_rc = None
+            why = "login check exit status missing" if pre_rc is None else preflight_check(
+                _read(stage / "preflight.txt") or "", _read(stage / "preflight.err") or "",
+                pre_rc)
             if why:
                 return None, None, None, "slurm job %s: %s" % (job_id, why), job_id
         return cli_rc, stdout, stderr, None, job_id
     finally:
-        if job_id:
+        if job is not None:
             with _LOCK:
-                _ACTIVE.pop(job_id, None)
-            _cancel(found, job_id, sub_env, str(stage.parent))
+                _ACTIVE.pop(stage, None)
+            _cancel(job, str(stage.parent))
         if stage is not None:
             _release(stage)
+
+
+def _submit(job, argv, cwd):
+    """sbatch as a tracked process: (rc, stdout, stderr); rc None on failure."""
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=job["env"], cwd=cwd)
+    except OSError as exc:
+        return None, "", "%s: %s" % (type(exc).__name__, exc)
+    with _LOCK:
+        job["proc"] = proc
+    try:
+        out, err = proc.communicate(timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return None, "", "sbatch timed out after %.0fs" % COMMAND_TIMEOUT
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")

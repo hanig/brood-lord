@@ -180,6 +180,7 @@ class CliRead(Base):
             if entry["kind"] == "claude":
                 argv = entry["argv"]
                 self.assertEqual(argv[argv.index("--allowedTools") + 1], "WebSearch,WebFetch,Read")
+                self.assertEqual(argv[argv.index("--tools") + 1], "WebSearch,WebFetch,Read")
                 self.assertEqual(argv[argv.index("--add-dir") + 1], snap)
                 self.assertNotIn(str(self.board), [a for a in argv if a != snap])
 

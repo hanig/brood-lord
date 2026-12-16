@@ -2,11 +2,15 @@
 
 Every call, availability check and model discovery runs with `child_env()`:
 the caller's environment minus every provider, billing and session variable
-(the prefixes, suffixes and names brood-review-gate strips), plus only the
-managed non-secret CLAUDE_CONFIG_DIR / CODEX_HOME. Before each seat call the
-subscription login is checked: `claude auth status` must report an active
+(the prefixes, suffixes and names brood-review-gate strips, and every `LOR_*`
+session variable), plus only the managed non-secret CLAUDE_CONFIG_DIR /
+CODEX_HOME. Before each seat call and each discovery the subscription login is
+checked, exit status included: `claude auth status` must report an active
 `claude.ai` login on the first-party API, and `codex login status` must say
 `Logged in using ChatGPT`; anything else is refused, never billed elsewhere.
+Codex also refuses a CODEX_HOME config.toml that selects a provider other than
+`openai` or overrides its base URL (seats additionally pin
+`model_provider="openai"`), so a ChatGPT login cannot route to a custom endpoint.
 
 Placement (conclave_slurm.py): on a constrained host the check, the call and
 discovery all run as one Slurm job each, and the compute node itself runs the
@@ -18,6 +22,7 @@ constrained host instead. Standard library only.
 
 import json
 import os
+import re
 import signal
 import subprocess
 
@@ -33,7 +38,7 @@ STRIPPED_NAMES = (
 STRIPPED_PREFIXES = (
     "ANTHROPIC_", "AWS_", "AZURE_", "CLAUDE_", "CLAUDECODE", "CODEX_", "OPENAI_",
     "OPENROUTER_", "GEMINI_", "GOOGLE_API_", "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_GENAI_", "VERTEX_", "CLOUD_ML_")
+    "GOOGLE_GENAI_", "VERTEX_", "CLOUD_ML_", "LOR_")
 STRIPPED_SUFFIXES = (
     "_API_KEY", "_AUTH_TOKEN", "_BASE_URL", "_ACCESS_KEY_ID", "_SECRET_ACCESS_KEY",
     "_SESSION_TOKEN", "_CLIENT_SECRET")
@@ -101,6 +106,35 @@ def codex_login_problem(stdout, stderr="", rc=0):
 
 
 CHECKS = {"claude": claude_auth_problem, "codex": codex_login_problem}
+# Any assignment, at top level or in a profile, that can move a ChatGPT-logged-in
+# codex off the built-in openai provider. Line-based: no TOML parser below 3.11.
+_CODEX_ROUTING = re.compile(
+    r"^\s*(?:[\w.\"'-]+\.)?(model_provider|openai_base_url|chatgpt_base_url)\s*=\s*(.*?)"
+    r"\s*(?:#.*)?$", re.M)
+
+
+def codex_config_problem(environ=None):
+    """Why CODEX_HOME's config.toml could route a seat off the subscription."""
+    env = os.environ if environ is None else environ
+    home = (env.get("CODEX_HOME") or "").strip() or os.path.join(
+        (env.get("HOME") or "").strip() or os.path.expanduser("~"), ".codex")
+    path = os.path.join(os.path.expanduser(home), "config.toml")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return "cannot read %s: %s" % (path, exc)
+    for key, value in _CODEX_ROUTING.findall(text):
+        if key != "model_provider" or value.strip("\"' ") != "openai":
+            return ("%s sets %s = %s; the conclave runs codex only on the ChatGPT "
+                    "subscription's openai provider" % (path, key, value[:80]))
+    return None
+
+
+def preflight_problem(harness, environ=None):
+    return codex_config_problem(environ) if harness == "codex" else None
 
 
 def spawn(argv, cwd, env, stdin_text, timeout):
@@ -141,6 +175,10 @@ def run_cli(harness, argv, stdin_text, cwd, timeout, name, read_paths=()):
     placement, any Slurm job id and, when the route is unavailable, `error`."""
     if harness not in HARNESSES:
         raise ValueError("not a subscription harness: %s" % harness)
+    problem = preflight_problem(harness)
+    if problem:
+        return None, "", "", {"placement": placement(),
+                              "error": "subscription unavailable: " + problem}
     if slurm.use_slurm_offload():
         rc, out, err, error, job = slurm.run_cli_via_slurm(
             argv, stdin_text, name=name, seconds=timeout, cwd=cwd, strip_key=strip_key,
@@ -161,12 +199,8 @@ def run_cli(harness, argv, stdin_text, cwd, timeout, name, read_paths=()):
     return rc, out, err, info
 
 
-def discover(argv, timeout=60):
-    """stdout of a model-listing command, '' on any failure; offloaded like a call."""
-    if slurm.use_slurm_offload():
-        rc, out, _err, error, _job = slurm.run_cli_via_slurm(
-            argv, "", name="discover", seconds=timeout, cwd=None, strip_key=strip_key,
-            managed=managed_env())
-        return out if not error and rc == 0 else ""
-    rc, out, _err = spawn(argv, None, child_env(), None, timeout)
-    return out if rc == 0 else ""
+def discover(harness, argv, timeout=60):
+    """stdout of a model-listing command, '' on any failure. Login-checked and
+    offloaded exactly like a seat call."""
+    rc, out, _err, info = run_cli(harness, argv, None, None, timeout, "discover")
+    return out if rc == 0 and not info.get("error") else ""
