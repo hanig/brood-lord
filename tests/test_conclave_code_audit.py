@@ -185,6 +185,45 @@ class CliRead(Base):
                 self.assertNotIn(str(self.board), [a for a in argv if a != snap])
 
 
+
+class MixedRouting(Base):
+    """A default (mixed) audit board: subscription seats run, Lor seats are
+    reported unavailable outside a Lor session, and the verdict recomputes."""
+
+    def test_default_board_routes_mixed_and_verdict_recomputes_unchanged(self):
+        with mock.patch.dict(os.environ, fake_env(self.root), clear=True):
+            code, out = run(["new", str(self.board), "--brief", str(self.brief),
+                             "--mode", "code-audit", "--repo", str(self.repo)])
+            self.assertIsNone(code, out)
+            self.assertEqual((self.meta()["routing"], self.meta()["seats"]), ("mixed", SEATS))
+            code, out = run(["round", str(self.board), "0"])
+            self.assertEqual(code, 1, out)
+            r0 = {s: json.loads((self.board / "r0" / (s + ".meta.json")).read_text())
+                  for s in SEATS}
+            self.assertEqual({s: m.get("harness") for s, m in r0.items()},
+                             {"openai": "codex", "anthropic": "claude", "google": None, "meta": None})
+            for seat in ("google", "meta"):  # no paid or blind fallback was launched
+                self.assertEqual(r0[seat]["attempts"], [])
+                self.assertIn("lor: the lor CLI is not on PATH", r0[seat]["unavailable"])
+                post(self.board, 0, seat, self.answer())
+                post(self.board, 1, seat, {"vote": "approve"}, sub="votes/p%d")
+            self.assertEqual(sorted(c["kind"] for c in calls(self.root) if c["call"] == "run"),
+                             ["claude", "codex"])
+            (self.board / "statement.md").write_text("No critical bugs found.\n")
+            code, out = run(["ratify", str(self.board), "--seats", "openai,anthropic",
+                             "--pass", "1"])
+            self.assertIsNone(code, out)
+            path = self.board / audit.VERDICT_NAME
+            before = path.read_bytes()
+            verdict = json.loads(before)
+            self.assertEqual({r["seat"]: r["harness"] for r in verdict["roster"]},
+                             {"openai": "codex", "anthropic": "claude", "google": "lor", "meta": "lor"})
+            self.assertTrue(all(r["read_challenge_passed"] for r in verdict["roster"]))
+            self.assertIsNone(run(["verify-verdict", str(self.board)])[0])
+            self.assertIsNone(run(["round", str(self.board), "0"])[0])  # every seat posted
+            self.assertIsNone(run(["verify-verdict", str(self.board)])[0])
+            self.assertEqual(path.read_bytes(), before)
+
 class Pinning(Base):
     def test_refusals_leave_no_board(self):
         plain = self.root / "plain"

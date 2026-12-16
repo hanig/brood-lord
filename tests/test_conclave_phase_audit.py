@@ -487,6 +487,32 @@ class LongLines(Base):
             self.assertEqual(set(runs[kind]["opened"]) & {str(snap / c["path"]) for c in
                              challenges.values()}, {str(snap / c["path"]) for c in challenges.values()})
 
+    def test_default_board_routes_mixed_and_verdict_recomputes_unchanged(self):
+        self.scenario()
+        argv = ["new", str(self.board), "--brief", str(self.phase / "brief.md"), "--mode",
+                "phase-audit", "--phase-id", "demo-phase", "--spec", str(self.phase / "PLAN.md"),
+                "--manifest", str(self.phase / "manifest.json"), "--repo", str(self.repo)]
+        with mock.patch.dict(os.environ, fake_env(self.root), clear=True):
+            self.assertIsNone(run(argv)[0])
+            self.assertEqual((self.meta()["routing"], self.meta()["seats"]), ("mixed", SEATS))
+            code, out = run(["round", str(self.board), "0"])
+            self.assertEqual(code, 1, out)
+            rows = {r["seat"]: r for r in P.round0_report(self.board, self.meta())}
+            self.assertTrue(rows["s1"]["read_challenge_passed"] and rows["s3"]["read_challenge_passed"])
+            for seat in ("s2", "s4"):  # no planned claude, codex or lor route: unavailable
+                meta = json.loads((self.board / "r0" / (seat + ".meta.json")).read_text())
+                self.assertEqual((meta["failed"], meta["attempts"]), (True, []))
+            self.assertEqual(sorted(c["kind"] for c in calls(self.root) if c["call"] == "run"),
+                             ["claude", "codex"])
+            self.assertIsNone(run(["verdict", str(self.board)])[0])
+            path = self.board / P.VERDICT_NAME
+            before = path.read_bytes()
+            self.assertEqual({r["seat"]: r["harness"] for r in json.loads(before)["seats"]},
+                             {"s1": "codex", "s2": "none", "s3": "claude", "s4": "none"})
+            self.assertIsNone(run(["round", str(self.board), "0", "--seats", "s1,s3"])[0])
+            self.assertIsNone(run(["verify-verdict", str(self.board)])[0])
+            self.assertEqual(path.read_bytes(), before)
+
     def test_full_padded_or_wrong_slices_fail_and_gates_stay(self):
         challenges = self.build_long()
         good = self.answer()["read_challenge_lines"]

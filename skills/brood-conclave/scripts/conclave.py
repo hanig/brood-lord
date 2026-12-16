@@ -589,12 +589,12 @@ def lor_candidates(catalog_id, config=None, remembered=None,
 
 
 def ensure_lor_available():
-    if not shutil.which("lor"):
-        die("Lor subagent mode requires the lor CLI on PATH "
-            "(pass --no-lor to use other harnesses)")
-    if not os.environ.get("LOR_SESSION_ID"):
-        die("Lor subagent mode requires running inside a Lor session "
-            "(LOR_SESSION_ID unset; pass --no-lor to use other harnesses)")
+    """--lor (every seat on Lor) fails fast instead of reporting four
+    unavailable seats."""
+    problem = lor_problem()
+    if problem:
+        die("--lor runs every seat as a Lor subagent, but %s (drop --lor for "
+            "mixed routing)" % problem)
 
 
 def ensure_lor_route(seat, effort, native=None):

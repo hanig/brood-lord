@@ -33,12 +33,14 @@ background; you are notified when they finish.
 ## Host capability boundary
 
 `scripts/conclave.py` needs Python 3.9+ (standard library only) plus the seat
-harnesses it routes to: inside a Lor session (`LOR_SESSION_ID` set) the `lor`
-CLI, otherwise `codex`, `agy`, `claude`, `pi` or `opencode`. codex, agy and
+harnesses it routes to: by default `claude` and `codex` on their subscriptions
+and, inside a Lor session (`LOR_SESSION_ID` set), the `lor` CLI; `agy`, `pi` and
+`opencode` run only under `--no-lor` or an explicit `--route`. codex, agy and
 claude use their own logins; pi and opencode take provider keys from the
 environment, falling back to `export` lines in `~/.zshrc`. It never installs a
 harness. Without a working route for a seat, report that seat unavailable with
-the doctor's reason; never invent a panelist's answer, stance or vote.
+the reason `new`, `round` or the doctor printed; never invent a panelist's
+answer, stance or vote.
 
 `claude` and `codex` run on subscriptions only (`scripts/subscriptions.py`):
 every call, login check and `codex debug models` discovery gets the caller's
@@ -100,7 +102,14 @@ Opus 6, GPT-7 Astra) appears. The rules live in `families.json`:
   `adopt_ratio` (0.5) of it is adopted automatically and flagged `NEW_LINE`;
   add it to `lines` afterwards so the choice is explicit;
 - `pin` overrides everything (an OpenRouter-style id, even one only a native
-  harness lists).
+  harness lists);
+- a family whose `default_route` is `codex` takes the newest model of its lines
+  that `codex debug models` lists on the ChatGPT subscription, flagged
+  `SUBSCRIPTION` when OpenRouter's pick is newer (a subscription that refused
+  Astra 6.3 listed 6.2 as its highest, and 6.2 ran). If codex lists no model of
+  those lines, the seat is unavailable. `claude` lists no models, so the
+  anthropic seat keeps the catalog pick and an unsupported id is refused, not
+  replaced.
 
 Effort is `high` by default (`families.json` `effort`, lowered from `xhigh`
 by the owner's quota decision of 2026-12-14), clamped down only where the
@@ -114,31 +123,44 @@ old default cannot make a new board `xhigh`.
 ## 2. Routes and web search
 
 Every route runs with web search on; a route without search is not a route.
+Routing (`scripts/routes.py`) is mixed by default, on new and existing boards:
 
-| family | routes, in order | search |
-|---|---|---|
-| openai | codex → pi → opencode → lor | `codex --search`; OpenRouter `:online`; opencode Exa `websearch` |
-| google | agy → pi → opencode → lor | Google grounding; `:online`; Exa |
-| anthropic | claude → pi → opencode → lor | `--tools`/`--allowedTools WebSearch,WebFetch` (plus `Read` for figures and audit files); `:online`; Exa |
-| meta | pi → opencode → lor | `:online`; Exa |
+| family | default route | other routes (`--no-lor` or `--route`) | search |
+|---|---|---|---|
+| openai | codex (ChatGPT subscription) | pi, opencode, opencode-direct, lor | `codex --search`; OpenRouter `:online`; opencode Exa `websearch` |
+| google | lor | agy, pi, opencode | `lor web search`; Google grounding; `:online`; Exa |
+| anthropic | claude (Claude subscription) | opencode-direct, pi, opencode, lor | `--tools`/`--allowedTools WebSearch,WebFetch` (plus `Read` for figures and audit files); `:online`; Exa |
+| meta | lor | pi, opencode | `lor web search`; `:online`; Exa |
 
-`lor` runs each seat as a Lor subagent on the Lor router with full sandbox
-tools (inheriting the caller's toolset: shell, file tools, etc.) and web search
-via `lor web search` and `lor web fetch`. **Lor subagent mode is the default**
-(`"lor": true` in `families.json`): every seat runs exclusively as a Lor
-subagent (fail-closed, no fallback to codex/agy/claude/pi/opencode) inside a
-Lor session (`LOR_SESSION_ID` set).
+Each seat runs exactly one route. When that route is missing (CLI not
+installed, no qualifying model in codex's inventory, no Lor session, a cached
+roster without it) or exits non-zero, times out, answers too briefly or is
+refused, the seat is reported `UNAVAILABLE` or `FAILED` with the reason and
+stays on the board (a quorum counts it missing). It is never moved to Lor, a
+paid API or another provider; its `.meta.json` records the one attempt and
+`routing` (mode and why). Precedence, highest first:
 
-- `conclave new <board> --brief brief.md` creates a Lor-mode board (`"lor":
-  true` in `board.json`), so every subsequent `round` and `ratify` uses Lor
-  subagents automatically.
-- To use the other harnesses instead (`codex`/`agy`/`claude`/`pi`/`opencode`),
-  pass `--no-lor` to `new` (persisted as `"lor": false` in `board.json`) or to
-  any individual `resolve`, `doctor`, `round`, or `ratify` command (or set
-  `CONCLAVE_LOR=0` / `"lor": false` in `families.json`). Pass `--lor` to force
-  Lor mode on a `--no-lor` board.
+1. `--route SEAT=HARNESS` on this command: only that harness for that seat
+   (pi, opencode and opencode-direct are paid; say so).
+2. `--lor` on this command: every seat as a Lor subagent (`lor` on PATH and
+   `LOR_SESSION_ID` required). Never stored: pass it to each command.
+3. `--no-lor` on this command, or a stored no-Lor constraint: board.json
+   `"routing": "no-lor"` (written by `new --no-lor`), a legacy board's
+   `"lor": false`, `CONCLAVE_LOR=0`, or `"lor": false` in families.json.
+   claude and codex seats stay on their subscriptions; google runs its first
+   planned non-Lor route (agy), meta its first (pi, paid OpenRouter); a route
+   the doctor failed in the last week goes last.
+4. Mixed.
 
-Each Lor seat runs fresh in its own `work/<seat>` working directory (isolated
+A stored `"lor": true` (boards created before mixed routing, `CONCLAVE_LOR=1`,
+an old families.json) runs mixed: the old default wrote it on every board, so
+it is not a choice. An old board whose openai seat has no codex route (codex
+did not list its model) reports that seat unavailable: rerun it with `--route
+openai=lor` to keep the board's model on Lor, or start a new board.
+
+A `lor` seat runs as a Lor subagent on the Lor router with the caller's
+sandbox tools (shell, file tools) and `lor web search` / `lor web fetch`.
+Each runs fresh in its own `work/<seat>` working directory (isolated
 from other panelists' files on the board) and reads attached figures and other
 attachments directly. Its model ids can differ from OpenRouter's: `lor model
 list` is matched automatically, dots become dashes, and `lor_ids` in
@@ -147,16 +169,12 @@ the state directory. Each seat's `work/<seat>/session.json` (and `.meta.json`)
 records its Lor session and cost in USD. A Lor moderator also receives each
 seat's final message as a subagent report; ignore those and read the board.
 
-A seat falls through to the next route on a non-zero exit, a timeout, an
-empty answer, or a quota message: codex running out of plan usage moves the
-GPT seat to `pi` with `openrouter/openai/<model>:online` at the same effort,
-then to `opencode`. The post's `.meta.json` records every attempt.
-
-`conclave doctor` proves each route before you rely on it: it asks every
-route for the latest release tag of a GitHub repo, a fact newer than any
-model's training data, and passes a route only if the answer matches the
-real tag. Run it when the roster changes and at least weekly; `round` tries
-doctor-failed routes last. Exit 3 means some seat has no working route: tell
+`conclave doctor` proves routes before you rely on it: it asks each route for
+the latest release tag of a GitHub repo, a fact newer than any model's
+training data, and passes a route only if the answer matches the real tag.
+Without `--harness` it probes the one route each seat runs in the current mode
+and prints `UNAVAILABLE` seats; `--harness` probes the named harnesses. Run it
+when the roster changes and at least weekly. Exit 3 means some seat has no working route: tell
 the owner which, and why (the doctor's detail line), before going on. OpenRouter
 seats can fail on the owner's ZDR privacy setting (Muse has before, and Fable
 always does); that is the owner's setting to change, and `opencode-direct` avoids
@@ -269,8 +287,9 @@ most.
 ## 8. Report
 
 `conclave export <board-dir>` writes `transcript.md` with real model names.
-Give the owner: the roster line (model, route actually used, effort; say if any
-seat fell back), the statement, the vote tally, and the board path. Name the
+Give the owner: the roster line (model, route actually used, effort, from each
+post's `.meta.json`; say which seats were unavailable or failed, and why), the
+statement, the vote tally, and the board path. Name the
 seats in the report; anonymity is for the seats, not for the owner.
 
 ## Code-audit mode
@@ -347,6 +366,7 @@ so the command matches the rule's prefix.
 
 - `families.json`: lines, adoption rule, routes, effort, round limit
 - `scripts/conclave.py`: all commands; standard library only; no model ids
+- `scripts/routes.py`: routing modes and the one route each seat runs
 - `scripts/allow.py`: adds (or `--remove`s) the allow rules for conclave.py;
   the owner runs it, never the moderator
 - `templates/`: the round-0, cross-examination, devil's-advocate and
