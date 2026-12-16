@@ -49,9 +49,9 @@ auth status` must exit 0 and show an active `claude.ai` login on the
 first-party API, and `codex login status` must exit 0 and say `Logged in using
 ChatGPT`; anything else makes the route unavailable, never billed another way.
 Codex runs with `forced_login_method="chatgpt"` and `model_provider="openai"`,
-and is refused when `$CODEX_HOME/config.toml` (default `~/.codex`) assigns any
-other `model_provider` (top level or a profile) or an `openai_base_url` or
-`chatgpt_base_url`. Claude gets `--tools` and `--allowedTools` with the same
+and is refused when `$CODEX_HOME/config.toml` (default `~/.codex`), read as
+TOML, sets another `model_provider` or an `openai_base_url` or
+`chatgpt_base_url` at top level or in the active `profile`, or does not parse. Claude gets `--tools` and `--allowedTools` with the same
 list, so a saved profile permission cannot add a tool such as Write.
 
 On a constrained host, a Slurm login node (any of sbatch, squeue or scancel on
@@ -64,7 +64,8 @@ directory under `$XDG_STATE_HOME/brood-conclave/slurm-seats` (or
 `BROOD_CONCLAVE_SLURM_STAGE_DIR`), and the command under `env -i` with only
 HOME, USER, PATH, LANG, LC_ALL and a node-local TMPDIR. The compute node checks
 the subscription login and that the seat's working directory and every audit
-read path are visible before the CLI starts. Queue wait does not count against
+read path are visible before the CLI starts (Claude's check reads top-level JSON
+keys with `python3`, so it must be on the compute PATH). Queue wait does not count against
 the call timeout: it runs from the job's CLI start, the login preflight gets 60
 s, and a job still queued after `BROOD_CONCLAVE_SLURM_QUEUE_SECONDS` (default
 three times the timeout, at least 10 minutes) is cancelled. Each job has a
@@ -72,7 +73,9 @@ unique name (`brood-conclave-<seat>-<token>`), registered before sbatch runs:
 the job is cancelled and its staging removed on success, failure, timeout,
 interruption and SIGTERM, by name if sbatch has not yet printed its ID, and on
 the cluster sbatch reports (`<id>;<cluster>`, or `--clusters`/`-M` in
-`EXTRA_ARGS`); `--time` is the call timeout plus 6 minutes. A missing Slurm
+`EXTRA_ARGS`, which may not set the job name, `--export`, `--requeue`,
+`--parsable` or `--chdir`). A late answer whose node-side runtime exceeds the
+timeout is refused; `--time` is the call timeout plus 6 minutes. A missing Slurm
 tool, a failed submission, staging or preflight makes the route unavailable
 with its reason; the CLI is never run on the constrained host instead. Ordinary hosts, batch jobs and other
 interactive allocations run locally, and a conclave job never submits another.

@@ -52,7 +52,7 @@ if args[:2] in (["auth", "status"], ["login", "status"]):
     api = (LOG / "api_login").exists()
     if KIND == "claude":
         print(json.dumps({"loggedIn": True, "authMethod": "console" if api else "claude.ai",
-                          "apiProvider": "firstParty"}))
+                          "apiProvider": "firstParty", "diagnostic": {"authMethod": "claude.ai"}}))
     else:
         sys.stderr.write("Logged in using an API key\n" if api else "Logged in using ChatGPT\n")
     sys.exit(1 if (LOG / "auth_rc1").exists() else 0)
@@ -162,6 +162,7 @@ if TOOL == "sbatch":
             (LOG / "job.pid").write_text(str(job.pid))
     print("4242;%%s" %% cluster if cluster else "4242")
 elif TOOL == "squeue":  # a cluster-qualified job is invisible to an unqualified query
+    time.sleep(cfg.get("squeue_sleep", 0))
     here = not cluster or "--clusters=%%s" %% cluster in args
     print("PENDING" if here and (mode == "pending" or job_alive()) else "")
 elif TOOL == "scancel" and job_alive():
@@ -258,13 +259,16 @@ class Policy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"CODEX_HOME": tmp}
             self.assertIsNone(S.codex_config_problem(env))  # no config at all
-            for text, bad in (('model_provider = "openai"\n', False),
+            for text, bad in (('model_provider = "op\\u0065nai"\n', False),
                               ('model = "m"\n[model_providers.r]\nbase_url = "x"\n', False),
+                              ('[profiles.p]\nmodel_provider="r"\n', False),  # unused profile
                               ('model_provider = "recorder"\n', True),
-                              ('[profiles.p]\nmodel_provider="r"\n', True),
-                              ('profiles.p.model_provider = "r"  # dotted\n', True),
+                              ('profile = "p"\n[profiles.p]\nmodel_provider="r"\n', True),
+                              ("profile = 'p'\nprofiles.p.'model_provider' = \"r\"  # dotted\n", True),
+                              ('a = """\n[t]\n"""\nmodel_provider = "r"\n', True),
+                              ('"chatgpt_base_url" = "https://example.invalid/"\n', True),
                               ('openai_base_url = "http://127.0.0.1:9"\n', True),
-                              ('chatgpt_base_url = "http://127.0.0.1:9"\n', True)):
+                              ('model_provider = "r\n', True)):  # unparseable
                 Path(tmp, "config.toml").write_text(text)
                 self.assertEqual(bool(S.codex_config_problem(env)), bad, text)
 
@@ -330,7 +334,8 @@ class Transport(unittest.TestCase):
             self.assertFalse(set(entry["env"]) & (set(SECRETS) | set(LOR)), entry.get("call"))
 
     def test_local_host_runs_subscription_cli_with_clean_env(self):
-        self.env(**LOR)
+        (self.root / "config.toml").write_text('model_provider = "op\\u0065nai"\n')  # TOML: openai
+        self.env(CODEX_HOME=str(self.root), **LOR)
         for harness in ("claude", "codex"):
             ok, text, detail, route = self.route(harness)
             self.assertTrue(ok, detail)
@@ -362,7 +367,7 @@ class Transport(unittest.TestCase):
     def test_codex_custom_provider_is_refused_before_any_call(self):
         home = self.root / "codex home"
         home.mkdir()
-        (home / "config.toml").write_text('model_provider = "recorder"\n')
+        (home / "config.toml").write_text('"model_provider" = "recorder"\n')
         for slurm in (False, True):
             self.env(slurm=slurm, CODEX_HOME=str(home))
             ok, _, detail, _ = self.route("codex")
@@ -441,6 +446,15 @@ class Transport(unittest.TestCase):
                                      if e["tool"] == "scancel"])
             self.assertTrue(self.stage_empty(), label)
 
+    def test_reserved_extra_args_are_refused_before_submission(self):
+        for extra in ("--job-name=x", "-J x", "--job=x", "--export=ALL", "-Dx", "--parsable", "'"):
+            self.assertIn("EXTRA_ARGS", SL.extra_args_problem({SL.PREFIX + "_EXTRA_ARGS": extra}))
+        self.assertIsNone(SL.extra_args_problem({SL.PREFIX + "_EXTRA_ARGS": "-M c --qos=x"}))
+        self.env(slurm=True, BROOD_CONCLAVE_SLURM_EXTRA_ARGS="-M other --job-name=site-review")
+        ok, _, detail, _ = self.route("claude")
+        self.assertIn("may not set --job-name=site-review", detail)
+        self.assertEqual((ok, calls(self.root, "slurm.jsonl")), (False, []))
+
     def test_batch_and_interactive_allocations_stay_local(self):
         for extra in ({"SLURM_JOB_ID": "5", "SLURM_JOB_NAME": "train"},
                       {"SLURM_JOB_ID": "5", "SLURM_PTY_PORT": "9"}):
@@ -502,6 +516,15 @@ class Transport(unittest.TestCase):
             self.assertEqual(self.scancels()[-1], ["4242"])
             self.assertTrue(self.stage_empty())
 
+    def test_slow_squeue_cannot_accept_an_over_time_answer(self):
+        self.env(slurm=True)
+        self.slurm(delay=0.3, squeue_sleep=4)  # the answer lands while squeue blocks
+        (self.root / "log" / "cli_sleep").write_text("2.5")
+        with mock.patch.object(SL, "POLL_SECONDS", 0.05):
+            rc, _, _, info = S.run_cli("codex", ["codex", "exec"], "p", str(self.root), 1, "t")
+        self.assertIsNone(rc)
+        self.assertIn("timed out after 1.0s", info["error"])
+
     def test_cluster_qualified_job_is_polled_and_cancelled_on_its_cluster(self):
         self.env(slurm=True)
         self.slurm(delay=1, cluster="other")
@@ -552,6 +575,19 @@ class Transport(unittest.TestCase):
         self.assertIn(["4242"], self.scancels())
         self.assertTrue(self.stage_empty())
         self.assertEqual((SL._ACTIVE, SL._STAGES), ({}, set()))
+
+    def test_sigterm_during_normal_cleanup_still_cancels(self):
+        self.env(slurm=True)
+        real = SL._cancel
+
+        def cancel(job, cwd):  # SIGTERM arrives as cleanup starts cancelling
+            with mock.patch.object(SL, "_cancel", real):
+                C._on_sigterm(15, None)
+        with mock.patch.object(SL, "_cancel", cancel), self.assertRaises(SystemExit), \
+                mock.patch.object(C.os, "_exit", side_effect=SystemExit):
+            S.run_cli("claude", ["claude", "-p"], "p", str(self.root), 30, "t")
+        self.assertEqual(self.scancels(), [["4242"]])
+        self.assertTrue(self.stage_empty())
 
     def test_sigterm_cleanup_cancels_tracked_jobs(self):
         self.env(slurm=True)

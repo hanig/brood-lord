@@ -23,6 +23,7 @@ constrained host instead. Standard library only.
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 
@@ -47,13 +48,13 @@ AUTH_ARGV = {"claude": ["claude", "auth", "status"], "codex": ["codex", "login",
 AUTH_TIMEOUT = 15
 CODEX_LOGGED_IN = "Logged in using ChatGPT"
 # Compute-node gates over the preflight output; the *_problem functions below
-# re-check the same output strictly once the job returns.
+# re-check the same output strictly once the job returns. Claude's reads only
+# the top-level JSON keys, so a nested diagnostic cannot start a seat.
+_CLAUDE_GATE = ("import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not(type(d) is dict"
+                " and d.get('loggedIn') is True and d.get('authMethod') == 'claude.ai'"
+                " and d.get('apiProvider') in (None, 'firstParty')))")
 GATES = {
-    "claude": ('p="$stage/preflight.txt"; '
-               'grep -Eq \'"loggedIn"[[:space:]]*:[[:space:]]*true\' "$p" && '
-               'grep -Eq \'"authMethod"[[:space:]]*:[[:space:]]*"claude\\.ai"\' "$p" && '
-               '! grep -Eo \'"apiProvider"[[:space:]]*:[[:space:]]*"[^"]*"\' "$p" '
-               '| grep -Evq \':[[:space:]]*"firstParty"$\''),
+    "claude": 'run python3 -I -c %s "$stage/preflight.txt"' % shlex.quote(_CLAUDE_GATE),
     "codex": "grep -qF '%s' \"$stage/preflight.txt\" \"$stage/preflight.err\""
              % CODEX_LOGGED_IN,
 }
@@ -106,30 +107,138 @@ def codex_login_problem(stdout, stderr="", rc=0):
 
 
 CHECKS = {"claude": claude_auth_problem, "codex": codex_login_problem}
-# Any assignment, at top level or in a profile, that can move a ChatGPT-logged-in
-# codex off the built-in openai provider. Line-based: no TOML parser below 3.11.
-_CODEX_ROUTING = re.compile(
-    r"^\s*(?:[\w.\"'-]+\.)?(model_provider|openai_base_url|chatgpt_base_url)\s*=\s*(.*?)"
-    r"\s*(?:#.*)?$", re.M)
+ROUTING_KEYS = ("model_provider", "openai_base_url", "chatgpt_base_url")
+_WS, _WSNL = re.compile(r"(?:[ \t]|#[^\n]*)*"), re.compile(r"(?:\s|#[^\n]*)*")
+_BARE, _SCALAR = re.compile(r"[A-Za-z0-9_-]+"), re.compile(r"[^\s,\[\]{}#\"']+")
+_STRING = re.compile(r'"""((?:[^"\\]|\\[\s\S]|""?(?!"))*"{0,2})"""'
+                     r"|'''((?:[^']|''?(?!'))*'{0,2})'''"
+                     r'|"((?:[^"\\\r\n]|\\.)*)"' r"|'([^'\r\n]*)'")
+_ESCAPE = re.compile(r'\\(?:[ \t]*\r?\n\s*|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|([btnfre"\\])|)')
+_ESC = dict(zip('btnfre"\\', '\b\t\n\f\r\x1b"\\'))
+
+
+def _unescape(raw):
+    def one(m):
+        if m.group(1) or m.group(2):
+            return chr(int(m.group(1) or m.group(2), 16))
+        if m.group(0) == "\\":
+            raise ValueError("bad escape in %r" % raw[:40])
+        return _ESC[m.group(3)] if m.group(3) else ""
+    return _ESCAPE.sub(one, raw)
+
+
+class _Toml:
+    """A strict reader of TOML assignments as (key path, value): quoted and
+    dotted keys, tables and every string form decode as TOML defines them;
+    array elements and arrays of tables get unreachable paths. Anything else
+    raises ValueError. (tomllib is 3.11+; this skill's floor is 3.9.)"""
+
+    def __init__(self, text):
+        self.s, self.i, self.pairs = text, 0, []
+
+    def at(self, token):
+        return self.s.startswith(token, self.i)
+
+    def take(self, token):
+        if not self.at(token):
+            raise ValueError("expected %r at offset %d" % (token, self.i))
+        self.i += len(token)
+
+    def skip(self, newlines=False):
+        self.i = (_WSNL if newlines else _WS).match(self.s, self.i).end()
+
+    def string(self):
+        m = _STRING.match(self.s, self.i)
+        if not m:
+            raise ValueError("expected a key or string at offset %d" % self.i)
+        self.i = m.end()
+        multi, literal, basic, lit = m.groups()
+        if multi is not None or literal is not None:
+            text = re.sub(r"^\r?\n", "", literal if multi is None else multi)
+            return text if multi is None else _unescape(text)
+        return lit if basic is None else _unescape(basic)
+
+    def key(self):
+        parts = []
+        while True:
+            self.skip()
+            m = _BARE.match(self.s, self.i)
+            if not m and (self.at('"""') or self.at("'''")):
+                raise ValueError("multi-line key at offset %d" % self.i)
+            self.i = m.end() if m else self.i
+            parts.append(m.group() if m else self.string())
+            self.skip()
+            if not self.at("."):
+                return tuple(parts)
+            self.i += 1
+
+    def value(self, path):
+        opener = self.s[self.i:self.i + 1]
+        if opener in ("[", "{"):
+            close, self.i = "]" if opener == "[" else "}", self.i + 1
+            while True:
+                self.skip(opener == "[")
+                if self.at(close):
+                    break
+                if opener == "[":
+                    self.value(("[]",))
+                else:
+                    keys = self.key()
+                    self.take("=")
+                    self.skip()
+                    self.value(path + keys)
+                self.skip(opener == "[")
+                if not self.at(","):
+                    break
+                self.i += 1
+            return self.take(close)
+        m = None if opener in ('"', "'") else _SCALAR.match(self.s, self.i)
+        self.i = m.end() if m else self.i
+        self.pairs.append((path, [m.group()] if m else self.string()))  # raw scalars stay listed
+
+
+def toml_pairs(text):
+    reader, table = _Toml(text), ()
+    while True:
+        reader.skip(True)
+        if reader.i >= len(reader.s):
+            return reader.pairs
+        if reader.at("["):
+            many = reader.at("[[")
+            reader.i += 1 + many
+            table = (("[[]]",) if many else ()) + reader.key()
+            reader.take("]]" if many else "]")
+        else:
+            keys = reader.key()
+            reader.take("=")
+            reader.skip()
+            reader.value(table + keys)
+        reader.skip()
+        if reader.i < len(reader.s) and reader.s[reader.i] not in "\r\n":
+            raise ValueError("expected a newline at offset %d" % reader.i)
 
 
 def codex_config_problem(environ=None):
-    """Why CODEX_HOME's config.toml could route a seat off the subscription."""
+    """Why CODEX_HOME's config.toml could route a seat off the subscription:
+    a top-level or active-profile provider other than `openai`, or a base URL.
+    Unused profiles are ignored; a config that does not parse is refused."""
     env = os.environ if environ is None else environ
     home = (env.get("CODEX_HOME") or "").strip() or os.path.join(
         (env.get("HOME") or "").strip() or os.path.expanduser("~"), ".codex")
     path = os.path.join(os.path.expanduser(home), "config.toml")
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
+            pairs = toml_pairs(handle.read())
     except FileNotFoundError:
         return None
-    except OSError as exc:
-        return "cannot read %s: %s" % (path, exc)
-    for key, value in _CODEX_ROUTING.findall(text):
-        if key != "model_provider" or value.strip("\"' ") != "openai":
-            return ("%s sets %s = %s; the conclave runs codex only on the ChatGPT "
-                    "subscription's openai provider" % (path, key, value[:80]))
+    except (OSError, ValueError, RecursionError) as exc:
+        return "cannot read %s as TOML: %s" % (path, exc)
+    scopes = [()] + [("profiles", v) for k, v in pairs if k == ("profile",)]
+    for key, value in pairs:
+        if key[:-1] in scopes and key[-1] in ROUTING_KEYS and (
+                key[-1] != "model_provider" or value != "openai"):
+            return ("%s sets %s = %r; the conclave runs codex only on the ChatGPT "
+                    "subscription's openai provider" % (path, ".".join(key), value))
     return None
 
 

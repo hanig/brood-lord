@@ -48,6 +48,7 @@ FORCE = ("1", "on", "true", "yes", "force")
 DEFAULTS = {"CPUS": "2", "MEM": "8G"}
 OPTIONS = (("PARTITION", "--partition"), ("ACCOUNT", "--account"), ("QOS", "--qos"))
 MANAGED_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+RESERVED = ("--job-name", "--export", "--requeue", "--parsable", "--chdir")  # and -J, -D
 PREFLIGHT_REFUSED_RC = 86
 UNSEEN_RC = 87
 POLL_SECONDS = 1.0
@@ -302,6 +303,19 @@ def extra_clusters(environ=None):
     return None
 
 
+def extra_args_problem(environ=None):
+    """Why EXTRA_ARGS cannot be used: it does not parse, or it would override
+    an option cancellation and isolation rely on (long-option prefixes count)."""
+    try:
+        words = shlex.split(setting(_env(environ), "EXTRA_ARGS", ""))
+    except ValueError as exc:
+        return "%s_EXTRA_ARGS does not parse: %s" % (PREFIX, exc)
+    bad = [w for w in words if w[:2] in ("-J", "-D") or len(w.split("=")[0]) > 2
+           and any(r.startswith(w.split("=")[0]) for r in RESERVED)]
+    return bad and "%s_EXTRA_ARGS may not set %s; the CLI is not run" % (
+        PREFIX, " ".join(bad)) or None
+
+
 def job_name(name):
     """A unique job name: cancellable before sbatch prints the job ID."""
     name = re.sub(r"[^A-Za-z0-9._-]", "-", str(name or "call"))[:40] or "call"
@@ -354,10 +368,10 @@ def _read(path):
         return None
 
 
-def _job_gone(found, job_id, cluster, env, cwd):
+def _job_gone(found, job_id, cluster, env, cwd, seconds=COMMAND_TIMEOUT):
     """Only an answered query reads as gone; a failed squeue never ends a call."""
     rc, out, err = _call([found["squeue"]] + _on(cluster) + ["-h", "-j", job_id, "-o", "%T"],
-                         env, cwd)
+                         env, cwd, min(COMMAND_TIMEOUT, seconds))
     return (rc == 0 and not out.strip()) or (
         rc is not None and rc != 0 and "invalid job id" in err.lower())
 
@@ -427,7 +441,7 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
     output come from the compute node unchanged; any error returns rc None and
     never runs the command locally."""
     env = _env(environ)
-    problem = tools_problem(env)
+    problem = tools_problem(env) or extra_args_problem(env)
     if problem:
         return None, None, None, problem, None
     found = tools(env)
@@ -490,7 +504,7 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
                 return None, None, None, "slurm job %s %s" % (job_id, why), job_id
             if gone_at is None and now >= next_squeue:
                 next_squeue = now + SQUEUE_SECONDS
-                if _job_gone(found, job_id, cluster, sub_env, str(stage)):
+                if _job_gone(found, job_id, cluster, sub_env, str(stage), limit - now):
                     gone_at = now
             if gone_at is not None and now - gone_at >= GRACE_SECONDS:
                 return None, None, None, "slurm job %s ended (%s) without writing rc.txt" % (
@@ -503,6 +517,14 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
         stdout, stderr = _read(stage / "stdout.txt") or "", _read(stage / "stderr.txt") or ""
         if cli_rc in (UNSEEN_RC, PREFLIGHT_REFUSED_RC) and stderr.startswith("brood-conclave:"):
             return None, None, None, "slurm job %s: %s" % (job_id, stderr.strip()[:300]), job_id
+        try:  # the node's own clock: a late poll (a slow squeue) cannot accept a late answer
+            ran = os.stat(str(stage / "rc.txt")).st_mtime - os.stat(
+                str(stage / "cli_started")).st_mtime
+        except OSError:
+            ran = None
+        if ran is not None and ran > seconds + 1.0:  # 1 s: coarse shared-storage mtimes
+            return None, None, None, "slurm job %s timed out after %.1fs" % (job_id, seconds), \
+                job_id
         if preflight is not None and preflight_check is not None:
             try:
                 pre_rc = int((_read(stage / "preflight.rc") or "").strip())
@@ -515,10 +537,10 @@ def run_cli_via_slurm(cmd, stdin_text, *, name, seconds, cwd, strip_key, managed
                 return None, None, None, "slurm job %s: %s" % (job_id, why), job_id
         return cli_rc, stdout, stderr, None, job_id
     finally:
-        if job is not None:
+        if job is not None:  # still registered while cancelling, so SIGTERM finds it
+            _cancel(job, str(stage.parent))
             with _LOCK:
                 _ACTIVE.pop(stage, None)
-            _cancel(job, str(stage.parent))
         if stage is not None:
             _release(stage)
 
