@@ -22,9 +22,10 @@ SEAT_STATUSES = ("answered", "failed", "missing", "unparsed")
 STANCES = ("agree", "disagree", "uncertain")
 GOOD_VOTES = ("approve", "approve_with_reservations")
 EXCLUDE_REASONS = ("binary_file", "outside_focus", "git_submodule", "symlink")
-# Blind as invoked (agy told not to read, pi --no-tools, claude web-only);
-# the read challenge checks every other route.
-BLIND_HARNESSES = ("agy", "pi", "claude")
+# Blind as invoked (agy told not to read, pi --no-tools). claude reads the
+# snapshot with Read plus --add-dir (conclave.claude_reads); the read
+# challenge checks every route that is not blind.
+BLIND_HARNESSES = ("agy", "pi")
 FINDING_FIELDS = ("id", "title", "location", "mechanism", "result_impact", "evidence")
 OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")

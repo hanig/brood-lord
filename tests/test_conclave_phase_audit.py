@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.test_conclave_subscriptions import calls, fake_env
 from tests.watchdog_guard import guarded_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -471,6 +472,20 @@ class LongLines(Base):
             write_post(self.board / "votes" / "p1", seat, {"vote": "approve"})
         verdict = self.verdict()
         self.assertEqual(verdict["status"], "pass", verdict["status_reasons"])
+
+    def test_claude_and_codex_cli_routes_answer_long_slices(self):
+        challenges = self.build_long()
+        with mock.patch.dict(os.environ, fake_env(self.root), clear=True):
+            code, out = run(["round", str(self.board), "0", "--seats", "s1,s3", "--no-lor"])
+        self.assertIsNone(code, out)
+        rows = {r["seat"]: r for r in P.round0_report(self.board, self.meta())}
+        self.assertTrue(rows["s1"]["read_challenge_passed"], rows["s1"]["errors"])
+        self.assertTrue(rows["s3"]["read_challenge_passed"], rows["s3"]["errors"])
+        runs = {c["kind"]: c for c in calls(self.root) if c["call"] == "run"}
+        snap = self.board / "snapshot"
+        for kind in ("claude", "codex"):
+            self.assertEqual(set(runs[kind]["opened"]) & {str(snap / c["path"]) for c in
+                             challenges.values()}, {str(snap / c["path"]) for c in challenges.values()})
 
     def test_full_padded_or_wrong_slices_fail_and_gates_stay(self):
         challenges = self.build_long()

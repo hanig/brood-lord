@@ -40,6 +40,51 @@ environment, falling back to `export` lines in `~/.zshrc`. It never installs a
 harness. Without a working route for a seat, report that seat unavailable with
 the doctor's reason; never invent a panelist's answer, stance or vote.
 
+`claude` and `codex` run on subscriptions only (`scripts/subscriptions.py`):
+every call, login check and `codex debug models` discovery gets the caller's
+environment minus every provider, billing and session variable (API keys,
+`*_BASE_URL`, Bedrock/Vertex switches, every `LOR_*`), keeping only
+`CLAUDE_CONFIG_DIR`/`CODEX_HOME`. Before each call and each discovery `claude
+auth status` must exit 0 and show an active `claude.ai` login on the
+first-party API, and `codex login status` must exit 0 and say `Logged in using
+ChatGPT`; anything else makes the route unavailable, never billed another way.
+Codex runs with `forced_login_method="chatgpt"` and `model_provider="openai"`,
+and is refused when `$CODEX_HOME/config.toml` (default `~/.codex`), read as
+TOML, sets another `model_provider` or an `openai_base_url` or
+`chatgpt_base_url` at top level or in the active `profile`, or does not parse. Claude gets `--tools` and `--allowedTools` with the same
+list, so a saved profile permission cannot add a tool such as Write.
+
+On a constrained host, a Slurm login node (any of sbatch, squeue or scancel on
+PATH outside a job) or an interactive `sh_agent` allocation (or a pty allocation
+inside a Lor session), those calls, the doctor's probes and discovery run as
+Slurm jobs (`scripts/conclave_slurm.py`, the same
+placement and cleanup as brood-review-gate): `sbatch --parsable --export=NONE
+--no-requeue`, job name `brood-conclave-*`, from a private 0700 staging
+directory under `$XDG_STATE_HOME/brood-conclave/slurm-seats` (or
+`BROOD_CONCLAVE_SLURM_STAGE_DIR`), and the command under `env -i` with only
+HOME, USER, PATH, LANG, LC_ALL and a node-local TMPDIR. The compute node checks
+the subscription login and that the seat's working directory and every audit
+read path are visible before the CLI starts (Claude's check reads top-level JSON
+keys with `python3`, so it must be on the compute PATH). Queue wait does not count against
+the call timeout: it runs from the job's CLI start, the login preflight gets 60
+s, and a job still queued after `BROOD_CONCLAVE_SLURM_QUEUE_SECONDS` (default
+three times the timeout, at least 10 minutes) is cancelled. Each job has a
+unique name (`brood-conclave-<seat>-<token>`), registered before sbatch runs:
+the job is cancelled and its staging removed on success, failure, timeout,
+interruption and SIGTERM, by name if sbatch has not yet printed its ID, and on
+the cluster sbatch reports (`<id>;<cluster>`, or `--clusters`/`-M` in
+`EXTRA_ARGS`, which may not set the job name, `--export`, `--requeue`,
+`--parsable` or `--chdir`). A late answer whose node-side runtime exceeds the
+timeout is refused; `--time` is the call timeout plus 6 minutes. A missing Slurm
+tool, a failed submission, staging or preflight makes the route unavailable
+with its reason; the CLI is never run on the constrained host instead. Ordinary hosts, batch jobs and other
+interactive allocations run locally, and a conclave job never submits another.
+Prerequisites: the board, the staging root, both CLIs and their subscription
+logins must be visible from compute nodes (a shared filesystem). Settings:
+`BROOD_CONCLAVE_SLURM=off|force|auto` and `BROOD_CONCLAVE_SLURM_{PARTITION,
+ACCOUNT,QOS,CPUS,MEM,TIME,QUEUE_SECONDS,EXTRA_ARGS}`; without a partition, an interactive
+default partition's `<name>_batch` sibling is chosen when listed `up`.
+
 ## 1. Roster
 
 `conclave resolve` picks the top model per family from the live OpenRouter
@@ -74,7 +119,7 @@ Every route runs with web search on; a route without search is not a route.
 |---|---|---|
 | openai | codex → pi → opencode → lor | `codex --search`; OpenRouter `:online`; opencode Exa `websearch` |
 | google | agy → pi → opencode → lor | Google grounding; `:online`; Exa |
-| anthropic | claude → pi → opencode → lor | `--allowedTools WebSearch,WebFetch`; `:online`; Exa |
+| anthropic | claude → pi → opencode → lor | `--tools`/`--allowedTools WebSearch,WebFetch` (plus `Read` for figures and audit files); `:online`; Exa |
 | meta | pi → opencode → lor | `:online`; Exa |
 
 `lor` runs each seat as a Lor subagent on the Lor router with full sandbox
@@ -236,7 +281,12 @@ change reported results). The brief carries the claims, headline numbers and
 claim-to-code pointers. `new` refuses a dirty repo or a board inside it, pins commit
 and tree, writes every tracked blob into `snapshot/` from the object store (never
 `git archive`) with `manifest.json`, `repo-manifest.md` and a hidden read challenge,
-and refuses blind routes (agy, pi, claude as invoked).
+and refuses blind routes (agy, pi). In code-audit and phase-audit `round` and
+`ratify`, claude gets only `Read,WebSearch,WebFetch` with `--add-dir` for the
+snapshot (the board directory itself is not added; `repo-manifest.md` is copied
+into the seat's working directory), and codex runs `-s read-only`; both packets
+list those read-only paths at every stage. The read challenge, not the
+invocation, is the evidence that a seat read the snapshot.
 
 Around every `round` and `ratify` the snapshot must match the manifest and the repo
 keep its pinned HEAD and a clean worktree, else exit 4 and an `incomplete` verdict

@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.test_conclave_subscriptions import calls, fake_env
 from tests.watchdog_guard import guarded_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,6 +157,34 @@ class Base(unittest.TestCase):
         return audit.compute_verdict(self.board)
 
 
+class CliRead(Base):
+    def test_claude_and_codex_read_the_snapshot_at_every_stage(self):
+        self.assertIsNone(self.new()[0])
+        snap, seats = str(self.board / "snapshot"), "openai,anthropic"
+        with mock.patch.dict(os.environ, fake_env(self.root), clear=True):
+            code, out = run(["round", str(self.board), "0", "--seats", seats, "--no-lor"])
+            self.assertIsNone(code, out)
+            (self.board / "statement.md").write_text("No critical bugs found.\n")
+            run(["ratify", str(self.board), "--seats", seats, "--no-lor"])
+        challenge = self.meta()["audit"]["read_challenge"]
+        for seat in ("openai", "anthropic"):
+            data = json.loads((self.board / "r0" / (seat + ".json")).read_text())
+            self.assertTrue(audit.challenge_passed(challenge, data["read_challenge_line"]), seat)
+            self.assertEqual(json.loads((self.board / "votes" / "p1" / (seat + ".json"))
+                                        .read_text())["vote"], "approve")
+        runs = [c for c in calls(self.root) if c["call"] == "run"]
+        self.assertEqual(len(runs), 4)
+        for entry in runs:  # round 0 and ratification both opened snapshot files
+            self.assertTrue(any(p.startswith(snap + os.sep) for p in entry["opened"]), entry)
+            self.assertEqual(entry["denied"], [])
+            if entry["kind"] == "claude":
+                argv = entry["argv"]
+                self.assertEqual(argv[argv.index("--allowedTools") + 1], "WebSearch,WebFetch,Read")
+                self.assertEqual(argv[argv.index("--tools") + 1], "WebSearch,WebFetch,Read")
+                self.assertEqual(argv[argv.index("--add-dir") + 1], snap)
+                self.assertNotIn(str(self.board), [a for a in argv if a != snap])
+
+
 class Pinning(Base):
     def test_refusals_leave_no_board(self):
         plain = self.root / "plain"
@@ -204,8 +233,9 @@ class Pinning(Base):
         seats = json.loads((self.board / "roster.json").read_text())["seats"]
         self.assertEqual({s: [r["harness"] for r in seats[s]["routes"]] for s in SEATS},
                          {"openai": ["codex"], "google": ["opencode"],
-                          "anthropic": ["lor"], "meta": ["opencode"]})
+                          "anthropic": ["claude", "lor"], "meta": ["opencode"]})
         self.assertIn("agy", [x["harness"] for x in seats["google"]["skipped"]])
+        self.assertEqual(seats["anthropic"].get("skipped", []), [])
 
     def test_focus_keeps_callers_on_disk_but_out_of_scope(self):
         self.assertIsNone(self.new("--focus", "src/eval.py")[0])

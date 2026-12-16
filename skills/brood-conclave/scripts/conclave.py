@@ -50,7 +50,9 @@ import urllib.request
 from pathlib import Path
 
 import audit
+import conclave_slurm
 import phase_audit
+import subscriptions
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -113,6 +115,10 @@ LOR_NOTE = (
     "- Your final message is your whole answer, exactly in the requested "
     "format. Do not call `pass`, put nothing after the JSON block, and do not "
     "end with a summary of what you did.\n")
+# Named in claude and codex packets at every audit stage (ratify packets do
+# not name the snapshot themselves).
+READS_NOTE = ("\n\nRead-only audit files for this task (open and read them; "
+              "change nothing):\n")
 LOR_FIGURES = "\n\nFigures for this task (open each with the read tool):\n"
 LOR_ATTACHMENTS = "\n\nOther attached files for this task:\n"
 TRUTHY = {"1", "true", "yes", "on"}
@@ -269,8 +275,9 @@ def native_catalogs():
                 _run_quiet(["opencode", "models", vendor]).splitlines()
                 if line.strip().startswith(vendor + "/"))
     if shutil.which("codex"):
-        try:
-            rows = json.loads(_run_quiet(["codex", "debug", "models"]) or "[]")
+        try:  # subscription CLI: clean env, offloaded on a constrained host
+            rows = json.loads(subscriptions.discover(
+                "codex", ["codex", "debug", "models"]) or "[]")
         except ValueError:
             rows = []
         if isinstance(rows, dict):
@@ -784,17 +791,39 @@ def _opencode_text(stdout):
     return "".join(by_message[order[-1]]) if order else ""
 
 
-def build_argv(route, packet, packet_path, images, workdir, out_file):
-    """(argv, env, stdin_text) for one route."""
+def claude_reads(read_paths, workdir):
+    """(directories for --add-dir, [(file, its copy in workdir)]) for audit
+    read paths: Claude's Read reaches only its working and added directories,
+    and a single file such as repo-manifest.md is copied in rather than
+    exposing its whole board directory."""
+    dirs, copies = [], []
+    for path in read_paths or ():
+        path = Path(path)
+        if path.is_dir():
+            dirs.append(str(path))
+        else:
+            copies.append((path, Path(workdir) / "attachments" / path.name))
+    return dirs, copies
+
+
+def build_argv(route, packet, packet_path, images, workdir, out_file,
+               read_paths=()):
+    """(argv, env, stdin_text) for one route. read_paths are the audit
+    snapshot and manifest every audit stage must be able to read. claude and
+    codex ignore env: subscriptions.run_cli runs them with child_env()."""
     env = dict(os.environ)
     harness, model, effort = route["harness"], route["model"], route["effort"]
     if harness == "codex":
         argv = ["codex", "--search", "exec", "-m", model, "-c",
-                'model_reasoning_effort="%s"' % effort, "-s", "read-only",
+                'model_reasoning_effort="%s"' % effort, "-c",
+                'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
+                "-s", "read-only",
                 "--skip-git-repo-check", "-C", str(workdir),
                 "-o", str(out_file)]
         if images:
             argv += ["-i", ",".join(images)]
+        if read_paths:
+            packet += READS_NOTE + "".join("- %s\n" % p for p in read_paths)
         return argv + ["-"], env, packet
     if harness == "agy":
         return ["agy", "--model", model, "--sandbox",
@@ -818,15 +847,23 @@ def build_argv(route, packet, packet_path, images, workdir, out_file):
                 "-f", str(packet_path)]
         return argv + list(images), env, None
     if harness == "claude":
-        tools = "WebSearch,WebFetch" + (",Read" if images else "")
+        tools = "WebSearch,WebFetch" + (",Read" if images or read_paths else "")
+        # --tools limits the available set (a saved profile permission cannot
+        # add Write); --allowedTools preapproves the same tools.
         argv = ["claude", "-p", "--model", model, "--effort", effort,
-                "--allowedTools", tools, "--output-format", "text",
+                "--tools", tools, "--allowedTools", tools, "--output-format", "text",
                 "--no-session-persistence", "--strict-mcp-config",
                 "--setting-sources", "project"]
         if images:
             argv += ["--add-dir", str(Path(images[0]).parent)]
             packet += "\n\nFigures for this task (read them with the Read " \
                 "tool):\n" + "\n".join("- " + i for i in images)
+        dirs, copies = claude_reads(read_paths, workdir)
+        for folder in dirs:
+            argv += ["--add-dir", folder]
+        if read_paths:
+            packet += READS_NOTE + "".join("- %s\n" % d for d in dirs) + "".join(
+                "- %s (a copy of %s)\n" % (c, f) for f, c in copies)
         return argv, env, packet
     raise ValueError("unknown harness %s" % harness)
 
@@ -846,8 +883,10 @@ def _failure_detail(rc, out, err, text, timeout):
 
 
 def run_route(route, packet, images, workdir, timeout, log_path,
-              min_chars=MIN_ANSWER_CHARS, board_dir=None, attachments=None):
-    """Run one route; returns (ok, text, detail, seconds)."""
+              min_chars=MIN_ANSWER_CHARS, board_dir=None, attachments=None,
+              read_paths=()):
+    """Run one route; returns (ok, text, detail, seconds). claude and codex
+    go through subscriptions.run_cli and record their placement in route."""
     workdir = Path(workdir)
     if workdir.exists():
         shutil.rmtree(workdir)
@@ -864,9 +903,25 @@ def run_route(route, packet, images, workdir, timeout, log_path,
     if route["harness"] == "agy":
         images = []
     argv, env, stdin_text = build_argv(route, packet, packet_path, images,
-                                       workdir, out_file)
+                                       workdir, out_file, read_paths)
     started = time.time()
-    rc, out, err = _spawn(argv, workdir, env, stdin_text, timeout)
+    if route["harness"] in subscriptions.HARNESSES:
+        if route["harness"] == "claude":
+            for source, copy in claude_reads(read_paths, workdir)[1]:
+                copy.parent.mkdir(exist_ok=True)
+                shutil.copyfile(str(source), str(copy))
+        rc, out, err, info = subscriptions.run_cli(
+            route["harness"], argv, stdin_text, workdir, timeout, workdir.name,
+            [str(p) for p in read_paths] + list(images))
+        route.update(info)
+        if info.get("error"):
+            ok, text, _, seconds = _finish_route(
+                route, argv, 1, out, err + "\n" + info["error"], "",
+                round(time.time() - started), log_path, min_chars, timeout)
+            return False, "", "unavailable (%s): %s" % (
+                info["placement"], info["error"][:300]), seconds
+    else:
+        rc, out, err = _spawn(argv, workdir, env, stdin_text, timeout)
     seconds = round(time.time() - started)
     if route["harness"] == "codex":
         text = out_file.read_text() if out_file.exists() else ""
@@ -995,6 +1050,7 @@ def _on_sigterm(signum, frame):
         sessions = list(_ACTIVE_LOR_SESSIONS)
     for sid in sessions:
         _stop_lor_session(sid)
+    conclave_slurm.cancel_active_jobs()  # os._exit skips their finally blocks
     os._exit(128 + signum)
 
 
@@ -1071,7 +1127,8 @@ def doctor_failures():
 
 
 def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
-             prefer=None, lor_only=False, board_dir=None, attachments=None):
+             prefer=None, lor_only=False, board_dir=None, attachments=None,
+             read_paths=()):
     """Try the seat's routes in order until one answers; write post + meta."""
     ordered = select_routes(seat, effort, prefer=prefer, lor_only=lor_only)
     failed = doctor_failures()
@@ -1081,11 +1138,14 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
         ok, text, detail, seconds = run_route(
             route, packet, images, work, timeout,
             out_dir / "logs" / ("%s.%s.log" % (seat_key, route["harness"])),
-            board_dir=board_dir, attachments=attachments)
+            board_dir=board_dir, attachments=attachments,
+            read_paths=read_paths)
         attempts.append({"harness": route["harness"], "model": route["model"],
                          "effort": route["effort"], "ok": ok,
                          "seconds": seconds, "detail": detail,
                          "doctor_failed": route_key(route) in failed})
+        attempts[-1].update({k: route[k] for k in ("placement", "slurm_job_id")
+                             if route.get(k)})
         if ok:
             (out_dir / (seat_key + ".md")).write_text(text)
             parsed = extract_json(text)
@@ -1099,6 +1159,8 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
                     "images_passed": bool(images) and
                     route["harness"] != "agy",
                     "attempts": attempts, "finished": utc_now()}
+            meta.update({k: route[k] for k in ("placement", "slurm_job_id")
+                         if route.get(k)})
             if route["harness"] == "lor":
                 sess = read_json(work / "session.json") or {}
                 if sess.get("session_id"):
@@ -1516,8 +1578,8 @@ def cmd_round(args):
                                        audit_mode, extra) for s in chosen}
     images = images_of(board)
     attachments = attachments_of(board)
-    if audit_mode:
-        attachments += audit.seat_attachments(board)
+    read_paths = audit.seat_attachments(board) if audit_mode else []
+    attachments += read_paths
     jobs = []
     for seat in chosen:
         if (out_dir / (seat + ".md")).exists() and not args.force:
@@ -1543,7 +1605,7 @@ def cmd_round(args):
             else:
                 argv, _, _ = build_argv(
                     route, packets[seat], out_dir / "packets" / (seat + ".md"),
-                    images, work, work / "answer.md")
+                    images, work, work / "answer.md", read_paths)
             print("  %-10s %s" % (seat, shlex.join(
                 [a if len(a) < 200 else a[:60] + "..." for a in argv])))
             continue
@@ -1551,7 +1613,7 @@ def cmd_round(args):
             seat, roster["seats"][seat], packets[seat], images,
             out_dir, args.timeout * 60, args.effort or meta["effort"],
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
-            attachments=attachments)))
+            attachments=attachments, read_paths=read_paths)))
     if args.dry_run or not jobs:
         return
     phase = "round %d" % k
@@ -1767,7 +1829,7 @@ def cmd_ratify(args):
             seat, roster["seats"][seat], packet, [], out_dir,
             args.timeout * 60, args.effort or meta["effort"],
             prefer.get(seat), lor_only=lor_mode, board_dir=board,
-            attachments=attachments)))
+            attachments=attachments, read_paths=attachments or ())))
     phase = "ratification pass %d" % n
     if audit_mode:
         audit_call(audit.verify_boundaries, board, meta, phase + " pre", code=4)
