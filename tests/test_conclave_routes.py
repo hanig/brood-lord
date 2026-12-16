@@ -153,6 +153,8 @@ class Resolve(Temp):
                 else:  # no qualifying CLI model: unavailable, never pi or lor
                     self.assertIsNone(picked["openai"])
                     self.assertIn("UNAVAILABLE: codex: ", out)
+                # The flagship stays recorded for an off-session --lor synthesis.
+                self.assertEqual(openai["headline"], "openai/" + HEADLINE if model == LISTED else None)
                 if model == LISTED:
                     self.assertEqual(openai["status"], "SUBSCRIPTION")
                     self.assertIn(HEADLINE, openai["why"])
