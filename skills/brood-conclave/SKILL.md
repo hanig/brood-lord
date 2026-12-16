@@ -34,8 +34,9 @@ background; you are notified when they finish.
 
 `scripts/conclave.py` needs Python 3.9+ (standard library only) plus the seat
 harnesses it routes to: by default `claude` and `codex` on their subscriptions
-and, inside a Lor session (`LOR_SESSION_ID` set), the `lor` CLI; `agy`, `pi` and
-`opencode` run only under `--no-lor` or an explicit `--route`. codex, agy and
+and, inside a Lor session (`LOR_SESSION_ID` set), the `lor` CLI; `agy` runs
+only under `--no-lor` or an explicit `--route`, and the paid `pi` and
+`opencode` only under an explicit `--route`. codex, agy and
 claude use their own logins; pi and opencode take provider keys from the
 environment, falling back to `export` lines in `~/.zshrc`. It never installs a
 harness. Without a working route for a seat, report that seat unavailable with
@@ -107,7 +108,10 @@ Opus 6, GPT-7 Astra) appears. The rules live in `families.json`:
   that `codex debug models` lists on the ChatGPT subscription, flagged
   `SUBSCRIPTION` when OpenRouter's pick is newer (a subscription that refused
   Astra 6.3 listed 6.2 as its highest, and 6.2 ran). If codex lists no model of
-  those lines, the seat is unavailable. `claude` lists no models, so the
+  those lines, the seat is unavailable. Only the codex route takes that model:
+  the seat's Lor and OpenRouter routes keep the OpenRouter flagship, so an
+  explicit `--lor` runs (and records) the model Lor serves, and mixed runs
+  (and records) the one codex lists. `claude` lists no models, so the
   anthropic seat keeps the catalog pick and an unsupported id is refused, not
   replaced.
 
@@ -125,7 +129,7 @@ old default cannot make a new board `xhigh`.
 Every route runs with web search on; a route without search is not a route.
 Routing (`scripts/routes.py`) is mixed by default, on new and existing boards:
 
-| family | default route | other routes (`--no-lor` or `--route`) | search |
+| family | default route | other routes (`--route`; agy also `--no-lor`) | search |
 |---|---|---|---|
 | openai | codex (ChatGPT subscription) | pi, opencode, opencode-direct, lor | `codex --search`; OpenRouter `:online`; opencode Exa `websearch` |
 | google | lor | agy, pi, opencode | `lor web search`; Google grounding; `:online`; Exa |
@@ -137,19 +141,24 @@ installed, no qualifying model in codex's inventory, no Lor session, a cached
 roster without it) or exits non-zero, times out, answers too briefly or is
 refused, the seat is reported `UNAVAILABLE` or `FAILED` with the reason and
 stays on the board (a quorum counts it missing). It is never moved to Lor, a
-paid API or another provider; its `.meta.json` records the one attempt and
-`routing` (mode and why). Precedence, highest first:
+paid API or another provider; its `.meta.json` records the one attempt, its
+`harness`, `route_model` and `effort` (also when it failed), and `routing`
+(mode and why). Precedence, highest first:
 
 1. `--route SEAT=HARNESS` on this command: only that harness for that seat
    (pi, opencode and opencode-direct are paid; say so).
 2. `--lor` on this command: every seat as a Lor subagent (`lor` on PATH and
-   `LOR_SESSION_ID` required). Never stored: pass it to each command.
+   `LOR_SESSION_ID` required, unless `--route` moves every selected seat
+   off Lor). Never stored: pass it to each command.
 3. `--no-lor` on this command, or a stored no-Lor constraint: board.json
    `"routing": "no-lor"` (written by `new --no-lor`), a legacy board's
    `"lor": false`, `CONCLAVE_LOR=0`, or `"lor": false` in families.json.
-   claude and codex seats stay on their subscriptions; google runs its first
-   planned non-Lor route (agy), meta its first (pi, paid OpenRouter); a route
-   the doctor failed in the last week goes last.
+   Each seat runs only its family's first non-paid, non-Lor route: claude and
+   codex seats stay on their subscriptions, google runs agy. A paid API route
+   (pi, opencode, opencode-direct) is never chosen implicitly, so meta, or
+   google when agy is not installed or not planned, is `UNAVAILABLE` with zero
+   paid calls; opt in per seat with `--route meta=pi`. A route the doctor
+   failed is still the one route: it is attempted and its failure reported.
 4. Mixed.
 
 A stored `"lor": true` (boards created before mixed routing, `CONCLAVE_LOR=1`,

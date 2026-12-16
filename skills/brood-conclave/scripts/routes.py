@@ -14,9 +14,11 @@ google and meta as Lor subagents). Precedence, highest first:
 A stored `"lor": true` (a legacy board, `CONCLAVE_LOR=1`, families.json) is not
 an opt-in: the old default wrote it on every board, so it cannot be told from a
 deliberate choice, and it must not move a subscription seat onto paid calls.
-Under no-Lor a subscription seat still runs only its subscription CLI; a Lor
-family runs its first planned non-Lor harness. A seat runs exactly one route: a
-failure or refusal is reported, never retried on another route.
+Under no-Lor a seat runs only its family's first non-paid, non-Lor harness
+(claude, codex, agy): a subscription seat its CLI, google agy. A paid API
+harness (PAID) runs only by `--route`, so meta under no-Lor, or google when agy
+is missing, is unavailable. A seat runs exactly one route: a failure or refusal
+is reported, never retried on another route.
 """
 
 import os
@@ -24,6 +26,7 @@ import os
 MIXED, ALL_LOR, NO_LOR = "mixed", "lor", "no-lor"
 LOR = "lor"
 SUBSCRIPTION = ("claude", "codex")
+PAID = ("pi", "opencode", "opencode-direct")
 DEFAULTS = SUBSCRIPTION + (LOR,)
 FALSY = {"0", "false", "no", "off"}
 
@@ -79,7 +82,8 @@ def harnesses(seat_key, seat, run_mode, config, prefer=None):
     else:
         chain = [r.get("harness") for r in (seat or {}).get("routes") or []
                  if isinstance(r, dict)]
-    return [h for h in chain if h and h != LOR], "no-Lor"
+    free = [h for h in chain if h and h != LOR and h not in PAID]
+    return free[:1], "no-Lor; paid API routes run only with --route"
 
 
 def stored_mode(run_mode):

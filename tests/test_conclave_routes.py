@@ -144,6 +144,9 @@ class Resolve(Temp):
                 if model != NEWER:  # a native-only model has no OpenRouter pi route
                     self.assertIn("pi", routes)  # planned for explicit --route only
                 self.assertEqual(routes.get("codex", {}).get("model"), codex)
+                # Lor keeps the flagship it serves; only codex takes the subscription pick.
+                self.assertEqual(routes["lor"]["catalog_id"],  # NEWER is a native upgrade
+                                 "openai/" + (NEWER if model == NEWER else HEADLINE))
                 if codex:
                     self.assertEqual((picked["openai"]["harness"], picked["openai"]["model"],
                                       picked["openai"]["effort"]), ("codex", codex, "high"))
@@ -179,10 +182,11 @@ class Policy(Temp):
             return C.select_route(key, seat_ or roster()["seats"][key], "high", mode, prefer)
 
     def test_each_mode_picks_one_route(self):
-        want = {R.MIXED: ["codex", "lor", "claude", "lor"], R.NO_LOR: ["codex", "agy", "claude", "pi"],
+        want = {R.MIXED: ["codex", "lor", "claude", "lor"], R.NO_LOR: ["codex", "agy", "claude", None],
                 R.ALL_LOR: ["lor"] * 4}
         for mode, harnesses in want.items():
-            self.assertEqual([self.pick(k, mode)[0]["harness"] for k in SEATS], harnesses, mode)
+            self.assertEqual([(self.pick(k, mode)[0] or {}).get("harness") for k in SEATS],
+                             harnesses, mode)
         self.assertEqual(self.pick("openai", R.MIXED, prefer="pi")[0]["harness"], "pi")
         self.assertEqual(self.pick("anthropic", R.ALL_LOR, prefer="claude")[0]["harness"], "claude")
 
@@ -194,6 +198,29 @@ class Policy(Temp):
             got, why = self.pick("openai", mode, seat_=paid_only)
             self.assertIsNone(got, mode)
             self.assertIn("codex: not in inventory", why)
+
+    def test_no_lor_never_runs_a_paid_route_implicitly(self):
+        no_agy = seat("google/gemini-9-argon", route("pi", "p"), route("opencode", "o"),
+                      lor("google/gemini-9-argon"),
+                      skipped=[{"harness": "agy", "reason": "agy is not installed"}])
+        got, why = self.pick("google", R.NO_LOR, seat_=no_agy)
+        self.assertIsNone(got)
+        self.assertIn("agy: agy is not installed", why)
+        got, why = self.pick("meta", R.NO_LOR)
+        self.assertIsNone(got)
+        self.assertIn("paid API routes run only with --route", why)
+        self.assertEqual(self.pick("meta", R.NO_LOR, prefer="pi")[0]["harness"], "pi")  # explicit
+        # A doctor-failed agy is still the one route: attempted, never swapped for pi.
+        agy = route("agy", "gemini-9-argon-high")
+        (self.state / "doctor.json").write_text(json.dumps({"routes": {C.route_key(agy): {
+            "ok": False, "at": C.utc_now()}}}))
+        self.assertEqual(self.pick("google", R.NO_LOR)[0]["harness"], "agy")
+
+    def test_lor_route_synthesized_off_session_uses_the_flagship(self):
+        cached = dict(seat("openai/" + LISTED, route("codex", LISTED)), headline="openai/" + HEADLINE)
+        with mock.patch.object(C, "lor_models", return_value=[]):
+            got, _ = self.pick("openai", R.ALL_LOR, seat_=cached)
+        self.assertEqual((got["harness"], got["catalog_id"]), ("lor", "openai/" + HEADLINE))
 
     def test_lor_families_need_a_lor_session(self):
         for mode in (R.MIXED, R.ALL_LOR):
@@ -281,6 +308,10 @@ class Cli(Temp):
             self.assertEqual([a["harness"] for a in metas[key]["attempts"]],
                              ["codex" if key == "openai" else "claude"])
             self.assertIn("subscription unavailable", metas[key]["attempts"][0]["detail"])
+            # The attempted route is recorded at top level, as on a success.
+            self.assertEqual((metas[key]["harness"], metas[key]["route_model"], metas[key]["effort"]),
+                             ("codex", LISTED, "high") if key == "openai" else
+                             ("claude", "claude-opus-9-5", "high"))
         self.assertEqual(self.lor_starts(), ["google/gemini-9-argon", "meta/muse-wonder-9"])
 
     def test_no_lor_session_reports_lor_seats_unavailable(self):
@@ -294,6 +325,17 @@ class Cli(Temp):
                          {"openai": "codex", "anthropic": "claude", "google": None, "meta": None})
         self.assertIn("LOR_SESSION_ID", metas["meta"]["unavailable"])
         self.assertEqual(metas["meta"]["attempts"], [])
+        self.assertNotIn("harness", metas["meta"])
+        self.assertFalse((self.root / "lor.jsonl").exists())
+        # --lor needs a Lor session only for seats that still route to Lor.
+        (self.board / "statement.md").write_text("We agree on A.")
+        for cmd, ran in ((["round", self.board, "0", "--force"], None),
+                         (["ratify", self.board], 3)):  # 3: other seats have not voted
+            code, out = run(cmd + ["--seats", "openai", "--lor", "--route", "openai=codex"])
+            self.assertEqual(code, ran, out)
+            self.assertEqual(run(cmd + ["--seats", "openai", "--lor"])[0], 2)
+        self.assertEqual(json.loads((self.board / "votes" / "p1" / "openai.meta.json").read_text())
+                         ["harness"], "codex")
         self.assertFalse((self.root / "lor.jsonl").exists())
 
     def test_explicit_overrides_apply_to_one_command_only(self):
@@ -333,12 +375,50 @@ class Cli(Temp):
         meta = json.loads(meta_path.read_text())
         meta.pop("routing")
         for legacy, lines in ((True, ["codex --search", "lor session", "claude -p", "lor session"]),
-                              (False, ["codex --search", "agy --model", "claude -p", "pi --print"])):
+                              (False, ["codex --search", "agy --model", "claude -p",
+                                       "UNAVAILABLE: no route"])):
             meta_path.write_text(json.dumps(dict(meta, lor=legacy)))
             code, out = run(["round", self.board, "0", "--dry-run"])
             self.assertIsNone(code, out)
             for key, line in zip(SEATS, lines):
                 self.assertIn("  %-10s %s" % (key, line), out, legacy)
+
+    def test_no_lor_board_never_launches_paid_pi_for_google(self):
+        pi = self.root / "bin" / "pi"
+        pi.write_text("#!/bin/sh\necho ran >> %s\nexit 0\n" % (self.root / "pi.log"))
+        pi.chmod(0o755)
+        no_agy = seat("google/gemini-9-argon", route("pi", "openrouter/google/gemini-9-argon:online"),
+                      lor("google/gemini-9-argon"),
+                      skipped=[{"harness": "agy", "reason": "agy is not installed"}])
+        (self.state / "roster.json").write_text(json.dumps(roster(google=no_agy)))
+        self.assertIn("google     UNAVAILABLE: agy: agy is not installed", self.new("--no-lor"))
+        self.assertEqual(run(["round", self.board, "0", "--seats", "google,meta"])[0], 1)
+        for key in ("google", "meta"):
+            meta = json.loads((self.board / "r0" / (key + ".meta.json")).read_text())
+            self.assertEqual((meta["failed"], meta["attempts"]), (True, []), key)
+        self.assertFalse((self.root / "pi.log").exists())
+        self.assertFalse((self.root / "lor.jsonl").exists())
+        code, out = run(["round", self.board, "0", "--force", "--seats", "google", "--route",
+                         "google=pi", "--dry-run"])  # positive control: explicit opt-in
+        self.assertIn("  google     pi --print", out)
+
+    def test_lor_flagship_and_codex_pick_stay_separate(self):
+        native = {"codex": {LISTED: EFFORTS}, "agy": [], "opencode": set(),
+                  "lor": ["openai/" + HEADLINE, "google/gemini-9-argon"]}
+        with mock.patch.object(C, "fetch_catalog", return_value=CATALOG), \
+                mock.patch.object(C, "native_catalogs", return_value=native):
+            out = self.new("--lor", "--resolve")
+        self.assertIn("openai=openai/" + HEADLINE, out)
+        self.assertIsNone(run(["round", self.board, "0", "--lor", "--seats", "openai"])[0])
+        self.assertEqual(self.lor_starts(), ["openai/" + HEADLINE])
+        meta = json.loads((self.board / "r0" / "openai.meta.json").read_text())
+        self.assertEqual((meta["harness"], meta["route_model"], meta["model"]),
+                         ("lor", "openai/" + HEADLINE, "openai/" + HEADLINE))
+        self.assertIsNone(run(["round", self.board, "0", "--force", "--seats", "openai"])[0])
+        meta = json.loads((self.board / "r0" / "openai.meta.json").read_text())
+        self.assertEqual((meta["harness"], meta["route_model"], meta["model"]),
+                         ("codex", LISTED, "openai/" + LISTED))
+        self.assertEqual(self.lor_starts(), ["openai/" + HEADLINE])
 
     def test_doctor_probes_the_one_route_each_seat_runs(self):
         probed = []

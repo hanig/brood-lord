@@ -605,9 +605,17 @@ def ensure_lor_route(seat, effort, native=None):
         return None
     supported = next((r.get("supported") for r in seat.get("routes") or []
                       if r.get("supported")), [])
-    pick = {"id": seat["model"], "efforts": supported}
+    pick = {"id": seat.get("headline") or seat["model"], "efforts": supported}
     route, _ = plan_route("lor", pick, native or {"lor": lor_models()}, effort)
     return with_effort(route, effort) if route else None
+
+
+def ensure_lor_for(mode, chosen, prefer):
+    """Fail fast on --lor outside a Lor session only when a selected seat
+    still runs on Lor after its --route override."""
+    if mode == routing.ALL_LOR and any(
+            prefer.get(s, routing.LOR) == routing.LOR for s in chosen):
+        ensure_lor_available()
 
 
 def lor_problem():
@@ -647,9 +655,14 @@ def select_route(seat_key, seat, effort, mode=routing.MIXED, prefer=None,
                                        "resolve, or a new board)"))
     if not found:
         return None, "%s under %s" % ("; ".join(missing) or
-                                      "families.json names no default_route", why)
-    failed = doctor_failures()
-    return next((r for r in found if route_key(r) not in failed), found[0]), why
+                                      "no route this mode runs implicitly", why)
+    return found[0], why
+
+
+def route_identity(seat, route):
+    """The catalog id a route runs: its own, since a codex seat's subscription
+    pick and the Lor/OpenRouter flagship can differ, else the seat's."""
+    return (route or {}).get("catalog_id") or seat.get("model")
 
 
 _LOR_IDS_LOCK = threading.Lock()
@@ -706,6 +719,7 @@ def resolve(effort=None, quiet=False, mode=routing.MIXED):
     for key, family in config["families"].items():
         rows = candidates(catalog, family, today)
         notes = []
+        headline = None
         if family.get("pin"):
             pinned = [r for r in rows if r["id"] == family["pin"]]
             pick = pinned[0] if pinned else {
@@ -720,6 +734,7 @@ def resolve(effort=None, quiet=False, mode=routing.MIXED):
             upgraded, notes = native_upgrade(pick, family, native)
             if upgraded is not pick:
                 pick, status, why = upgraded, "NATIVE", notes[-1]
+            headline = pick
             listed, note = subscription_pick(pick, family, native, rows)
             if note:
                 pick, status, why = listed, "SUBSCRIPTION", note
@@ -729,8 +744,12 @@ def resolve(effort=None, quiet=False, mode=routing.MIXED):
             continue
         routes, skipped = [], []
         for harness in family["routes"]:
-            route, reason = plan_route(harness, pick, native, effort)
+            # Only codex runs the subscription pick; every other route keeps
+            # the flagship, so an explicit --lor runs what Lor serves.
+            use = pick if harness == "codex" or not headline else headline
+            route, reason = plan_route(harness, use, native, effort)
             if route:
+                route.setdefault("catalog_id", use["id"])
                 routes.append(route)
             else:
                 skipped.append({"harness": harness, "reason": reason})
@@ -740,6 +759,8 @@ def resolve(effort=None, quiet=False, mode=routing.MIXED):
             "model": pick["id"], "name": pick["name"], "status": status,
             "why": why, "price_out_per_m": round(pick["price_out"] * 1e6, 2),
             "routes": routes, "skipped": skipped, "notes": notes,
+            "headline": headline["id"] if headline and
+            headline["id"] != pick["id"] else None,
             "previous": was if was and was != pick["id"] else None,
             "new_in_catalog": sorted(r["id"] for r in rows
                                      if before and r["id"] not in before),
@@ -765,8 +786,10 @@ def print_roster(roster, mode=routing.MIXED, config=None):
             continue
         route, why = select_route(key, seat, roster["effort"], mode,
                                   config=config)
-        print("  %-10s %-34s %-8s %s" % (key, seat["model"], seat["status"],
-                                         seat["why"]))
+        shown = route_identity(seat, route)
+        print("  %-10s %-34s %-8s %s" % (key, shown, seat["status"],
+                                         seat["why"] if shown == seat["model"]
+                                         else "the flagship this route runs"))
         print("  %-10s route: %s" % ("", route_text(route) if route else
                                      "UNAVAILABLE: " + why))
         others = [route_text(r) for r in seat["routes"]
@@ -1207,7 +1230,7 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
             parsed = extract_json(text)
             if parsed is not None:
                 write_json(out_dir / (seat_key + ".json"), parsed)
-            meta = {"seat": seat_key, "model": seat["model"],
+            meta = {"seat": seat_key, "model": route_identity(seat, route),
                     "name": seat.get("name"), "harness": route["harness"],
                     "route_model": route["model"], "effort": route["effort"],
                     "seconds": seconds, "urls": len(set(URL.findall(text))),
@@ -1226,10 +1249,13 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
                     meta["cost_usd"] = sess["cost_usd"]
             write_json(out_dir / (seat_key + ".meta.json"), meta)
             return meta
-    meta = {"seat": seat_key, "model": seat.get("model"), "failed": True,
-            "attempts": attempts, "routing": routing_record,
+    meta = {"seat": seat_key, "model": route_identity(seat, route),
+            "failed": True, "attempts": attempts, "routing": routing_record,
             "finished": utc_now()}
-    if not attempts:
+    if route:  # what was attempted, as a successful meta records it
+        meta.update({"harness": route["harness"], "route_model": route["model"],
+                     "effort": route["effort"]})
+    else:
         meta["unavailable"] = why
     write_json(out_dir / (seat_key + ".meta.json"), meta)
     return meta
@@ -1602,14 +1628,18 @@ def cmd_new(args):
     write_json(board / "roster.json", {
         "resolved_at": roster["resolved_at"],
         "seats": {k: board_seats[k] for k in seats}})
-    stored = routing.stored_mode(mode)
-    print("board %s, routing %s, seats: %s" % (board, stored, ", ".join(
-        "%s=%s" % (k, board_seats[k].get("model")) for k in seats)))
+    # Show this command's mode: an explicit --lor shows the Lor flagship.
+    chosen = {k: select_route(k, board_seats[k], effort, mode,
+                              native={"lor": lor_known or []}, config=config)
+              for k in seats}
+    print("board %s, routing %s, seats: %s" % (
+        board, routing.stored_mode(mode), ", ".join(
+            "%s=%s" % (k, route_identity(board_seats[k], chosen[k][0]))
+            for k in seats)))
     if mode == routing.ALL_LOR:
         print("note: --lor is not stored; pass it again to round and ratify")
     for k in seats:
-        route, why = select_route(k, board_seats[k], effort, stored,
-                                  native={"lor": lor_known or []}, config=config)
+        route, why = chosen[k]
         print("  %-10s %s" % (k, route_text(route) if route else
                               "UNAVAILABLE: " + why))
     print("next: conclave.py round %s 0" % shlex.quote(str(board)))
@@ -1618,14 +1648,13 @@ def cmd_new(args):
 def cmd_round(args):
     board, meta, roster = load_board(args.board)
     mode, _ = routing.mode(args.lor, board_meta=meta, config=load_config())
-    if mode == routing.ALL_LOR:
-        ensure_lor_available()
     k = args.round
     out_dir = round_dir(board, k)
     brief = (board / "brief.md").read_text()
     seats = meta["seats"]
     chosen = args.seats.split(",") if args.seats else seats
     prefer = dict(item.split("=", 1) for item in args.route or [])
+    ensure_lor_for(mode, chosen, prefer)
     audit = audit_for(meta)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
     extra = audit.packet_values(board, meta) if audit_mode else {}
@@ -1869,8 +1898,9 @@ def cmd_cruxes(args):
 def cmd_ratify(args):
     board, meta, roster = load_board(args.board)
     mode, _ = routing.mode(args.lor, board_meta=meta, config=load_config())
-    if mode == routing.ALL_LOR:
-        ensure_lor_available()
+    chosen = args.seats.split(",") if args.seats else meta["seats"]
+    prefer = dict(item.split("=", 1) for item in args.route or [])
+    ensure_lor_for(mode, chosen, prefer)
     statement = board / "statement.md"
     if not statement.exists():
         die("write %s first" % statement)
@@ -1880,8 +1910,6 @@ def cmd_ratify(args):
     n = args.pass_number or (max(passes) + 1 if passes else 1)
     out_dir = votes / ("p%d" % n)
     last = latest_round(board)
-    chosen = args.seats.split(",") if args.seats else meta["seats"]
-    prefer = dict(item.split("=", 1) for item in args.route or [])
     audit = audit_for(meta)
     audit_mode = audit.is_audit(meta) and template_prefix(audit)
     extra = {"dispositions": audit_call(audit.dispositions_text, board),
