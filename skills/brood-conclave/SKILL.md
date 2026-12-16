@@ -40,6 +40,37 @@ environment, falling back to `export` lines in `~/.zshrc`. It never installs a
 harness. Without a working route for a seat, report that seat unavailable with
 the doctor's reason; never invent a panelist's answer, stance or vote.
 
+`claude` and `codex` run on subscriptions only (`scripts/subscriptions.py`):
+every call, login check and `codex debug models` discovery gets the caller's
+environment minus every provider, billing and session variable (API keys,
+`*_BASE_URL`, Bedrock/Vertex switches, `LOR_*` for Slurm submission), keeping
+only `CLAUDE_CONFIG_DIR`/`CODEX_HOME`. Before each call `claude auth status`
+must show an active `claude.ai` login on the first-party API and `codex login
+status` must say `Logged in using ChatGPT` (codex also runs with
+`forced_login_method="chatgpt"`); anything else makes the route unavailable,
+never billed another way.
+
+On a constrained host, a Slurm login node or an interactive `sh_agent`
+allocation (or a pty allocation inside a Lor session), those calls, the doctor's
+probes and discovery run as Slurm jobs (`scripts/conclave_slurm.py`, the same
+placement and cleanup as brood-review-gate): `sbatch --parsable --export=NONE
+--no-requeue`, job name `brood-conclave-*`, from a private 0700 staging
+directory under `$XDG_STATE_HOME/brood-conclave/slurm-seats` (or
+`BROOD_CONCLAVE_SLURM_STAGE_DIR`), and the command under `env -i` with only
+HOME, USER, PATH, LANG, LC_ALL and a node-local TMPDIR. The compute node checks
+the subscription login and that the seat's working directory and every audit
+read path are visible before the CLI starts. The job is cancelled and its
+staging removed on success, failure, timeout, interruption and SIGTERM; `--time`
+is the call timeout plus 5 minutes. A missing Slurm tool, a failed submission,
+staging or preflight makes the route unavailable with its reason; the CLI is
+never run on the constrained host instead. Ordinary hosts, batch jobs and other
+interactive allocations run locally, and a conclave job never submits another.
+Prerequisites: the board, the staging root, both CLIs and their subscription
+logins must be visible from compute nodes (a shared filesystem). Settings:
+`BROOD_CONCLAVE_SLURM=off|force|auto` and `BROOD_CONCLAVE_SLURM_{PARTITION,
+ACCOUNT,QOS,CPUS,MEM,TIME,EXTRA_ARGS}`; without a partition, an interactive
+default partition's `<name>_batch` sibling is chosen when listed `up`.
+
 ## 1. Roster
 
 `conclave resolve` picks the top model per family from the live OpenRouter
@@ -74,7 +105,7 @@ Every route runs with web search on; a route without search is not a route.
 |---|---|---|
 | openai | codex → pi → opencode → lor | `codex --search`; OpenRouter `:online`; opencode Exa `websearch` |
 | google | agy → pi → opencode → lor | Google grounding; `:online`; Exa |
-| anthropic | claude → pi → opencode → lor | `--allowedTools WebSearch,WebFetch`; `:online`; Exa |
+| anthropic | claude → pi → opencode → lor | `--allowedTools WebSearch,WebFetch` (plus `Read` for figures and audit files); `:online`; Exa |
 | meta | pi → opencode → lor | `:online`; Exa |
 
 `lor` runs each seat as a Lor subagent on the Lor router with full sandbox
@@ -236,7 +267,12 @@ change reported results). The brief carries the claims, headline numbers and
 claim-to-code pointers. `new` refuses a dirty repo or a board inside it, pins commit
 and tree, writes every tracked blob into `snapshot/` from the object store (never
 `git archive`) with `manifest.json`, `repo-manifest.md` and a hidden read challenge,
-and refuses blind routes (agy, pi, claude as invoked).
+and refuses blind routes (agy, pi). In code-audit and phase-audit `round` and
+`ratify`, claude gets only `Read,WebSearch,WebFetch` with `--add-dir` for the
+snapshot (the board directory itself is not added; `repo-manifest.md` is copied
+into the seat's working directory), and codex runs `-s read-only`; both packets
+list those read-only paths at every stage. The read challenge, not the
+invocation, is the evidence that a seat read the snapshot.
 
 Around every `round` and `ratify` the snapshot must match the manifest and the repo
 keep its pinned HEAD and a clean worktree, else exit 4 and an `incomplete` verdict
