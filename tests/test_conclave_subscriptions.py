@@ -133,6 +133,8 @@ if TOOL == "sbatch":
     print("4242;fake")
 elif TOOL == "squeue":
     print("PENDING" if mode == "pending" else "")
+elif TOOL == "sinfo":
+    print("short* up\nshort_batch up")
 '''
 
 
@@ -149,7 +151,7 @@ def fake_env(root, slurm=False, **extra):
     log = root / "log"
     log.mkdir(exist_ok=True)
     install(root / "bin", FAKE_CLI, ("claude", "codex"), log)
-    install(root / "slurm", FAKE_SLURM, ("sbatch", "squeue", "scancel"), log)
+    install(root / "slurm", FAKE_SLURM, ("sbatch", "squeue", "scancel", "sinfo"), log)
     path = [str(root / "bin")] + ([str(root / "slurm")] if slurm else []) + ["/usr/bin", "/bin"]
     (root / "home").mkdir(exist_ok=True)
     env = dict(SECRETS, PATH=os.pathsep.join(path), HOME=str(root / "home"),
@@ -306,7 +308,8 @@ class Transport(unittest.TestCase):
                 self.assertEqual(C.extract_json(text)["read_challenge_line"], "hidden_value = 41")
             subs = [e for e in calls(self.root, "slurm.jsonl") if e["tool"] == "sbatch"]
             self.assertEqual(len(subs), 2, label)
-            for sub in subs:
+            for sub in subs:  # an agent host on the default partition gets its _batch sibling
+                self.assertEqual("--partition=short_batch" in sub["argv"], label == "sh_agent")
                 self.assertIn("--export=NONE", sub["argv"])
                 self.assertIn("--no-requeue", sub["argv"])
                 self.assertFalse(any(v in sub["script"] for v in VALUES))
@@ -390,7 +393,8 @@ class Transport(unittest.TestCase):
         with mock.patch.object(C.os, "_exit", side_effect=SystemExit), \
                 self.assertRaises(SystemExit):
             C._on_sigterm(15, None)  # the handler conclave.py installs
-        self.assertEqual([e["argv"] for e in calls(self.root, "slurm.jsonl")], [["99"]])
+        self.assertEqual([e["argv"] for e in calls(self.root, "slurm.jsonl")
+                          if e["tool"] == "scancel"], [["99"]])
         self.assertTrue(self.stage_empty())
 
     def test_doctor_probe_and_model_discovery_offload(self):
@@ -410,7 +414,7 @@ class Transport(unittest.TestCase):
         self.assertEqual([c["call"] for c in calls(self.root)], ["auth", "run", "discover"])
         self.assertTrue(all(SL.MARKER_ENV in c["env"] for c in calls(self.root)))
         self.assertEqual([e["tool"] for e in calls(self.root, "slurm.jsonl")],
-                         ["sbatch", "scancel"] * 2)
+                         ["sinfo", "sbatch", "scancel"] * 2)
         self.assert_clean(calls(self.root))
         self.assertTrue(self.stage_empty())
 
