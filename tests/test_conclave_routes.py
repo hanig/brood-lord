@@ -318,6 +318,15 @@ class Cli(Temp):
         self.assertEqual((meta["failed"], meta["attempts"]), (True, []))
         self.assertEqual([c for c in calls(self.root) if c["call"] == "run"], [])
 
+    def test_family_without_a_model_keeps_its_seat_and_exports(self):
+        none = {"status": "NONE", "why": "nothing listed", "routes": [], "skipped": []}
+        (self.state / "roster.json").write_text(json.dumps(roster(meta=none)))
+        self.assertIn("meta       UNAVAILABLE: no model of this family is listed", self.new())
+        self.assertEqual(run(["round", self.board, "0", "--seats", "meta"])[0], 1)
+        meta = json.loads((self.board / "r0" / "meta.meta.json").read_text())
+        self.assertIn("nothing listed", meta["unavailable"])
+        self.assertIsNone(run(["export", self.board])[0])
+
     def test_legacy_boards_route_mixed_or_keep_their_no_lor_constraint(self):
         self.new()
         meta_path = self.board / "board.json"

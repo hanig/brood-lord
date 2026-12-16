@@ -124,8 +124,6 @@ READS_NOTE = ("\n\nRead-only audit files for this task (open and read them; "
               "change nothing):\n")
 LOR_FIGURES = "\n\nFigures for this task (open each with the read tool):\n"
 LOR_ATTACHMENTS = "\n\nOther attached files for this task:\n"
-TRUTHY = {"1", "true", "yes", "on"}
-FALSY = {"0", "false", "no", "off"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 URL = re.compile(r"https?://[^\s)\]>\"']+")
 FENCE = re.compile(r"```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", re.S)
@@ -1981,7 +1979,7 @@ def cmd_export(args):
            "Created %s. Seats:\n" % meta["created"]]
     for seat in meta["seats"]:
         info = roster["seats"][seat]
-        out.append("- %s: %s (%s)" % (seat, info.get("name"), info["model"]))
+        out.append("- %s: %s (%s)" % (seat, info.get("name"), info.get("model")))
     out.append("\n## Brief\n\n%s" % (board / "brief.md").read_text().strip())
     last = latest_round(board)
     for k in range(0, (last or 0) + 1):
