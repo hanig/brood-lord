@@ -276,8 +276,8 @@ def native_catalogs():
                 if line.strip().startswith(vendor + "/"))
     if shutil.which("codex"):
         try:  # subscription CLI: clean env, offloaded on a constrained host
-            rows = json.loads(subscriptions.discover(["codex", "debug", "models"])
-                              or "[]")
+            rows = json.loads(subscriptions.discover(
+                "codex", ["codex", "debug", "models"]) or "[]")
         except ValueError:
             rows = []
         if isinstance(rows, dict):
@@ -816,7 +816,8 @@ def build_argv(route, packet, packet_path, images, workdir, out_file,
     if harness == "codex":
         argv = ["codex", "--search", "exec", "-m", model, "-c",
                 'model_reasoning_effort="%s"' % effort, "-c",
-                'forced_login_method="chatgpt"', "-s", "read-only",
+                'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
+                "-s", "read-only",
                 "--skip-git-repo-check", "-C", str(workdir),
                 "-o", str(out_file)]
         if images:
@@ -847,8 +848,10 @@ def build_argv(route, packet, packet_path, images, workdir, out_file,
         return argv + list(images), env, None
     if harness == "claude":
         tools = "WebSearch,WebFetch" + (",Read" if images or read_paths else "")
+        # --tools limits the available set (a saved profile permission cannot
+        # add Write); --allowedTools preapproves the same tools.
         argv = ["claude", "-p", "--model", model, "--effort", effort,
-                "--allowedTools", tools, "--output-format", "text",
+                "--tools", tools, "--allowedTools", tools, "--output-format", "text",
                 "--no-session-persistence", "--strict-mcp-config",
                 "--setting-sources", "project"]
         if images:
