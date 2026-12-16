@@ -21,11 +21,13 @@ posts on the cruxes the moderator lists. A ratification vote ends the panel.
 No model id is written in this file: lines live in families.json and ids come
 from the catalogs. Standard library only.
 
-The `lor` route runs a seat as a Lor subagent (`lor session start`) on the
-Lor router with full sandbox tools and web search (`lor web search` /
-`lor web fetch`). Lor subagent mode is the default (`"lor": true` in
-`families.json`); pass `--no-lor` (or set `CONCLAVE_LOR=0` / `"lor": false`)
-to use the other harnesses instead.
+Routing is mixed by default (routes.py): anthropic on the subscription
+`claude` CLI, openai on subscription `codex` (the newest model its live
+inventory lists), google and meta as Lor subagents (`lor session start`, with
+sandbox tools and `lor web search` / `lor web fetch`). `--lor` on a command
+runs every seat on Lor for that command only; `--no-lor` keeps every seat off
+Lor. A seat runs exactly one route and is reported unavailable, never moved to
+another (paid) route, when that route is missing or fails.
 """
 
 import argparse
@@ -52,6 +54,7 @@ from pathlib import Path
 import audit
 import conclave_slurm
 import phase_audit
+import routes as routing
 import subscriptions
 
 HERE = Path(__file__).resolve().parent
@@ -441,6 +444,43 @@ def native_upgrade(pick, family, native):
     return best, notes
 
 
+def subscription_pick(pick, family, native, rows):
+    """(model, note) for a family whose default route is codex: the newest
+    version of the first family line (or of the adopted pick's new line) that
+    codex's live subscription inventory lists, rather than OpenRouter's pick,
+    which the subscription may refuse. (pick, None) when nothing qualifies,
+    when it is the pick already, or for any other family: claude lists no
+    models, so its seat keeps the catalog pick and the CLI refuses an
+    unsupported id."""
+    if family.get("default_route") != "codex" or family.get("pin"):
+        return pick, None
+    lines = list(family["lines"])
+    if pick and pick["line"] not in lines:
+        lines.insert(0, pick["line"])
+    variants = family.get("variants", [])
+    hard = set(variants) | GLOBAL_VARIANTS
+    best = None
+    for name in native.get("codex") or {}:
+        line, version, flags = parse_name(name, variants)
+        if flags & hard or line not in lines:
+            continue
+        key = (-lines.index(line), version, not flags & SOFT_VARIANTS, name)
+        if best is None or key > best[0]:
+            best = (key, name, line, version, flags)
+    if best is None:
+        return pick, None
+    _, name, line, version, flags = best
+    ident = "%s/%s" % (family["vendor"], name)
+    if pick and pick["id"] == ident:
+        return pick, None
+    row = next((r for r in rows if r["id"] == ident), None) or {
+        "id": ident, "name": name, "line": line, "version": version,
+        "preview": bool(flags & SOFT_VARIANTS), "created": 0,
+        "price_out": 0.0, "efforts": [], "native_only": True}
+    return row, "codex's subscription inventory lists %s%s; using it" % (
+        name, ", not OpenRouter's %s" % pick["id"] if pick else "")
+
+
 def clamp(want, supported):
     """The requested effort if supported, else the highest one below it."""
     supported = [e for e in EFFORTS if e in set(supported or ())] or \
@@ -463,7 +503,11 @@ def plan_route(harness, pick, native, effort):
     if harness == "codex":
         levels = native["codex"].get(name)
         if levels is None:
-            return None, "%s is not in the codex catalog" % name
+            listed = sorted(native["codex"])
+            return None, ("%s is not in codex's subscription inventory (lists: %s)"
+                          % (name, ", ".join(listed[:8])) if listed else
+                          "codex debug models listed nothing (no ChatGPT login, "
+                          "or discovery failed)")
         return {"harness": "codex", "model": name, "supported": levels,
                 "effort": clamp(effort, levels)}, ""
     if harness == "agy":
@@ -544,25 +588,6 @@ def lor_candidates(catalog_id, config=None, remembered=None,
     return out
 
 
-def resolve_lor_mode(flag, board_meta=None, config=None, environ=None):
-    """Whether to run all seats exclusively as Lor subagents.
-    Precedence: CLI flag (--lor / --no-lor) > board.json > CONCLAVE_LOR env >
-    families.json `lor` (default True)."""
-    if flag is not None:
-        return bool(flag)
-    if board_meta is not None and "lor" in board_meta:
-        return bool(board_meta["lor"])
-    env = os.environ if environ is None else environ
-    raw = (env.get("CONCLAVE_LOR") or "").strip().lower()
-    if raw in TRUTHY:
-        return True
-    if raw in FALSY:
-        return False
-    if config is None:
-        config = read_json(FAMILIES_PATH, {}) or {}
-    return bool(config.get("lor", True))
-
-
 def ensure_lor_available():
     if not shutil.which("lor"):
         die("Lor subagent mode requires the lor CLI on PATH "
@@ -587,23 +612,46 @@ def ensure_lor_route(seat, effort, native=None):
     return with_effort(route, effort) if route else None
 
 
-def select_routes(seat, effort, prefer=None, lor_only=False, native=None):
-    """Ordered list of routes to try for a seat. Under lor_only (unless
-    overridden for this seat by --route seat=<other>), returns only the lor
-    route so a failure never falls back to other harnesses."""
-    if lor_only and (not prefer or prefer == "lor"):
-        route = ensure_lor_route(seat, effort, native=native)
-        return [route] if route else []
-    routes = [with_effort(r, effort) for r in seat.get("routes") or []]
-    if prefer == "lor" and not any(r["harness"] == "lor" for r in routes):
-        route = ensure_lor_route(seat, effort, native=native)
+def lor_problem():
+    """Why a Lor subagent cannot start here, or None."""
+    if not shutil.which("lor"):
+        return "the lor CLI is not on PATH"
+    if not os.environ.get("LOR_SESSION_ID"):
+        return "not inside a Lor session (LOR_SESSION_ID unset)"
+    return None
+
+
+def select_route(seat_key, seat, effort, mode=routing.MIXED, prefer=None,
+                 native=None, config=None):
+    """(route, why): the one route this seat runs under `mode` (routes.py),
+    or (None, the reason it is unavailable). Never a list to fall through:
+    a failed or refused route is reported, not replaced by another."""
+    if config is None:
+        config = read_json(FAMILIES_PATH, {}) or {}
+    names, why = routing.harnesses(seat_key, seat, mode, config, prefer)
+    if not seat.get("model"):
+        return None, "no model of this family is listed (%s)" % seat.get("why")
+    stored = {r.get("harness"): r for r in seat.get("routes") or []}
+    skipped = {s.get("harness"): s.get("reason") for s in seat.get("skipped") or []}
+    found, missing = [], []
+    for name in names:
+        problem = lor_problem() if name == routing.LOR else None
+        route = None
+        if problem is None and name in stored:
+            route = with_effort(stored[name], effort)
+        elif problem is None and name == routing.LOR:
+            route = ensure_lor_route(seat, effort, native=native)
         if route:
-            routes.append(route)
-    if prefer:
-        routes.sort(key=lambda r: r["harness"] != prefer)
+            found.append(route)
+        else:
+            missing.append("%s: %s" % (name, problem or skipped.get(name) or
+                                       "not planned on this roster (conclave.py "
+                                       "resolve, or a new board)"))
+    if not found:
+        return None, "%s under %s" % ("; ".join(missing) or
+                                      "families.json names no default_route", why)
     failed = doctor_failures()
-    healthy = [r for r in routes if route_key(r) not in failed]
-    return healthy + [r for r in routes if r not in healthy]
+    return next((r for r in found if route_key(r) not in failed), found[0]), why
 
 
 _LOR_IDS_LOCK = threading.Lock()
@@ -643,9 +691,9 @@ def route_key(route):
     return "%s|%s|%s" % (route["harness"], route["model"], route["effort"])
 
 
-def resolve(effort=None, quiet=False, lor_only=False):
+def resolve(effort=None, quiet=False, mode=routing.MIXED):
     config = load_config()
-    if lor_only:
+    if mode == routing.ALL_LOR:
         ensure_lor_available()
     try:
         catalog = fetch_catalog()
@@ -655,7 +703,7 @@ def resolve(effort=None, quiet=False, lor_only=False):
     previous = read_json(state_dir() / "roster.json", {}) or {}
     today = datetime.date.today().isoformat()
     effort = effort or default_effort(config)
-    roster = {"schema": 1, "resolved_at": utc_now(), "effort": effort,
+    roster = {"schema": 2, "resolved_at": utc_now(), "effort": effort,
               "seats": {}, "seen": {}}
     for key, family in config["families"].items():
         rows = candidates(catalog, family, today)
@@ -674,6 +722,9 @@ def resolve(effort=None, quiet=False, lor_only=False):
             upgraded, notes = native_upgrade(pick, family, native)
             if upgraded is not pick:
                 pick, status, why = upgraded, "NATIVE", notes[-1]
+            listed, note = subscription_pick(pick, family, native, rows)
+            if note:
+                pick, status, why = listed, "SUBSCRIPTION", note
         if pick is None:
             roster["seats"][key] = {"status": "NONE", "why": why,
                                     "routes": [], "skipped": []}
@@ -699,30 +750,35 @@ def resolve(effort=None, quiet=False, lor_only=False):
         roster["seen"][key] = sorted(r["id"] for r in rows)
     write_json(state_dir() / "roster.json", roster)
     if not quiet:
-        print_roster(roster, lor_only=lor_only)
+        print_roster(roster, mode=mode, config=config)
     return roster
 
 
-def print_roster(roster, lor_only=False):
-    mode = ", mode lor subagents" if lor_only else ""
-    print("roster %s, effort %s%s" % (roster["resolved_at"], roster["effort"],
-                                      mode))
+def route_text(route):
+    return "%s %s@%s" % (route["harness"], route["model"], route["effort"])
+
+
+def print_roster(roster, mode=routing.MIXED, config=None):
+    print("roster %s, effort %s, routing %s" % (roster["resolved_at"],
+                                                roster["effort"], mode))
     for key, seat in roster["seats"].items():
         if not seat.get("model"):
             print("  %-10s NONE: %s" % (key, seat.get("why")))
             continue
-        routes = ([r for r in seat["routes"] if r["harness"] == "lor"]
-                  if lor_only else seat["routes"])
-        chain = " > ".join("%s %s@%s" % (r["harness"], r["model"], r["effort"])
-                           for r in routes) or "NO ROUTE"
+        route, why = select_route(key, seat, roster["effort"], mode,
+                                  config=config)
         print("  %-10s %-34s %-8s %s" % (key, seat["model"], seat["status"],
                                          seat["why"]))
-        print("  %-10s routes: %s" % ("", chain))
+        print("  %-10s route: %s" % ("", route_text(route) if route else
+                                     "UNAVAILABLE: " + why))
+        others = [route_text(r) for r in seat["routes"]
+                  if not route or r["harness"] != route["harness"]]
+        if others:
+            print("  %-10s only with --route %s=HARNESS: %s" % (
+                "", key, ", ".join(others)))
         if seat.get("previous"):
             print("  %-10s CHANGED: was %s" % ("", seat["previous"]))
         for item in seat.get("skipped", []):
-            if lor_only and item["harness"] != "lor":
-                continue
             print("  %-10s skipped %s: %s" % ("", item["harness"],
                                               item["reason"]))
         for note in seat.get("notes", []):
@@ -1127,13 +1183,15 @@ def doctor_failures():
 
 
 def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
-             prefer=None, lor_only=False, board_dir=None, attachments=None,
+             prefer=None, mode=routing.MIXED, board_dir=None, attachments=None,
              read_paths=()):
-    """Try the seat's routes in order until one answers; write post + meta."""
-    ordered = select_routes(seat, effort, prefer=prefer, lor_only=lor_only)
+    """Run the seat's one route (select_route); write post + meta. A missing
+    route or a failure is recorded, never retried on another route."""
+    route, why = select_route(seat_key, seat, effort, mode, prefer)
     failed = doctor_failures()
     attempts = []
-    for route in ordered:
+    routing_record = {"mode": mode, "why": why}
+    for route in [route] if route else []:
         work = out_dir / "work" / seat_key
         ok, text, detail, seconds = run_route(
             route, packet, images, work, timeout,
@@ -1158,7 +1216,8 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
                     "json_ok": parsed is not None,
                     "images_passed": bool(images) and
                     route["harness"] != "agy",
-                    "attempts": attempts, "finished": utc_now()}
+                    "attempts": attempts, "routing": routing_record,
+                    "finished": utc_now()}
             meta.update({k: route[k] for k in ("placement", "slurm_job_id")
                          if route.get(k)})
             if route["harness"] == "lor":
@@ -1169,8 +1228,11 @@ def run_seat(seat_key, seat, packet, images, out_dir, timeout, effort,
                     meta["cost_usd"] = sess["cost_usd"]
             write_json(out_dir / (seat_key + ".meta.json"), meta)
             return meta
-    meta = {"seat": seat_key, "model": seat["model"], "failed": True,
-            "attempts": attempts, "finished": utc_now()}
+    meta = {"seat": seat_key, "model": seat.get("model"), "failed": True,
+            "attempts": attempts, "routing": routing_record,
+            "finished": utc_now()}
+    if not attempts:
+        meta["unavailable"] = why
     write_json(out_dir / (seat_key + ".meta.json"), meta)
     return meta
 
@@ -1350,7 +1412,7 @@ def seat_line(meta):
     if meta.get("failed"):
         tried = "; ".join("%s: %s" % (a["harness"], a["detail"])
                           for a in meta.get("attempts", [])) or \
-            meta.get("error", "")
+            meta.get("unavailable") or meta.get("error", "")
         return "%-10s FAILED  %s" % (meta["seat"], tried)
     fallback = [a for a in meta["attempts"] if not a["ok"]]
     note = ""
@@ -1367,12 +1429,14 @@ def seat_line(meta):
 # ------------------------------------------------------------------ commands
 
 def cmd_resolve(args):
-    resolve(effort=args.effort, lor_only=resolve_lor_mode(args.lor))
+    resolve(effort=args.effort,
+            mode=routing.mode(args.lor, config=load_config())[0])
 
 
 def cmd_doctor(args):
-    lor_mode = resolve_lor_mode(args.lor)
-    if lor_mode:
+    config = load_config()
+    mode, _ = routing.mode(args.lor, config=config)
+    if mode == routing.ALL_LOR:
         ensure_lor_available()
     roster = current_roster(refresh=args.refresh)
     effort = default_effort()
@@ -1386,22 +1450,29 @@ def cmd_doctor(args):
         die("cannot read the probe's ground truth from GitHub: %s" % exc, 3)
     truths = {t.lower() for t in tags} | {t.lower().lstrip("v") for t in tags}
     wanted = set(args.seats.split(",")) if args.seats else None
-    harnesses = set(args.harness.split(",")) if args.harness else (
-        {"lor"} if lor_mode else None)
+    harnesses = set(args.harness.split(",")) if args.harness else None
     jobs, seat_routes = [], {}
     for key, seat in roster["seats"].items():
         if wanted and key not in wanted:
             continue
         # Probe at the effort a new board uses, so the failures recorded
-        # under route_key match the routes a round selects.
+        # under route_key match the routes a round selects. Without
+        # --harness, probe the one route a round would run in this mode.
+        if harnesses is None:
+            route, why = select_route(key, seat, effort, mode, config=config)
+            matched = [route] if route else []
+            if not route:
+                print("  %-10s UNAVAILABLE: %s" % (key, why))
+            seat_routes[key] = matched
+            jobs += [(key, r) for r in matched]
+            continue
         routes = [with_effort(r, effort) for r in seat.get("routes", [])]
-        if harnesses and "lor" in harnesses and not any(
+        if "lor" in harnesses and not any(
                 r["harness"] == "lor" for r in routes):
             extra = ensure_lor_route(seat, effort)
             if extra:
                 routes.append(extra)
-        matched = [r for r in routes
-                   if not harnesses or r["harness"] in harnesses]
+        matched = [r for r in routes if r["harness"] in harnesses]
         seat_routes[key] = matched
         for route in matched:
             jobs.append((key, route))
@@ -1475,31 +1546,31 @@ def cmd_new(args):
     elif args.repo or args.ref or args.focus:
         die("--repo, --ref and --focus need an audit --mode")
     config = load_config()
-    lor_mode = resolve_lor_mode(args.lor, config=config)
-    if lor_mode:
+    mode, _ = routing.mode(args.lor, config=config)
+    if mode == routing.ALL_LOR:
         ensure_lor_available()
     roster = current_roster(refresh=args.resolve)
     effort = args.effort or default_effort(config)
+    # Plan each seat's Lor route once (one `lor model list`), so a later
+    # explicit --lor or --route SEAT=lor runs the board's recorded model.
+    lor_known = lor_models() if mode != routing.NO_LOR and \
+        lor_problem() is None else None
     board_seats = {}
     for k, s in roster["seats"].items():
         entry = dict(s, routes=[with_effort(r, effort)
                                 for r in s.get("routes") or []])
-        if lor_mode and entry.get("model") and not any(
+        if lor_known is not None and entry.get("model") and not any(
                 r["harness"] == "lor" for r in entry["routes"]):
-            extra = ensure_lor_route(entry, effort)
+            extra = ensure_lor_route(entry, effort, native={"lor": lor_known})
             if extra:
                 entry["routes"].append(extra)
         if pin:
             entry["routes"], blind = audit.readable_routes(entry["routes"])
             entry["skipped"] = list(entry.get("skipped") or []) + blind
         board_seats[k] = entry
-    if args.seats:
-        seats = args.seats.split(",")
-    elif lor_mode:
-        seats = [k for k, s in board_seats.items()
-                 if any(r["harness"] == "lor" for r in s.get("routes", []))]
-    else:
-        seats = [k for k, s in board_seats.items() if s.get("routes")]
+    # Every family keeps its seat; one without a route is reported
+    # unavailable below and in every round, never dropped.
+    seats = args.seats.split(",") if args.seats else list(board_seats)
     unknown = [s for s in seats if s not in board_seats]
     if unknown:
         die("unknown seats: %s" % ", ".join(unknown))
@@ -1515,7 +1586,7 @@ def cmd_new(args):
         "id": board_id, "created": utc_now(), "seats": seats,
         "effort": effort,
         "max_rounds": args.max_rounds or config.get("max_rounds", 3),
-        "lor": lor_mode}
+        "routing": routing.stored_mode(mode)}
     if phase:
         board_meta.update(audit_call(phase_audit.init_phase_board, board,
                                      board_id, pin, phase))
@@ -1533,16 +1604,23 @@ def cmd_new(args):
     write_json(board / "roster.json", {
         "resolved_at": roster["resolved_at"],
         "seats": {k: board_seats[k] for k in seats}})
-    mode = " (lor subagents)" if lor_mode else ""
-    print("board %s%s, seats: %s" % (board, mode, ", ".join(
-        "%s=%s" % (k, board_seats[k]["model"]) for k in seats)))
+    stored = routing.stored_mode(mode)
+    print("board %s, routing %s, seats: %s" % (board, stored, ", ".join(
+        "%s=%s" % (k, board_seats[k].get("model")) for k in seats)))
+    if mode == routing.ALL_LOR:
+        print("note: --lor is not stored; pass it again to round and ratify")
+    for k in seats:
+        route, why = select_route(k, board_seats[k], effort, stored,
+                                  native={"lor": lor_known or []}, config=config)
+        print("  %-10s %s" % (k, route_text(route) if route else
+                              "UNAVAILABLE: " + why))
     print("next: conclave.py round %s 0" % shlex.quote(str(board)))
 
 
 def cmd_round(args):
     board, meta, roster = load_board(args.board)
-    lor_mode = resolve_lor_mode(args.lor, board_meta=meta)
-    if lor_mode:
+    mode, _ = routing.mode(args.lor, board_meta=meta, config=load_config())
+    if mode == routing.ALL_LOR:
         ensure_lor_available()
     k = args.round
     out_dir = round_dir(board, k)
@@ -1589,13 +1667,12 @@ def cmd_round(args):
         (out_dir / "packets").mkdir(parents=True, exist_ok=True)
         (out_dir / "packets" / (seat + ".md")).write_text(packets[seat])
         if args.dry_run:
-            routes = select_routes(
-                roster["seats"][seat], args.effort or meta["effort"],
-                prefer.get(seat), lor_only=lor_mode)
-            if not routes:
-                print("  %-10s NO ROUTE" % seat)
+            route, why = select_route(
+                seat, roster["seats"][seat], args.effort or meta["effort"],
+                mode, prefer.get(seat))
+            if not route:
+                print("  %-10s UNAVAILABLE: %s" % (seat, why))
                 continue
-            route = routes[0]
             work = out_dir / "work" / seat
             if route["harness"] == "lor":
                 title = "conclave " + " ".join(
@@ -1612,7 +1689,7 @@ def cmd_round(args):
         jobs.append((seat, lambda seat=seat: run_seat(
             seat, roster["seats"][seat], packets[seat], images,
             out_dir, args.timeout * 60, args.effort or meta["effort"],
-            prefer.get(seat), lor_only=lor_mode, board_dir=board,
+            prefer.get(seat), mode=mode, board_dir=board,
             attachments=attachments, read_paths=read_paths)))
     if args.dry_run or not jobs:
         return
@@ -1793,8 +1870,8 @@ def cmd_cruxes(args):
 
 def cmd_ratify(args):
     board, meta, roster = load_board(args.board)
-    lor_mode = resolve_lor_mode(args.lor, board_meta=meta)
-    if lor_mode:
+    mode, _ = routing.mode(args.lor, board_meta=meta, config=load_config())
+    if mode == routing.ALL_LOR:
         ensure_lor_available()
     statement = board / "statement.md"
     if not statement.exists():
@@ -1828,7 +1905,7 @@ def cmd_ratify(args):
         jobs.append((seat, lambda seat=seat, packet=packet: run_seat(
             seat, roster["seats"][seat], packet, [], out_dir,
             args.timeout * 60, args.effort or meta["effort"],
-            prefer.get(seat), lor_only=lor_mode, board_dir=board,
+            prefer.get(seat), mode=mode, board_dir=board,
             attachments=attachments, read_paths=attachments or ())))
     phase = "ratification pass %d" % n
     if audit_mode:
@@ -1984,12 +2061,12 @@ def _add_lor_flags(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--lor", dest="lor", action="store_true", default=None,
-        help="run all seats exclusively as Lor subagents (with tools and "
-        "web search)")
+        help="this command only: run every seat as a Lor subagent (never "
+        "stored on a board)")
     group.add_argument(
         "--no-lor", dest="lor", action="store_false",
-        help="use the normal harness route chain even if Lor mode is set on "
-        "the board, env, or families.json")
+        help="keep every seat off Lor: subscription seats stay on claude/"
+        "codex, google and meta use their first non-Lor route (stored by new)")
 
 
 def main(argv=None):
@@ -2040,7 +2117,7 @@ def main(argv=None):
     p.add_argument("round", type=int)
     p.add_argument("--seats", help="comma list (default: every seat)")
     p.add_argument("--route", action="append",
-                   help="seat=harness to try that harness first")
+                   help="seat=harness: run only that harness for that seat")
     p.add_argument("--effort", choices=EFFORTS)
     p.add_argument("--timeout", type=int, default=60,
                    help="minutes per attempt")
@@ -2069,7 +2146,7 @@ def main(argv=None):
     p.add_argument("board")
     p.add_argument("--seats")
     p.add_argument("--route", action="append",
-                   help="seat=harness to try that harness first")
+                   help="seat=harness: run only that harness for that seat")
     p.add_argument("--pass", dest="pass_number", type=int)
     p.add_argument("--effort", choices=EFFORTS)
     p.add_argument("--timeout", type=int, default=30)

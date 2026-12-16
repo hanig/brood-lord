@@ -361,27 +361,24 @@ class LorRoute(unittest.TestCase):
                              {"openai/gpt-6-astra": "openai/gpt-6-astra-x"}),
             ["openai/gpt-6-astra-x", "openai/gpt-6-astra"])
 
-    def test_resolve_lor_mode_precedence(self):
-        self.assertTrue(C.resolve_lor_mode(None, None, None, {}))
-        self.assertTrue(C.resolve_lor_mode(None, {}, {}, {}))
-        self.assertFalse(C.resolve_lor_mode(None, {}, {"lor": False}, {}))
-        self.assertTrue(C.resolve_lor_mode(None, {}, {"lor": True}, {}))
-        self.assertTrue(C.resolve_lor_mode(None, {}, {"lor": False},
-                                           {"CONCLAVE_LOR": "1"}))
-        self.assertFalse(C.resolve_lor_mode(None, {}, {"lor": True},
-                                            {"CONCLAVE_LOR": "0"}))
-        self.assertTrue(C.resolve_lor_mode(None, {"lor": True}, {"lor": False},
-                                           {"CONCLAVE_LOR": "0"}))
-        self.assertFalse(C.resolve_lor_mode(None, {"lor": False},
-                                            {"lor": True},
-                                            {"CONCLAVE_LOR": "1"}))
-        self.assertTrue(C.resolve_lor_mode(True, {"lor": False},
-                                           {"lor": False}, {}))
-        self.assertFalse(C.resolve_lor_mode(False, {"lor": True},
-                                            {"lor": True},
-                                            {"CONCLAVE_LOR": "1"}))
+    def test_routing_mode_precedence(self):
+        M = C.routing
+        cases = [  # (flag, board, config, env) -> mode
+            ((None, None, None, {}), M.MIXED),
+            ((None, {"lor": True}, {"lor": True}, {"CONCLAVE_LOR": "1"}), M.MIXED),
+            ((None, {}, {"lor": False}, {}), M.NO_LOR),
+            ((None, {}, {}, {"CONCLAVE_LOR": "0"}), M.NO_LOR),
+            ((None, {"lor": False}, {}, {"CONCLAVE_LOR": "1"}), M.NO_LOR),
+            ((None, {"routing": "no-lor"}, {}, {}), M.NO_LOR),
+            ((None, {"routing": "lor"}, {}, {}), M.MIXED),  # never a stored opt-in
+            ((True, {"routing": "no-lor"}, {"lor": False}, {}), M.ALL_LOR),
+            ((False, {"lor": True}, {"lor": True}, {"CONCLAVE_LOR": "1"}), M.NO_LOR)]
+        for args, want in cases:
+            self.assertEqual(M.mode(*args)[0], want, args)
+        self.assertEqual(M.stored_mode(M.ALL_LOR), M.MIXED)
+        self.assertEqual(M.stored_mode(M.NO_LOR), M.NO_LOR)
 
-    def test_select_routes_lor_only_fails_closed_and_synthesizes(self):
+    def test_lor_opt_in_runs_only_lor_and_synthesizes(self):
         seat = {
             "model": "anthropic/claude-opus-5.5",
             "routes": [
@@ -397,16 +394,19 @@ class LorRoute(unittest.TestCase):
         C.shutil.which = lambda name: "/bin/" + name
         os.environ["LOR_SESSION_ID"] = "parent"
         try:
-            routes = C.select_routes(
-                seat, "xhigh", lor_only=True,
+            route, why = C.select_route(
+                "anthropic", seat, "xhigh", C.routing.ALL_LOR,
                 native={"lor": ["anthropic/claude-opus-5-5"]})
-            self.assertEqual([r["harness"] for r in routes], ["lor"])
-            self.assertEqual(routes[0]["model"], "anthropic/claude-opus-5-5")
-            # Explicit per-seat override still works even under lor_only.
-            override = C.select_routes(
-                seat, "xhigh", prefer="pi", lor_only=True,
+            self.assertEqual((route["harness"], why), ("lor", "--lor on this command"))
+            self.assertEqual(route["model"], "anthropic/claude-opus-5-5")
+            # Explicit per-seat override still works even under --lor.
+            override, _ = C.select_route(
+                "anthropic", seat, "xhigh", C.routing.ALL_LOR, prefer="pi",
                 native={"lor": ["anthropic/claude-opus-5-5"]})
-            self.assertEqual(override[0]["harness"], "pi")
+            self.assertEqual(override["harness"], "pi")
+            # The default is the subscription CLI, never Lor or pi.
+            default, _ = C.select_route("anthropic", seat, "xhigh")
+            self.assertEqual(default["harness"], "claude")
         finally:
             C.shutil.which = real_which
             if saved is None:
@@ -551,7 +551,7 @@ class LorRoute(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
-    def test_board_lor_flag_persists_across_round_and_ratify(self):
+    def test_lor_opt_in_is_per_command_across_round_and_ratify(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "bin").mkdir()
@@ -560,8 +560,8 @@ class LorRoute(unittest.TestCase):
             fake.chmod(0o755)
             state = tmp / "state" / "brood-conclave"
             state.mkdir(parents=True)
-            # Cached roster with only non-lor harness to prove --lor synthesizes
-            # lor and never falls back to claude/pi.
+            # Cached roster with only a non-lor harness to prove --lor
+            # synthesizes lor and never falls back to claude/pi.
             (state / "roster.json").write_text(json.dumps({
                 "schema": 1, "resolved_at": C.utc_now(), "effort": "high",
                 "seats": {
@@ -584,7 +584,7 @@ class LorRoute(unittest.TestCase):
                 '{"bottom_line": "Pick A.", '
                 '"claims": [{"id": 1, "claim": "A wins", "confidence": 80}], '
                 '"vote": "approve", "reservations": [], "edits": []}\n```\n')
-            env = {"PATH": "%s:%s" % (tmp / "bin", os.environ["PATH"]),
+            env = {"PATH": "%s:/usr/bin:/bin" % (tmp / "bin"),
                    "FAKE_LOR_LOG": str(tmp / "calls.jsonl"),
                    "FAKE_LOR_GOOD": "anthropic/claude-opus-5-5",
                    "FAKE_LOR_TASK": str(tmp / "task.md"),
@@ -598,28 +598,35 @@ class LorRoute(unittest.TestCase):
             poll = C.LOR_POLL_SECONDS
             C.LOR_POLL_SECONDS = 0
             try:
-                # Default (no --lor flag) uses Lor subagents.
+                # Even an explicit --lor on new stores only mixed routing.
                 guarded_main(functools.partial(C.main, ["new", str(board),
-                                                        "--brief", str(brief)]))
+                                                        "--brief", str(brief),
+                                                        "--lor"]))
                 meta = json.loads((board / "board.json").read_text())
-                self.assertTrue(meta["lor"])
-                # Explicit --no-lor persists opt-out on a board.
+                self.assertEqual(meta["routing"], "mixed")
+                self.assertNotIn("lor", meta)
+                # Explicit --no-lor persists the opt-out on a board.
                 no_lor_board = tmp / "board-no-lor"
                 guarded_main(functools.partial(C.main, ["new", str(no_lor_board),
                                                         "--brief", str(brief),
                                                         "--no-lor"]))
-                self.assertFalse(json.loads(
-                    (no_lor_board / "board.json").read_text())["lor"])
+                self.assertEqual(json.loads(
+                    (no_lor_board / "board.json").read_text())["routing"], "no-lor")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    guarded_main(functools.partial(
+                        C.main, ["round", str(board), "0", "--dry-run"]))
+                self.assertIn("anthropic  claude -p", out.getvalue())
                 guarded_main(functools.partial(C.main, ["round", str(board), "0",
-                                                        "--dry-run"]))
-                guarded_main(functools.partial(C.main, ["round", str(board), "0"]))
+                                                        "--lor"]))
                 r0_meta = json.loads((board / "r0" / "anthropic.meta.json")
                                      .read_text())
                 self.assertEqual(r0_meta["harness"], "lor")
                 self.assertEqual(r0_meta["lor_session_id"], "s-1")
                 self.assertEqual(r0_meta["cost_usd"], 0.75)
                 (board / "statement.md").write_text("We agree on A.")
-                guarded_main(functools.partial(C.main, ["ratify", str(board)]))
+                guarded_main(functools.partial(C.main, ["ratify", str(board),
+                                                        "--lor"]))
                 v_meta = json.loads(
                     (board / "votes" / "p1" / "anthropic.meta.json")
                     .read_text())
@@ -938,10 +945,13 @@ class Packaging(unittest.TestCase):
         self.assertNotIn("~/.claude/skills", text)
         self.assertIn('"$BROOD_CONCLAVE_DIR/scripts/conclave.py"', text)
 
-    def test_lor_is_the_default_and_templates_ship(self):
+    def test_mixed_is_the_default_and_templates_ship(self):
         config = json.loads((SKILL / "families.json").read_text())
-        self.assertIs(config["lor"], True)
-        self.assertTrue(C.resolve_lor_mode(None, {}, config, {}))
+        self.assertNotIn("lor", config)
+        self.assertEqual(C.routing.mode(None, {}, config, {})[0], "mixed")
+        self.assertEqual({k: f["default_route"] for k, f in config["families"].items()},
+                         {"openai": "codex", "anthropic": "claude",
+                          "google": "lor", "meta": "lor"})
         for name in ("round0.md", "crossexam.md", "ratify.md", "redteam.md"):
             self.assertTrue((SKILL / "templates" / name).is_file(), name)
 
