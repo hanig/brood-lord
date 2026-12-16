@@ -397,6 +397,15 @@ class Transport(unittest.TestCase):
             self.assertFalse(ok, slurm)
             self.assertIn("unavailable", detail)
         self.assertEqual([c["call"] for c in calls(self.root)], ["auth", "auth"])
+        # Python re-checks the job's recorded exit status even when the compute gate passes
+        (self.root / "log" / "auth_rc1").unlink()
+        for gate, why in (('printf 1 > "$stage/preflight.rc"', "not a ChatGPT subscription"),
+                          ('rm -f "$stage/preflight.rc"', "exit status missing")):
+            rc, _, _, error, _ = SL.run_cli_via_slurm(
+                ["codex", "exec"], "p", name="t", seconds=30, cwd=None, strip_key=S.strip_key,
+                preflight=(S.AUTH_ARGV["codex"], gate), preflight_check=S.CHECKS["codex"])
+            self.assertIsNone(rc)
+            self.assertIn(why, error)
 
     def test_constrained_host_missing_a_slurm_tool_never_runs_locally(self):
         self.env(slurm=True, SLURM_JOB_ID="77", SLURM_JOB_NAME="sh_agent")
@@ -520,10 +529,11 @@ class Transport(unittest.TestCase):
                 self.assertRaises(SystemExit):
             C._on_sigterm(15, None)
         self.assertTrue(self.stage_empty())
-        worker.join(30)
+        # the handler itself cancels by name and stops sbatch, not a later cleanup
+        self.assertIn(["--clusters=other", "--name=" + name], self.scancels())
+        worker.join(10)
         self.assertFalse(worker.is_alive())
         self.assertTrue(name.startswith(SL.JOB_PREFIX) and len(name) > len(SL.JOB_PREFIX) + 8)
-        self.assertEqual(self.scancels()[0], ["--clusters=other", "--name=" + name])
         self.assertIsNone(result[0][0])
         self.assertEqual(calls(self.root), [])
 
